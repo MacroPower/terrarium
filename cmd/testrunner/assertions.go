@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/miekg/dns"
@@ -25,6 +26,10 @@ const (
 	retryBackoff   = 2 * time.Second
 	dialTimeout    = 5 * time.Second
 	udpDenyTimeout = 3 * time.Second
+
+	// The transports that [assertion.Network] names.
+	networkUDP = "udp"
+	networkTCP = "tcp"
 )
 
 // debugMode enables per-assertion diagnostic dumps on failure. Set from
@@ -102,6 +107,10 @@ func runAssertion(ctx context.Context, a assertion) result {
 		return assertDNSForwarded(a)
 	case "dns_blocked":
 		return assertDNSBlocked(a)
+	case "dns_answer":
+		return assertDNSAnswer(ctx, a)
+	case "tcp_refused":
+		return assertTCPRefused(ctx, a)
 	case "file_grep":
 		return assertFileGrep(a)
 	case "envoy_uid":
@@ -181,7 +190,7 @@ func newRequest(ctx context.Context, method, url string) (*http.Request, error) 
 // dialUDP dials a UDP address with the given timeout.
 func dialUDP(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
 	dialer := net.Dialer{Timeout: timeout}
-	return dialer.DialContext(ctx, "udp", addr)
+	return dialer.DialContext(ctx, networkUDP, addr)
 }
 
 // withRetries runs fn up to [retryAttempts] times with [retryBackoff]
@@ -718,7 +727,7 @@ func assertTCPForward(ctx context.Context, a assertion) result {
 	return withRetries(ctx, a.Desc, func() result {
 		dialer := net.Dialer{Timeout: dialTimeout}
 
-		conn, err := dialer.DialContext(ctx, "tcp", a.Addr)
+		conn, err := dialer.DialContext(ctx, networkTCP, a.Addr)
 		if err != nil {
 			return result{Status: statusFail, Desc: a.Desc, Detail: fmt.Sprintf("dial: %v", err)}
 		}
@@ -837,6 +846,87 @@ func assertDNSBlocked(a assertion) result {
 	return result{
 		Status: statusFail, Desc: a.Desc,
 		Detail: fmt.Sprintf("expected NXDOMAIN, got %s", dns.RcodeToString[r.Rcode]),
+	}
+}
+
+// assertDNSAnswer verifies that the DNS server at [assertion.Addr]
+// answers an A query for the domain with the address
+// [assertion.Expected]. [assertion.Network] names the transport of the
+// query, which is "udp" or "tcp".
+func assertDNSAnswer(ctx context.Context, a assertion) result {
+	if a.Network != networkUDP && a.Network != networkTCP {
+		return result{Status: statusFail, Desc: a.Desc, Detail: fmt.Sprintf("unknown network %q", a.Network)}
+	}
+
+	want := net.ParseIP(a.Expected)
+	if want == nil {
+		return result{Status: statusFail, Desc: a.Desc, Detail: fmt.Sprintf("invalid expected address %q", a.Expected)}
+	}
+
+	m := new(dns.Msg)
+	m.SetQuestion(dns.Fqdn(a.Domain), dns.TypeA)
+
+	c := &dns.Client{Net: a.Network, Timeout: dialTimeout}
+
+	r, _, err := c.ExchangeContext(ctx, m, a.Addr)
+	if err != nil {
+		return result{Status: statusFail, Desc: a.Desc, Detail: fmt.Sprintf("DNS query: %v", err)}
+	}
+
+	if r.Rcode != dns.RcodeSuccess {
+		return result{
+			Status: statusFail, Desc: a.Desc,
+			Detail: fmt.Sprintf("expected NOERROR, got %s", dns.RcodeToString[r.Rcode]),
+		}
+	}
+
+	var got []string
+
+	for _, rr := range r.Answer {
+		rec, ok := rr.(*dns.A)
+		if !ok {
+			continue
+		}
+
+		if rec.A.Equal(want) {
+			return result{Status: statusPass, Desc: a.Desc, Detail: rec.String()}
+		}
+
+		got = append(got, rec.A.String())
+	}
+
+	return result{
+		Status: statusFail, Desc: a.Desc,
+		Detail: fmt.Sprintf("expected the address %s in the answer, got %v", want, got),
+	}
+}
+
+// assertTCPRefused verifies that the peer refuses a TCP connection to
+// [assertion.Addr]. A connection that opens, a connection attempt that
+// times out, and every other error fail the assertion.
+func assertTCPRefused(ctx context.Context, a assertion) result {
+	dialer := net.Dialer{Timeout: dialTimeout}
+
+	conn, err := dialer.DialContext(ctx, networkTCP, a.Addr)
+	if err == nil {
+		closeErr := conn.Close()
+		if closeErr != nil {
+			slog.DebugContext(ctx, "closing connection", slog.Any("err", closeErr))
+		}
+
+		return result{
+			Status: statusFail, Desc: a.Desc,
+			Detail: "expected a refused connection, but the connection opened",
+		}
+	}
+
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return result{Status: statusPass, Desc: a.Desc}
+	}
+
+	return result{
+		Status: statusFail, Desc: a.Desc,
+		Detail: fmt.Sprintf("expected a refused connection, got: %v", err),
 	}
 }
 

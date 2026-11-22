@@ -80,6 +80,16 @@ func dnsBlocked(domain, desc string) assertion {
 	return assertion{Type: "dns_blocked", Domain: domain, Desc: desc}
 }
 
+func dnsAnswer(network, addr, domain, expected, desc string) assertion {
+	return assertion{
+		Type: "dns_answer", Network: network, Addr: addr, Domain: domain, Expected: expected, Desc: desc,
+	}
+}
+
+func tcpRefused(addr, desc string) assertion {
+	return assertion{Type: "tcp_refused", Addr: addr, Desc: desc}
+}
+
 func envoyUID(uid, desc string) assertion {
 	return assertion{Type: "envoy_uid", UID: uid, Desc: desc}
 }
@@ -1566,6 +1576,40 @@ egressDeny:
           - "10.212.0.128/25"
 `,
 		verify: verifyForwardedDenyCIDR,
+	},
+
+	// Forwarded IPv6 DNS of a bridge client. The VM sends each IPv6
+	// DNS query that it routes for a bridge client to the DNS proxy,
+	// over UDP and over TCP. While the DNS proxy does not listen, the
+	// VM refuses TCP to port 53. The client is a network namespace on
+	// a veth port of a bridge that the verify hook builds. Its
+	// resolver address is in a second namespace. The CIDR rule allows
+	// port 53 of the resolver address. So the forward chain accepts a
+	// query that the VM forwards instead of sending it to the DNS
+	// proxy. Keep the rule, so that only the interception can keep a
+	// query from the resolver address. The DNS proxy answers a query
+	// for the name of the FQDN rule. The CIDR and the name of this
+	// policy match the addresses in dns6_forward.sh and the name in
+	// dns6forward.go.
+	{
+		name: "vm-container-ipv6-dns",
+		config: `egress:
+  - toFQDNs:
+      - matchName: "tdns6-name"
+    toPorts:
+      - ports:
+          - port: "80"
+            protocol: TCP
+  - toCIDR:
+      - "fd00:d5::/64"
+    toPorts:
+      - ports:
+          - port: "53"
+            protocol: TCP
+          - port: "53"
+            protocol: UDP
+`,
+		verify: verifyForwardedIPv6DNS,
 	},
 
 	// VM-specific tests (not in container suite).

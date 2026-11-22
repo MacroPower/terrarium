@@ -20,6 +20,7 @@ type Assertion struct {
 	File     string   `json:"file,omitempty"`
 	Pattern  string   `json:"pattern,omitempty"`
 	Domain   string   `json:"domain,omitempty"`
+	Network  string   `json:"network,omitempty"`
 	UID      string   `json:"uid,omitempty"`
 	Desc     string   `json:"desc"`
 	Cmd      string   `json:"cmd,omitempty"`
