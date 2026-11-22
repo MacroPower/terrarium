@@ -1539,6 +1539,35 @@ egressDeny:
 		},
 	},
 
+	// Forwarded TCP to an egressDeny CIDR. The FQDN rule gives port 80
+	// a DNAT rule, so the VM sends the forwarded TCP of that port to
+	// Envoy. The firewall accepts each connection that Envoy opens, so
+	// the firewall must keep a connection to the egressDeny CIDR away
+	// from the DNAT rule. The forward chain then drops the connection.
+	// The client is a container on the bridge network. The verify hook
+	// builds a service namespace that holds one address inside the CIDR
+	// and one inside its except range. The CIDR, the except range, and
+	// the names of this policy match the addresses in
+	// deny_cidr_forward.sh and the names in denycidrforward.go.
+	{
+		name: "vm-container-deny-cidr",
+		config: `egress:
+  - toFQDNs:
+      - matchName: "tdeny-denied"
+      - matchName: "tdeny-except"
+    toPorts:
+      - ports:
+          - port: "80"
+            protocol: TCP
+egressDeny:
+  - toCIDRSet:
+      - cidr: "10.212.0.0/24"
+        except:
+          - "10.212.0.128/25"
+`,
+		verify: verifyForwardedDenyCIDR,
+	},
+
 	// VM-specific tests (not in container suite).
 	{
 		name:   "vm-multi-uid",
