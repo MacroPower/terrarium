@@ -87,8 +87,7 @@ var (
 )
 
 // crossBuildSystems returns the GOOS values of CROSS_GOOS in the Go
-// Taskfile. The cross-build task builds the terrarium command for each
-// value.
+// Taskfile. The cross-build task builds the root module for each value.
 func crossBuildSystems(t *testing.T) []string {
 	t.Helper()
 
@@ -214,15 +213,11 @@ func platformFiles(t *testing.T, sources []moduleSource, platform string) string
 // cross-build task stands for. The function reads the files of the
 // module in root with [moduleSources]. For each GOOS value of systems,
 // it takes the set of files that the go command matches for that system
-// on the architecture arch. That set stands in for the files that the
-// build of the task compiles. A build stands for each platform that
-// matches the same set of files, because no build constraint of the
-// module tells those platforms apart.
-//
-// The stand-in holds the files of every package of the module. The task
-// compiles only the packages that the terrarium command imports on each
-// system. It does not compile the files of the other packages, such as
-// dnsproxy/transparent_other.go on windows.
+// on the architecture arch. The task builds every package of the
+// module, so its build for that system compiles the files of the set. A
+// build stands for each platform that matches the same set of files,
+// because no build constraint of the module tells those platforms
+// apart.
 //
 // The function skips each platform whose GOOS value is in
 // [crossBuildUnsupported], because the command does not build for it.
@@ -253,8 +248,10 @@ func crossBuildGaps(t *testing.T, root string, systems []string, arch string, pl
 }
 
 // TestLintRunsCrossBuild checks that the lint task runs the cross-build
-// task. It also checks that the cross-build task builds the terrarium
-// command without cgo for each system of CROSS_GOOS.
+// task. It also checks that the cross-build task builds every package of
+// the root module without cgo for each system of CROSS_GOOS. A build of
+// the terrarium command alone compiles only the packages that the
+// command imports on that system.
 func TestLintRunsCrossBuild(t *testing.T) {
 	t.Parallel()
 
@@ -269,7 +266,7 @@ func TestLintRunsCrossBuild(t *testing.T) {
 	// not replace a variable that the shell exports.
 	assert.Regexp(t,
 		`(?m)^ {2}cross-build:\n`+body+` {6}- for: \{ var: CROSS_GOOS \}\n`+
-			` {8}cmd: CGO_ENABLED=0 GOOS=\{\{\.ITEM\}\} go build -o /dev/null \./cmd/terrarium\n`,
+			` {8}cmd: CGO_ENABLED=0 GOOS=\{\{\.ITEM\}\} go build -o /dev/null \./\.\.\.\n`,
 		string(tasks),
 	)
 
@@ -285,13 +282,7 @@ func TestLintRunsCrossBuild(t *testing.T) {
 // for each set of files of the root module that the go command matches
 // for one of its platforms. The test fails when a build constraint tells
 // apart two platforms and CROSS_GOOS holds a system for only one of
-// them. The task then never builds the command with the files of the
-// other platform.
-//
-// The task compiles only the packages that the command imports on each
-// system. A file of another package, such as
-// dnsproxy/transparent_other.go on windows, counts toward the set of
-// files of its platforms. But the task does not compile it.
+// them. The task then never compiles the files of the other platform.
 //
 // The test does not compare the platforms of the systems in
 // [crossBuildUnsupported], because the command does not build for them.

@@ -12,7 +12,7 @@ It is designed to closely align with CiliumNetworkPolicy semantics.
 
 ```bash
 task format    # Format and tidy code, run generators, update the Lima vendorHash and the go.sum of the Dagger modules
-task lint      # golangci-lint, go mod tidy check, Lima vendorHash check, Dagger module go.sum check, cross-build of cmd/terrarium, prettier
+task lint      # golangci-lint, go mod tidy check, Lima vendorHash check, Dagger module go.sum check, cross-build of the root module, prettier
 task test      # Run all tests (unit + integration)
 task check     # Local gate: lint + test (tools on the devbox PATH, no Dagger)
 task check:all # Everything CI runs (adds security + GitHub config + releaser, via Dagger)
@@ -114,14 +114,14 @@ download`, so it needs each dependency of the two modules in the module cache,
 or internet access to download it. Renovate runs `update` when it changes a
 dependency in one of the two `go.mod` files.
 
-The `go:cross-build` task builds `cmd/terrarium` for each system of `CROSS_GOOS`
-in `.taskfiles/go/Taskfile.yaml`. `task lint` runs it, because golangci-lint and
-the tests compile only the files of the host system. The releases hold builds
-for Linux and macOS only, and `terrarium proxy` returns an error on a system
-that is not a Unix system.
+The `go:cross-build` task builds every package of the root module for each
+system of `CROSS_GOOS` in `.taskfiles/go/Taskfile.yaml`. `task lint` runs it,
+because golangci-lint and the tests compile only the files of the host system.
+The releases hold builds for Linux and macOS only, and `terrarium proxy` returns
+an error on a system that is not a Unix system.
 
 ```bash
-task go:cross-build # Build cmd/terrarium for each system of CROSS_GOOS, with CGO_ENABLED=0
+task go:cross-build # Build the root module for each system of CROSS_GOOS, with CGO_ENABLED=0
 ```
 
 `CROSS_GOOS` holds one system for each class of system that the build
@@ -132,7 +132,7 @@ constraints of the root module tell apart.
 - `freebsd` stands for FreeBSD and OpenBSD.
 - `windows` stands for Windows.
 
-Without cgo, the command builds for each system on a different set of
+Without cgo, the terrarium command builds for each system on a different set of
 architectures.
 
 - linux, darwin, freebsd, openbsd, and windows build on amd64 and on arm64.
@@ -150,8 +150,8 @@ platforms that `go tool dist list` prints, without the platforms of
 `crossBuildUnsupported`. It fails when a build constraint tells apart two of
 those platforms and `CROSS_GOOS` holds a system for only one of them. Add a
 system for the other platform to `CROSS_GOOS` then. The test compares the files
-of every package of the root module. But the task compiles only the packages
-that the command imports on each system.
+of every package of the root module without the test files. The task compiles
+the same files.
 
 The task builds only for the architecture of the host. So it fails on a host
 whose architecture a system of `CROSS_GOOS` does not support, such as an amd64
@@ -167,6 +167,12 @@ inverse constraint that declares the same names, as
 `cmd/terrarium/envoyguard_other.go` does for `cmd/terrarium/envoyguard.go`. The
 task does not compile the test files, and the test files of `cmd/terrarium` do
 not compile for Windows.
+
+When a whole package works only on one system, give every file of the package
+the constraint instead. For example, each file of `privdrop` has
+`//go:build linux`, and so does each of its test files. The go command leaves
+such a package out of the build for each system that the constraint excludes.
+Import the package only from a file that has the same constraint.
 
 The tests of the task have the package `internal/crossbuild` to themselves. They
 walk the directories of the root module. So the go command runs them again

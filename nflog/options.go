@@ -1,3 +1,5 @@
+//go:build linux
+
 package nflog
 
 import "log/slog"

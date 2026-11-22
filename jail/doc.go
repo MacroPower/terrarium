@@ -1,8 +1,13 @@
+//go:build linux
+
 // Package jail arms an AppArmor profile transition on the current
 // thread and then calls execve to enter confinement. It implements
 // the hidden "terrarium jail" subcommand, which trusted callers use
 // to voluntarily downgrade into [terrarium.workload] before running
 // untrusted code.
+//
+// The package builds only for Linux, because AppArmor is a feature of
+// the Linux kernel.
 //
 // The caller must hold [runtime.LockOSThread] before calling [Exec].
 // The reason differs from [privdrop]: here, the write to

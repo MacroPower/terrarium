@@ -1,3 +1,5 @@
+//go:build linux
+
 // Package nflog ingests kernel nfnetlink_log events into the
 // [eventstore.Store]. Rules in the firewall package emit
 // `log group N prefix "..."` directives whose payload is a
@@ -9,6 +11,9 @@
 // names its destination. An event holds a rule index when the prefix
 // of its log rule names an egress rule. When the prefix names an
 // egressDeny rule, the reason of the event names that rule.
+//
+// The package builds only for Linux, because nfnetlink_log is a
+// feature of the Linux kernel.
 //
 // The reader is consumptive only. It never mutates kernel rules, and
 // the data plane is unaffected by its liveness or backpressure. When

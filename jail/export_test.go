@@ -1,3 +1,5 @@
+//go:build linux
+
 package jail
 
 // Config is a test-only alias for [config].

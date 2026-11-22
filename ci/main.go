@@ -143,8 +143,8 @@ func (m *Ci) runTask(ctx context.Context, target string) error {
 }
 
 // Lint runs the lint gate (golangci-lint, go mod tidy check, vendorHash
-// check, go.sum check of the Dagger modules, cross-build of the terrarium
-// command, prettier) inside the devbox environment. It mirrors `task lint`.
+// check, go.sum check of the Dagger modules, cross-build of the root
+// module, prettier) inside the devbox environment. It mirrors `task lint`.
 //
 // +check
 func (m *Ci) Lint(ctx context.Context) error {
