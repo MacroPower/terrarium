@@ -307,7 +307,7 @@ the files that the proxy writes while it runs:
 
 | Flag             | Effect in proxy mode                                                                                                 |
 | ---------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `--ready-file`   | The proxy creates this file after its own Envoy answers on the listen address and removes it on exit.                |
+| `--ready-file`   | The proxy creates this file after its own Envoy answers on the listen address and removes it at its shutdown.        |
 | `--envoy-log`    | Envoy writes its process log to this file. The `logging.envoy.path` policy setting overrides the flag.               |
 | `--envoy-config` | The proxy writes the Envoy bootstrap to `envoy-proxy-<bind-address>-<http-port>.yaml` in the directory of this path. |
 
@@ -329,9 +329,10 @@ each other, see [Stats event store](#stats-event-store).
 
 A script that starts the proxy can wait for the ready file before it
 sends requests. The proxy removes a ready file from an earlier run at
-startup, so the file exists only while the proxy is ready. When
-`--ready-file` names a directory, the proxy exits with an error and
-leaves the directory in place.
+startup, and it removes its own ready file at its shutdown. On Linux,
+the file stays after a proxy that dies without the shutdown, and it then
+exists while no proxy listens. When `--ready-file` names a directory,
+the proxy exits with an error and leaves the directory in place.
 
 At most one proxy serves an address. A proxy that does not serve its
 address exits with an error that names the address, and it does not
@@ -383,16 +384,27 @@ with SIGHUP ignored, such as under `nohup`, keep ignoring it.
 
 Envoy does not outlive a proxy that a signal kills without the shutdown,
 such as a SIGKILL or a SIGQUIT (`Ctrl-\`). The listen address is
-therefore free for the next proxy. On Linux, the kernel kills Envoy when
-the proxy dies. On macOS, the proxy starts a guard process,
-`terrarium envoy-guard`, before it starts Envoy, and the guard process
-kills Envoy when the proxy dies. The guard process ignores the signals
-that end or stop a Go program by default, such as SIGHUP, SIGINT,
-SIGQUIT, SIGTERM, SIGSEGV, and SIGTSTP.
+therefore free for the next proxy. A proxy that dies without the
+shutdown does not remove its ready file, and it does not remove its
+access log socket. The following table lists what happens on each system
+after the proxy dies.
+
+| System | Envoy                                                    | The ready file and the access log socket                    |
+| ------ | -------------------------------------------------------- | ----------------------------------------------------------- |
+| Linux  | The kernel kills Envoy.                                  | Both files stay.                                            |
+| macOS  | The guard process, `terrarium envoy-guard`, kills Envoy. | The guard process removes both files before it kills Envoy. |
+
+On Linux, the next proxy that names the same ready file removes the file
+at startup. The next proxy that uses the same socket path replaces the
+socket.
+
+On macOS, the proxy starts the guard process before it starts Envoy. The
+guard process ignores the signals that end or stop a Go program by
+default, such as SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGSEGV, and SIGTSTP.
 It therefore keeps running when you send one of those signals by process
 name, such as with `pkill -QUIT terrarium`. A SIGKILL or a SIGSTOP of
-the guard process leaves Envoy without that protection, and so does a
-SIGEMT on macOS.
+the guard process leaves Envoy without a guard, and so does a SIGEMT.
+When the proxy then dies, Envoy keeps running, and both files stay.
 
 The wait is at most `envoy.drainTimeout`, which defaults to 5 seconds. With
 a longer flush interval, the proxy might not record the requests of the last

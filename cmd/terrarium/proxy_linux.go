@@ -3,8 +3,10 @@ package main
 import "syscall"
 
 // proxyEnvoyGuarded reports whether [Proxy] starts an [envoyGuard] for
-// its Envoy. On Linux, the parent-death signal of the kernel does the
-// work of the guard, so Proxy starts none.
+// its Envoy. On Linux, the parent-death signal of the kernel kills
+// Envoy when the proxy dies, so Proxy does not start a guard. The
+// kernel does not remove the files that a guard removes. See
+// [guardProxyFile].
 const proxyEnvoyGuarded = false
 
 // proxyEnvoyProcAttr returns the process attributes of the Envoy that

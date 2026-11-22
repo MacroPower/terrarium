@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -9,7 +10,9 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strings"
 	"syscall"
+	"time"
 )
 
 // envoyGuardCommand is the first argument of the terrarium process
@@ -20,6 +23,17 @@ const envoyGuardCommand = "envoy-guard"
 // stdout after it ignores the signals of [envoyGuardIgnoredSignals].
 // [startEnvoyGuard] returns only after it has read that text.
 const envoyGuardReady = "ready\n"
+
+// envoyGuardPathEnd is the byte that ends each path that
+// [envoyGuard.removeOnDeath] writes to the guard pipe. A file path
+// cannot hold that byte.
+const envoyGuardPathEnd = 0
+
+// envoyGuardRemoveWait is the longest time that the guard process
+// waits for the removal of its files before it kills its group. The
+// removal of a local file takes far less. A file system that does not
+// answer, such as a network mount, can hold a removal for longer.
+const envoyGuardRemoveWait = time.Second
 
 // envoyGuardIgnoredSignals are the signals that the guard process
 // ignores. Go ends or stops a process on each of them by default. A Go
@@ -54,8 +68,9 @@ var envoyGuardIgnoredSignals = []os.Signal{
 }
 
 // envoyGuard is a process that kills the Envoy of a proxy when the
-// proxy dies without a shutdown. [Proxy] starts one on the systems
-// whose kernel has no parent-death signal.
+// proxy dies without a shutdown. Before the kill, it removes the files
+// that the proxy named to it, such as the ready file. [Proxy] starts
+// one on the systems whose kernel has no parent-death signal.
 //
 // The guard process leads a process group of its own, and the proxy
 // starts Envoy in that group with [envoyGuard.procAttr]. The guard
@@ -65,22 +80,28 @@ var envoyGuardIgnoredSignals = []os.Signal{
 // ends, and the guard process sends SIGKILL to its group. See
 // [envoyGuardMain] for the process.
 //
+// The proxy writes to the pipe the path of each file that must not
+// outlive it, see [envoyGuard.removeOnDeath]. The guard process
+// removes those files after its read ends and before it sends the
+// signal, because the signal kills the guard process as well.
+//
 // The guard process runs before Envoy starts, so a proxy that dies at
 // any moment leaves no Envoy behind. The guard process ignores the
 // signals of [envoyGuardIgnoredSignals], so few signals end or stop
 // the proxy and the guard process together. Those signals are SIGKILL,
 // SIGSTOP, and the signals of one system, such as the SIGEMT of macOS.
-// Each of them leaves Envoy running without a guard. So does each of
-// them sent to the guard process alone, and so does a fault of the
-// guard process.
+// Each of them leaves Envoy running without a guard, and leaves the
+// files of [envoyGuard.removeOnDeath] in place. So does each of them
+// sent to the guard process alone, and so does a fault of the guard
+// process.
 //
 // Start instances with [startEnvoyGuard], and stop them with
 // [envoyGuard.stop].
 type envoyGuard struct {
 	cmd *exec.Cmd
 
-	// The write end of the pipe that the guard process reads. The
-	// proxy never writes to it.
+	// The write end of the pipe that the guard process reads. Only
+	// [envoyGuard.removeOnDeath] writes to it.
 	pipe *os.File
 }
 
@@ -199,9 +220,41 @@ func (g *envoyGuard) procAttr() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{Setpgid: true, Pgid: g.cmd.Process.Pid}
 }
 
+// removeOnDeath names the file at path to the guard process. When the
+// proxy dies without a shutdown, the guard process removes that file
+// before it kills its group. The guard process leaves a directory at
+// path in place, and it removes a symbolic link, not the target of the
+// link.
+//
+// The guard process resolves a relative path against its working
+// directory, which is the working directory of the proxy at the start
+// of the guard.
+//
+// The method returns [errEnvoyGuardPath] for an empty path and for a
+// path that holds a NUL byte. That byte ends each path on the guard
+// pipe. The method also returns the error of the write to the pipe,
+// for example after the guard process has died. After an error, the
+// guard process does not remove the file.
+func (g *envoyGuard) removeOnDeath(path string) error {
+	if path == "" || strings.IndexByte(path, envoyGuardPathEnd) >= 0 {
+		return fmt.Errorf("%w: %q", errEnvoyGuardPath, path)
+	}
+
+	_, err := g.pipe.Write(append([]byte(path), envoyGuardPathEnd))
+	if err != nil {
+		return fmt.Errorf("writing to the envoy guard pipe: %w", err)
+	}
+
+	return nil
+}
+
 // stop sends SIGKILL to each process in the group of the guard, and
 // waits until the guard process has exited. A caller that wants a
 // graceful stop of Envoy must therefore stop Envoy first.
+//
+// The signal kills the guard process before the pipe closes. A stop
+// therefore leaves the files of [envoyGuard.removeOnDeath] in place,
+// and the caller removes them itself.
 //
 // The signal comes from stop itself, so stop does not depend on the
 // read of the guard process. The process ID of the guard names its
@@ -230,14 +283,20 @@ func (g *envoyGuard) stop(ctx context.Context) {
 // envoyGuardMain is the entrypoint of the guard process of an
 // [envoyGuard]. It ignores the signals of [envoyGuardIgnoredSignals],
 // writes [envoyGuardReady] to stdout, and reads stdin until the read
-// ends. Then it sends SIGKILL to each process of its own process
-// group, which includes itself. It does not return.
+// ends. Then it removes the files whose paths it read, and sends
+// SIGKILL to each process of its own process group, which includes
+// itself. It does not return.
 //
 // The read ends when each write end of the pipe on stdin has closed.
 // The process that started the guard holds the only write end, so the
 // read ends when that process closes the pipe or dies. An error also
 // ends the read, because a guard that cannot read the pipe cannot
 // learn that the process died.
+//
+// The signal also kills the guard process, so the files go first. See
+// [readEnvoyGuardPaths] for the paths and [removeEnvoyGuardFiles] for
+// the removal, which delays the signal by at most
+// [envoyGuardRemoveWait].
 //
 // The process must lead its process group, as the process of
 // [startEnvoyGuard] does. For every other process, envoyGuardMain
@@ -262,10 +321,12 @@ func envoyGuardMain() {
 		os.Exit(1)
 	}
 
-	_, err = io.Copy(io.Discard, os.Stdin)
+	paths, err := readEnvoyGuardPaths(os.Stdin)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "terrarium %s: reading stdin: %v\n", envoyGuardCommand, err)
 	}
+
+	removeEnvoyGuardFiles(paths, removeFile, envoyGuardRemoveWait)
 
 	err = syscall.Kill(0, syscall.SIGKILL)
 	if err != nil {
@@ -275,4 +336,55 @@ func envoyGuardMain() {
 	// The signal has killed this process unless the kill returned an
 	// error.
 	os.Exit(1)
+}
+
+// readEnvoyGuardPaths reads r until the read ends, and returns the
+// paths that r held. [envoyGuardPathEnd] ends each path. The function
+// drops the bytes after the last [envoyGuardPathEnd], which are the
+// start of a path that the writer did not finish.
+//
+// The error is nil when the read ends at the end of r. After another
+// error, the function still returns the paths that it read before.
+func readEnvoyGuardPaths(r io.Reader) ([]string, error) {
+	var paths []string
+
+	br := bufio.NewReader(r)
+
+	for {
+		path, err := br.ReadString(envoyGuardPathEnd)
+		if errors.Is(err, io.EOF) {
+			return paths, nil
+		}
+
+		if err != nil {
+			return paths, fmt.Errorf("reading the paths of the envoy guard: %w", err)
+		}
+
+		paths = append(paths, path[:len(path)-1])
+	}
+}
+
+// removeEnvoyGuardFiles calls remove for each path of paths and
+// returns after the last call. It returns earlier when the calls take
+// longer than wait. A file system that does not answer therefore
+// cannot keep the guard process from the kill of its group.
+func removeEnvoyGuardFiles(paths []string, remove func(path string) error, wait time.Duration) {
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		for _, path := range paths {
+			err := remove(path)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "terrarium %s: removing %s: %v\n", envoyGuardCommand, path, err)
+			}
+		}
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(wait):
+		fmt.Fprintf(os.Stderr, "terrarium %s: removing the files took longer than %s\n", envoyGuardCommand, wait)
+	}
 }

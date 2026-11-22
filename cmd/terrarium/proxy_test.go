@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -2417,4 +2418,172 @@ func TestProxyHelper(t *testing.T) {
 	// a signal reaches this process.
 	err := Proxy(t.Context(), usr, noManagedEnvoy(), opts)
 	require.NoError(t, err)
+}
+
+// proxyReadyHelperDirEnv names the variable that makes
+// [TestProxyReadyHelper] run [Proxy]. Its value is the directory of
+// the files of that proxy.
+const proxyReadyHelperDirEnv = "TERRARIUM_TEST_PROXY_READY_HELPER_DIR"
+
+// The names of the files of [TestProxyReadyHelper] in its directory.
+const (
+	// proxyReadyHelperBinDir is the directory of the stub envoy and
+	// of the files that the stub writes.
+	proxyReadyHelperBinDir = "bin"
+	// proxyReadyHelperReadyFile is the ready file of the proxy.
+	proxyReadyHelperReadyFile = "ready"
+	// proxyReadyHelperSocket is the access log socket of the proxy.
+	proxyReadyHelperSocket = "accesslog.sock"
+)
+
+// TestProxyDeathFiles checks which files outlive a proxy that a signal
+// kills without a shutdown. A helper process runs a proxy that is
+// ready and that records stats. The proxy has therefore created its
+// ready file and its access log socket. The test kills the helper
+// with SIGKILL.
+//
+// With a guard, the guard process must remove both files. Without one,
+// no process acts on the death of the proxy, and both files stay. See
+// [guardProxyFile].
+func TestProxyDeathFiles(t *testing.T) {
+	t.Parallel()
+
+	// The path of the socket must fit in a Unix socket address.
+	dir := shortTempDir(t)
+	binDir := filepath.Join(dir, proxyReadyHelperBinDir)
+
+	require.NoError(t, os.Mkdir(binDir, 0o755))
+
+	stub, started, _ := stubEnvoyScript(binDir)
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, envoyCommand), []byte(stub), 0o755))
+
+	helper := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestProxyReadyHelper$")
+
+	helper.Env = append(os.Environ(),
+		proxyReadyHelperDirEnv+"="+dir,
+		"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+	)
+
+	require.NoError(t, helper.Start())
+
+	readyFile := filepath.Join(dir, proxyReadyHelperReadyFile)
+	socket := filepath.Join(dir, proxyReadyHelperSocket)
+
+	// The proxy opens the socket before it creates the ready file.
+	requireReadyFile(t, readyFile)
+	require.FileExists(t, socket)
+
+	pid := stubPID(t, started)
+
+	// A stub that the death of the helper does not kill runs on
+	// after the test. The error is ESRCH when the stub has exited.
+	t.Cleanup(func() {
+		syscall.Kill(pid, syscall.SIGKILL) //nolint:errcheck,gosec // see comment above.
+	})
+
+	require.NoError(t, helper.Process.Signal(syscall.SIGKILL))
+
+	err := helper.Wait()
+
+	var exitErr *exec.ExitError
+
+	require.ErrorAs(t, err, &exitErr)
+
+	assert.Eventually(t, func() bool {
+		return processEnded(pid)
+	}, 5*time.Second, 10*time.Millisecond, "envoy must not outlive the proxy")
+
+	if !proxyEnvoyGuarded {
+		assert.FileExists(t, readyFile, "no process removes the ready file of a dead proxy without a guard")
+		assert.FileExists(t, socket, "no process removes the socket of a dead proxy without a guard")
+
+		return
+	}
+
+	assert.Eventually(t, func() bool {
+		_, readyErr := os.Lstat(readyFile)
+		_, socketErr := os.Lstat(socket)
+
+		return errors.Is(readyErr, os.ErrNotExist) && errors.Is(socketErr, os.ErrNotExist)
+	}, 5*time.Second, 10*time.Millisecond, "the guard must remove the ready file and the access log socket")
+}
+
+// TestProxyReadyHelper runs [Proxy] with the envoy on PATH and answers
+// the probe of that proxy. The proxy records stats, so it opens its
+// access log socket and then creates its ready file.
+// [TestProxyDeathFiles] starts the helper in a process of its own and
+// kills it. The helper skips in every other run of the tests.
+func TestProxyReadyHelper(t *testing.T) {
+	t.Parallel()
+
+	dir := os.Getenv(proxyReadyHelperDirEnv)
+	if dir == "" {
+		t.Skip("runs only in the helper process of another test")
+	}
+
+	// The test that started this process wrote the stub.
+	_, started, _ := stubEnvoyScript(filepath.Join(dir, proxyReadyHelperBinDir))
+
+	policy := "stats:\n" +
+		"  enabled: true\n" +
+		"  path: " + filepath.Join(dir, "stats.db") + "\n" +
+		"  socket: " + filepath.Join(dir, proxyReadyHelperSocket) + "\n" +
+		"egress: []\n"
+
+	usr := stubProxyUser(t, dir, policy)
+	usr.ReadyFile = filepath.Join(dir, proxyReadyHelperReadyFile)
+
+	opts := proxyOptions{
+		envoyPath:   envoyCommand,
+		bindAddress: loopbackIPv4,
+		httpPort:    freePort(t),
+	}
+
+	errCh := make(chan error, 1)
+
+	go func() {
+		errCh <- Proxy(t.Context(), usr, noManagedEnvoy(), opts)
+	}()
+
+	// The stub never listens, so the helper answers the probe.
+	requireStubStarted(t, started)
+	serveProxyProbe(t, started, usr, opts)
+
+	// The test kills this process before the proxy returns.
+	require.NoError(t, <-errCh)
+}
+
+// TestGuardProxyFile checks that [guardProxyFile] names its path to
+// the guard, and that it does nothing without a guard. It also checks
+// that the function logs the error of a guard that cannot take the
+// path. A pipe of the test stands for the guard pipe.
+//
+//nolint:paralleltest // replaces the default logger.
+func TestGuardProxyFile(t *testing.T) {
+	logs := captureLogs(t)
+
+	const path = "/run/terrarium/ready"
+
+	guardProxyFile(t.Context(), nil, path)
+
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+
+	guard := &envoyGuard{pipe: w}
+
+	guardProxyFile(t.Context(), guard, path)
+	require.NoError(t, w.Close())
+
+	got, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.NoError(t, r.Close())
+
+	assert.Equal(t, path+"\x00", string(got))
+	assert.Empty(t, logs.String())
+
+	// The test closed the write end of the pipe, so the write fails.
+	guardProxyFile(t.Context(), guard, path)
+
+	assert.Contains(t, logs.String(), "file stays when the proxy dies without a shutdown")
+	assert.Contains(t, logs.String(), "path="+path)
 }

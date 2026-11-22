@@ -49,6 +49,14 @@ var (
 	// proxy removes the ready file at startup and on exit, and it must
 	// not remove a directory.
 	ErrReadyFileIsDir = errors.New("ready file is a directory")
+
+	// The error of [removeFile] for a directory at its path, which
+	// removeFile leaves in place.
+	errFileIsDir = errors.New("file is a directory")
+
+	// The error of [envoyGuard.removeOnDeath] for a path that it
+	// cannot name to the guard process.
+	errEnvoyGuardPath = errors.New("path is empty or holds a NUL byte")
 )
 
 // The loopback addresses. The proxy binds loopbackIPv4 by default, and
@@ -299,25 +307,63 @@ func createReadyFile(path string) error {
 // It returns [ErrReadyFileIsDir] and leaves path in place when path is
 // a directory. It removes a symbolic link, not the target of the link.
 func removeReadyFile(path string) error {
+	err := removeFile(path)
+	if errors.Is(err, errFileIsDir) {
+		return fmt.Errorf("%w: %s", ErrReadyFileIsDir, path)
+	}
+
+	if err != nil {
+		return fmt.Errorf("removing ready file: %w", err)
+	}
+
+	return nil
+}
+
+// removeFile removes the file at path. A missing file is not an error.
+//
+// It returns [errFileIsDir] and leaves path in place when path is a
+// directory. It removes a symbolic link, not the target of the link.
+func removeFile(path string) error {
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 
 	if err != nil {
-		return fmt.Errorf("checking ready file: %w", err)
+		return err //nolint:wrapcheck // the callers name the file.
 	}
 
 	if info.IsDir() {
-		return fmt.Errorf("%w: %s", ErrReadyFileIsDir, path)
+		return errFileIsDir
 	}
 
 	err = os.Remove(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("removing ready file: %w", err)
+		return err //nolint:wrapcheck // the callers name the file.
 	}
 
 	return nil
+}
+
+// guardProxyFile names the file at path to the guard process of guard,
+// which then removes the file when the proxy dies without a shutdown.
+// See [envoyGuard.removeOnDeath]. A nil guard is the guard of a system
+// where [proxyEnvoyGuarded] is false. The function then does nothing,
+// and the file stays after such a death.
+//
+// A proxy serves without the removal, so guardProxyFile logs an error
+// and does not return it.
+func guardProxyFile(ctx context.Context, guard *envoyGuard, path string) {
+	if guard == nil {
+		return
+	}
+
+	err := guard.removeOnDeath(path)
+	if err != nil {
+		slog.WarnContext(ctx, "proxy: file stays when the proxy dies without a shutdown",
+			slog.String("path", path),
+			slog.Any("err", err))
+	}
 }
 
 // GenerateProxy reads the policy from usr.ConfigPath and generates
@@ -874,10 +920,9 @@ func newProbeToken() (string, error) {
 //
 // When usr.ReadyFile is set, Proxy creates that file after its own
 // Envoy answers on the listen address and removes it before it returns.
-// Proxy also removes a ready file that an earlier run left behind, so
-// the file exists only while the proxy is ready. Proxy returns
-// [ErrReadyFileIsDir] before it starts Envoy when usr.ReadyFile is a
-// directory.
+// Proxy also removes a ready file that an earlier run left behind.
+// Proxy returns [ErrReadyFileIsDir] before it starts Envoy when
+// usr.ReadyFile is a directory.
 //
 // Proxy returns [ErrListenAddressUnavailable] before it starts Envoy
 // when it cannot bind the listen address, for example because another
@@ -937,6 +982,12 @@ func newProbeToken() (string, error) {
 // and the guard process kills Envoy when the proxy dies. See
 // [envoyGuard] for the guard. When the guard process does not start,
 // Proxy returns an error and does not start Envoy.
+//
+// A proxy that dies without a shutdown removes neither usr.ReadyFile
+// nor its access log socket. On Linux, both files stay until the next
+// proxy that names them starts, so usr.ReadyFile can exist while no
+// proxy listens. On every other system, the guard process removes both
+// files before it kills Envoy. See [guardProxyFile].
 //
 // SIGINT, SIGTERM, and SIGHUP shut the proxy down. A hangup of the
 // terminal sends SIGHUP to the proxy and not to Envoy, so the proxy
@@ -1142,10 +1193,21 @@ func Proxy(ctx context.Context, usr *config.User, inst *envoybin.Installer, opts
 		if accessLogSrv != nil {
 			defer accessLogSrv.Shutdown(context.WithoutCancel(ctx))
 
+			// The shutdown of the server removes the socket. The
+			// guard learns the path only after the proxy has opened
+			// the socket. The guard of a proxy that opened none
+			// therefore never removes the socket of another proxy.
+			guardProxyFile(ctx, guard, proxyStatsSocket(cfg, opts))
+
 			flushWait = accessLogFlushWait(cfg, envoySettings.DrainTimeout.Duration)
 		}
 
 		if usr.ReadyFile != "" {
+			// The guard learns the path before the file exists, so
+			// the file never exists without a guard for it. Proxy
+			// removed an earlier file at this path when it started.
+			guardProxyFile(ctx, guard, usr.ReadyFile)
+
 			err = createReadyFile(usr.ReadyFile)
 			if err != nil {
 				stopEnvoy(ctx, proc, envoySettings.DrainTimeout.Duration)

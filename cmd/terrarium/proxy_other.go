@@ -6,7 +6,8 @@ import "syscall"
 
 // proxyEnvoyGuarded reports whether [Proxy] starts an [envoyGuard] for
 // its Envoy. Only Linux can make the kernel stop Envoy when the proxy
-// dies, so on every other system Proxy starts a guard.
+// dies, so on every other system Proxy starts a guard. The guard also
+// removes the files that [guardProxyFile] names to it.
 const proxyEnvoyGuarded = true
 
 // proxyEnvoyProcAttr returns the process attributes of the Envoy that
