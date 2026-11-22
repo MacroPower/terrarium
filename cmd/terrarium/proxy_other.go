@@ -8,6 +8,10 @@ import "syscall"
 // its Envoy. Only Linux can make the kernel stop Envoy when the proxy
 // dies, so on every other system Proxy starts a guard. The guard also
 // removes the files that [guardProxyFile] names to it.
+//
+// A guard runs only on a Unix system. On every other system,
+// [checkEnvoyGuard] returns an error, and Proxy returns that error
+// before it changes a file or installs Envoy.
 const proxyEnvoyGuarded = true
 
 // proxyEnvoyProcAttr returns the process attributes of the Envoy that

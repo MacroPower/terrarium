@@ -12,7 +12,7 @@ It is designed to closely align with CiliumNetworkPolicy semantics.
 
 ```bash
 task format    # Format and tidy code, run generators, update the Lima vendorHash and the go.sum of the Dagger modules
-task lint      # golangci-lint, go mod tidy check, Lima vendorHash check, Dagger module go.sum check, prettier
+task lint      # golangci-lint, go mod tidy check, Lima vendorHash check, Dagger module go.sum check, cross-build of cmd/terrarium, prettier
 task test      # Run all tests (unit + integration)
 task check     # Local gate: lint + test (tools on the devbox PATH, no Dagger)
 task check:all # Everything CI runs (adds security + GitHub config + releaser, via Dagger)
@@ -113,6 +113,66 @@ the requirement and its hashes land in one commit. `update` runs `go mod
 download`, so it needs each dependency of the two modules in the module cache,
 or internet access to download it. Renovate runs `update` when it changes a
 dependency in one of the two `go.mod` files.
+
+The `go:cross-build` task builds `cmd/terrarium` for each system of `CROSS_GOOS`
+in `.taskfiles/go/Taskfile.yaml`. `task lint` runs it, because golangci-lint and
+the tests compile only the files of the host system. The releases hold builds
+for Linux and macOS only, and `terrarium proxy` returns an error on a system
+that is not a Unix system.
+
+```bash
+task go:cross-build # Build cmd/terrarium for each system of CROSS_GOOS, with CGO_ENABLED=0
+```
+
+`CROSS_GOOS` holds one system for each class of system that the build
+constraints of the root module tell apart.
+
+- `linux` stands for Linux.
+- `darwin` stands for macOS.
+- `freebsd` stands for FreeBSD and OpenBSD.
+- `windows` stands for Windows.
+
+Without cgo, the command builds for each system on a different set of
+architectures.
+
+- linux, darwin, freebsd, openbsd, and windows build on amd64 and on arm64.
+  `modernc.org/libc` and `modernc.org/sqlite` do not support several other
+  architectures of these systems, such as `linux/mips64le`, `linux/ppc64`,
+  `freebsd/arm`, and `openbsd/386`.
+- android builds only on arm64.
+- aix, dragonfly, illumos, ios, js, netbsd, plan9, solaris, and wasip1 do not
+  build.
+
+`crossBuildUnsupported` in `internal/crossbuild/crossbuild_test.go` lists the
+systems that the command does not build for on amd64 or on arm64, with the
+reason for each. `TestCrossBuildCoversEachPlatform` in that package compares the
+platforms that `go tool dist list` prints, without the platforms of
+`crossBuildUnsupported`. It fails when a build constraint tells apart two of
+those platforms and `CROSS_GOOS` holds a system for only one of them. Add a
+system for the other platform to `CROSS_GOOS` then. The test compares the files
+of every package of the root module. But the task compiles only the packages
+that the command imports on each system.
+
+The task builds only for the architecture of the host. So it fails on a host
+whose architecture a system of `CROSS_GOOS` does not support, such as an amd64
+host when `CROSS_GOOS` holds `android`. The test also fails when a file of the
+root module has a build constraint that names an architecture, such as a file
+named `sum_amd64.go`. No value of `CROSS_GOOS` fixes that failure. Keep such
+code out of the root module, or extend the task and the test to build for each
+architecture.
+
+When code names a system call that some systems do not have, put the code in a
+file with a build constraint, such as `//go:build unix`. Add a file with the
+inverse constraint that declares the same names, as
+`cmd/terrarium/envoyguard_other.go` does for `cmd/terrarium/envoyguard.go`. The
+task does not compile the test files, and the test files of `cmd/terrarium` do
+not compile for Windows.
+
+The tests of the task have the package `internal/crossbuild` to themselves. They
+walk the directories of the root module. So the go command runs them again
+after a change to any file in those directories, such as `README.md`. In a
+package of their own, such a change does not run the slower tests of another
+package again. Keep other tests out of that package.
 
 ## Architecture
 

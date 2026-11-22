@@ -52,6 +52,29 @@ vars:
           *) printf './%s/... ' "$m" ;;
         esac
       done
+  # CROSS_GOOS holds one GOOS value for each class of system that the build
+  # constraints of the root module tell apart. linux stands for Linux, darwin
+  # for macOS, freebsd for FreeBSD and OpenBSD, and windows for Windows.
+  # TestCrossBuildCoversEachPlatform in the `internal/crossbuild` package
+  # fails when a class does not have a value in the list.
+  #
+  # Without cgo, the terrarium command builds for linux, darwin, freebsd,
+  # openbsd, and windows on amd64 and on arm64, and for android only on
+  # arm64. It does not build for aix, dragonfly, illumos, ios, js, netbsd,
+  # plan9, solaris, or wasip1. modernc.org/libc and modernc.org/sqlite do
+  # not support several other architectures of the systems that build, such
+  # as `linux/mips64le`, `linux/ppc64`, `freebsd/arm`, and `openbsd/386`.
+  # crossBuildUnsupported in the `internal/crossbuild` package lists the
+  # systems that the command does not build for on amd64 or on arm64.
+  #
+  # The cross-build task builds only for the architecture of the host. So
+  # it fails on a host whose architecture a system of the list does not
+  # support, such as an amd64 host when the list holds android. The test
+  # also fails when a file of the root module has a build constraint that
+  # names an architecture. No value of the list fixes that failure. Keep
+  # such code out of the root module, or extend the task and the test to
+  # build for each architecture.
+  CROSS_GOOS: linux darwin freebsd windows
   TEST_TIMEOUT: 30m
   # Test names matching this regex are integration tests: go:test skips them,
   # go:test:integration selects them.
@@ -204,6 +227,43 @@ tasks:
       hashes.
     sources: *go-mod-sum-sources
     cmd: go run ./cmd/modsum check
+
+  # cross-build compiles the files of the terrarium command that lint and
+  # test leave out. golangci-lint and `go test` compile only the files of
+  # the host system. On a Linux host, they therefore never compile a file
+  # with the build constraint `!linux`. The build for each system of
+  # CROSS_GOOS compiles the command and each package of the root module that
+  # the command imports on that system. The task runs in the root of the
+  # repository, where `**/*.go` also matches the files of the other
+  # workspace modules. A change to one of those files runs the builds again
+  # and does not change their result. This file sets CROSS_GOOS, so it is a
+  # source too. Each command sets CGO_ENABLED itself, because the `env` key
+  # of a task does not replace a variable that the shell exports.
+  cross-build:
+    desc: Builds the terrarium command for each system of CROSS_GOOS
+    summary: |
+      Runs `go build -o /dev/null ./cmd/terrarium` with GOOS set to each
+      value of CROSS_GOOS in turn. Each build sets CGO_ENABLED=0, as the
+      release build does, so the builds do not need a C compiler for the
+      other systems. That value replaces a CGO_ENABLED that the shell
+      exports. The task exits non-zero when the command does not build for
+      one of the systems. It writes no binary, and it does not compile the
+      test files.
+
+      A file that names a system call of one system fails the build for
+      the other systems. Give that file a build constraint, and add a file
+      with the inverse constraint that declares the same names.
+    sources:
+      - "**/*.go"
+      - go.mod
+      - go.sum
+      - go.work
+      - go.work.sum
+      - devbox.lock
+      - .taskfiles/go/Taskfile.yaml
+    cmds:
+      - for: { var: CROSS_GOOS }
+        cmd: CGO_ENABLED=0 GOOS={{.ITEM}} go build -o /dev/null ./cmd/terrarium
 
   # test, test:integration, and test:cover are deliberately not fingerprinted
   # with `sources`. The go command caches the result of each test package.

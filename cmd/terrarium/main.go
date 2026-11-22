@@ -18,6 +18,10 @@ import (
 	"go.jacobcolvin.com/terrarium/envoybin"
 )
 
+// envoyGuardCommand is the first argument of the terrarium process
+// that runs [envoyGuardMain] in place of the command tree.
+const envoyGuardCommand = "envoy-guard"
+
 func main() {
 	platformDispatch(os.Args)
 

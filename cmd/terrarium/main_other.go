@@ -9,10 +9,11 @@ import (
 )
 
 // platformDispatch intercepts the hidden envoy-guard entrypoint before
-// cobra parsing. The proxy starts that entrypoint as the guard process
-// of its Envoy, see [envoyGuard]. The jail and exec re-exec entrypoints
-// exist only for the Linux data plane (AppArmor confinement and
-// capability-aware privilege drops).
+// cobra parsing. On a Unix system, the proxy starts that entrypoint as
+// the guard process of its Envoy, see [envoyGuard]. On every other
+// system, the entrypoint prints an error and exits with status 1. The
+// jail and exec re-exec entrypoints exist only for the Linux data plane
+// (AppArmor confinement and capability-aware privilege drops).
 func platformDispatch(args []string) {
 	if len(args) > 1 && args[1] == envoyGuardCommand {
 		envoyGuardMain()

@@ -1,3 +1,5 @@
+//go:build unix
+
 package main
 
 import (
@@ -14,10 +16,6 @@ import (
 	"syscall"
 	"time"
 )
-
-// envoyGuardCommand is the first argument of the terrarium process
-// that runs [envoyGuardMain] in place of the command tree.
-const envoyGuardCommand = "envoy-guard"
 
 // envoyGuardReady is the text that the guard process writes to its
 // stdout after it ignores the signals of [envoyGuardIgnoredSignals].
@@ -72,6 +70,11 @@ var envoyGuardIgnoredSignals = []os.Signal{
 // that the proxy named to it, such as the ready file. [Proxy] starts
 // one on the systems whose kernel has no parent-death signal.
 //
+// The guard process needs the process groups and the signals of a Unix
+// system. On every other system, [checkEnvoyGuard] and
+// [startEnvoyGuard] return an error that wraps [errors.ErrUnsupported],
+// and no guard process runs.
+//
 // The guard process leads a process group of its own, and the proxy
 // starts Envoy in that group with [envoyGuard.procAttr]. The guard
 // process reads a pipe, and the proxy holds the one write end of that
@@ -103,6 +106,13 @@ type envoyGuard struct {
 	// The write end of the pipe that the guard process reads. Only
 	// [envoyGuard.removeOnDeath] writes to it.
 	pipe *os.File
+}
+
+// checkEnvoyGuard returns an error when a guard process cannot run on
+// this system. It returns nil on each Unix system. [Proxy] calls it
+// before it changes a file or starts a process.
+func checkEnvoyGuard() error {
+	return nil
 }
 
 // startEnvoyGuard starts a guard process and returns its

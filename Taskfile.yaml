@@ -33,7 +33,14 @@ tasks:
   lint:
     desc: Runs all lint targets
     deps:
-      [go:lint, go:tidy:check, go:vendor-hash:check, go:mod-sum:check, fmt:lint]
+      [
+        go:lint,
+        go:tidy:check,
+        go:vendor-hash:check,
+        go:mod-sum:check,
+        go:cross-build,
+        fmt:lint,
+      ]
 
   test:
     desc: Runs all test targets (unit and integration)

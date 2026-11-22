@@ -981,7 +981,10 @@ func newProbeToken() (string, error) {
 // On every other system, Proxy starts a guard process before Envoy,
 // and the guard process kills Envoy when the proxy dies. See
 // [envoyGuard] for the guard. When the guard process does not start,
-// Proxy returns an error and does not start Envoy.
+// Proxy returns an error and does not start Envoy. The guard process
+// runs only on a Unix system. On every other system, such as Windows,
+// Proxy returns an error that wraps [errors.ErrUnsupported] before it
+// changes a file or installs Envoy.
 //
 // A proxy that dies without a shutdown removes neither usr.ReadyFile
 // nor its access log socket. On Linux, both files stay until the next
@@ -1003,6 +1006,15 @@ func newProbeToken() (string, error) {
 // without a wait for the startup timeout, and the error also wraps
 // [ErrEnvoyExited] and gives the exit status of Envoy.
 func Proxy(ctx context.Context, usr *config.User, inst *envoybin.Installer, opts proxyOptions) error {
+	// A system where the guard process cannot run fails here, before
+	// Proxy changes a file or installs Envoy.
+	if proxyEnvoyGuarded {
+		err := checkEnvoyGuard()
+		if err != nil {
+			return err
+		}
+	}
+
 	ctx, stop := signal.NotifyContext(ctx, proxyShutdownSignals()...)
 	defer stop()
 
