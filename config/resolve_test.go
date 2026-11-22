@@ -832,6 +832,168 @@ func TestResolveRulesForPort(t *testing.T) {
 	}
 }
 
+// TestResolveRulesHTTPRuleDedup checks which HTTP rules of one domain
+// the resolver merges into one rule. Two rules merge only when they
+// hold the same Method, Path, and Host, the same Headers, and the same
+// HeaderMatches. The order of the Headers and of the HeaderMatches of a
+// rule does not count. The merged rule is the first of the two.
+func TestResolveRulesHTTPRuleDedup(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		rules []config.HTTPRule
+		// merged is true when the resolver keeps only the first rule.
+		merged bool
+	}{
+		"equals sign in the header name or in the value": {
+			rules: []config.HTTPRule{
+				{HeaderMatches: []config.HeaderMatch{{Name: "a", Value: "b=c"}}},
+				{HeaderMatches: []config.HeaderMatch{{Name: "a=b", Value: "c"}}},
+			},
+		},
+		"colon in the value or before the mismatch action": {
+			rules: []config.HTTPRule{
+				{HeaderMatches: []config.HeaderMatch{{Name: "a", Value: "b:"}}},
+				{HeaderMatches: []config.HeaderMatch{{Name: "a", Value: "b", Mismatch: ":"}}},
+			},
+		},
+		"one headerMatch whose value reads as a second headerMatch": {
+			rules: []config.HTTPRule{
+				{HeaderMatches: []config.HeaderMatch{{Name: "a", Value: "b:\x01c=d"}}},
+				{HeaderMatches: []config.HeaderMatch{{Name: "a", Value: "b"}, {Name: "c", Value: "d"}}},
+			},
+		},
+		"one header whose name reads as two headers": {
+			rules: []config.HTTPRule{
+				{Headers: []string{"a\x00b"}},
+				{Headers: []string{"a", "b"}},
+			},
+		},
+		"host that reads as a host and a header": {
+			rules: []config.HTTPRule{
+				{Host: "h\x00x"},
+				{Host: "h", Headers: []string{"x"}},
+			},
+		},
+		"path that reads as a path and a host": {
+			rules: []config.HTTPRule{
+				{Path: "/p\x00h", Host: "x"},
+				{Path: "/p", Host: "h\x00x"},
+			},
+		},
+		"method that reads as a method and a path": {
+			rules: []config.HTTPRule{
+				{Method: "GET\x00/p", Path: "/q"},
+				{Method: "GET", Path: "/p\x00/q"},
+			},
+		},
+		"header that reads as a headerMatch": {
+			rules: []config.HTTPRule{
+				{Headers: []string{"x\x01a=b:"}},
+				{Headers: []string{"x"}, HeaderMatches: []config.HeaderMatch{{Name: "a", Value: "b"}}},
+			},
+		},
+		"headerMatches with different mismatch actions": {
+			rules: []config.HTTPRule{
+				{HeaderMatches: []config.HeaderMatch{{Name: "X-A", Value: "1", Mismatch: config.MismatchLOG}}},
+				{HeaderMatches: []config.HeaderMatch{{Name: "X-A", Value: "1", Mismatch: config.MismatchADD}}},
+			},
+		},
+		"header one time and two times": {
+			rules: []config.HTTPRule{
+				{Headers: []string{"X-A"}},
+				{Headers: []string{"X-A", "X-A"}},
+			},
+		},
+		"same fields": {
+			rules: []config.HTTPRule{
+				{
+					Method: "GET", Path: "/v1/", Host: "api.example.com",
+					Headers:       []string{"X-A"},
+					HeaderMatches: []config.HeaderMatch{{Name: "X-B", Value: "1", Mismatch: config.MismatchLOG}},
+				},
+				{
+					Method: "GET", Path: "/v1/", Host: "api.example.com",
+					Headers:       []string{"X-A"},
+					HeaderMatches: []config.HeaderMatch{{Name: "X-B", Value: "1", Mismatch: config.MismatchLOG}},
+				},
+			},
+			merged: true,
+		},
+		"same headers in another order": {
+			rules: []config.HTTPRule{
+				{Headers: []string{"X-A", "X-B"}},
+				{Headers: []string{"X-B", "X-A"}},
+			},
+			merged: true,
+		},
+		"same headerMatches in another order": {
+			rules: []config.HTTPRule{
+				{HeaderMatches: []config.HeaderMatch{{Name: "X-A", Value: "1"}, {Name: "X-B", Value: "2"}}},
+				{HeaderMatches: []config.HeaderMatch{{Name: "X-B", Value: "2"}, {Name: "X-A", Value: "1"}}},
+			},
+			merged: true,
+		},
+		"same headerMatches of one header and one value in another order": {
+			rules: []config.HTTPRule{
+				{HeaderMatches: []config.HeaderMatch{
+					{Name: "X-A", Value: "1", Mismatch: config.MismatchLOG},
+					{Name: "X-A", Value: "1"},
+				}},
+				{HeaderMatches: []config.HeaderMatch{
+					{Name: "X-A", Value: "1"},
+					{Name: "X-A", Value: "1", Mismatch: config.MismatchLOG},
+				}},
+			},
+			merged: true,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			require.Len(t, tt.rules, 2)
+
+			// resolve returns the HTTP rules of the domain for port 80,
+			// and checks that the rules of all ports are the same.
+			resolve := func(rules ...config.HTTPRule) []config.ResolvedHTTPRule {
+				cfg := &config.Config{Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "api.example.com"}},
+					ToPorts: []config.PortRule{{
+						Ports: []config.Port{{Port: "80"}},
+						Rules: &config.L7Rules{HTTP: rules},
+					}},
+				})}
+
+				forPort := cfg.ResolveRulesForPort(t.Context(), 80)
+				require.Len(t, forPort, 1)
+				assert.Equal(t, forPort, cfg.ResolveRules(t.Context()))
+
+				return forPort[0].HTTPRules
+			}
+
+			first := config.ResolvedHTTPRule(tt.rules[0])
+			second := config.ResolvedHTTPRule(tt.rules[1])
+
+			got := resolve(tt.rules[0], tt.rules[1])
+			reversed := resolve(tt.rules[1], tt.rules[0])
+
+			if tt.merged {
+				assert.Equal(t, []config.ResolvedHTTPRule{first}, got)
+				assert.Equal(t, []config.ResolvedHTTPRule{second}, reversed)
+
+				return
+			}
+
+			assert.ElementsMatch(t, []config.ResolvedHTTPRule{first, second}, got)
+			// The order of the result does not depend on the order
+			// of the rules in the config.
+			assert.Equal(t, got, reversed)
+		})
+	}
+}
+
 func TestResolveOpenPorts(t *testing.T) {
 	t.Parallel()
 

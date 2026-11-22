@@ -190,36 +190,15 @@ func (e *ruleSetEntry) setsFor(rules []ResolvedHTTPRule) [][]int {
 // httpRulesKey returns a key that differs for two rule lists with
 // different results of [MismatchRuleSets] or [validateMismatchRules].
 // Two rule lists get the same key only when they hold the same rules in
-// the same order. The key holds each field of each rule in order. It
-// puts the length of each string and of each list before its content,
-// so the bytes of one field never read as another field.
+// the same order. The key holds the number of rules, and then the
+// fields of each rule as [writeHTTPRuleKey] writes them.
 func httpRulesKey(rules []ResolvedHTTPRule) string {
 	var b strings.Builder
 
-	writeString := func(s string) {
-		fmt.Fprintf(&b, "%d:%s", len(s), s)
-	}
-
-	fmt.Fprintf(&b, "%d;", len(rules))
+	writeKeyCount(&b, len(rules))
 
 	for _, hr := range rules {
-		writeString(hr.Method)
-		writeString(hr.Path)
-		writeString(hr.Host)
-
-		fmt.Fprintf(&b, "%d;", len(hr.Headers))
-
-		for _, h := range hr.Headers {
-			writeString(h)
-		}
-
-		fmt.Fprintf(&b, "%d;", len(hr.HeaderMatches))
-
-		for _, hm := range hr.HeaderMatches {
-			writeString(hm.Name)
-			writeString(hm.Value)
-			writeString(string(hm.Mismatch))
-		}
+		writeHTTPRuleKey(&b, hr)
 	}
 
 	return b.String()

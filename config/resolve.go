@@ -1,80 +1,114 @@
 package config
 
 import (
+	"cmp"
 	"context"
 	"net"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 )
 
-// httpRuleKey returns a canonical string key for deduplicating
-// [ResolvedHTTPRule] entries. The key includes all fields (method,
-// path, host, headers, header matches) so that rules differing only
-// in header constraints are not collapsed.
+// httpRuleKey returns the key that deduplicates [ResolvedHTTPRule]
+// entries. Two rules get the same key only when they have the same
+// Method, Path, and Host, the same Headers, and the same HeaderMatches.
+// Two HeaderMatches entries are the same when they have the same Name,
+// Value, and Mismatch.
+//
+// The key does not depend on the order of the Headers or of the
+// HeaderMatches. Two rules that differ only in that order therefore get
+// the same key. The key holds both lists in sorted order. It holds each
+// field as [writeHTTPRuleKey] writes it, so the bytes of one field
+// never read as another field.
 func httpRuleKey(hr ResolvedHTTPRule) string {
+	hr.Headers = slices.Clone(hr.Headers)
+	slices.Sort(hr.Headers)
+
+	hr.HeaderMatches = slices.Clone(hr.HeaderMatches)
+	slices.SortFunc(hr.HeaderMatches, func(a, b HeaderMatch) int {
+		return cmp.Or(
+			cmp.Compare(a.Name, b.Name),
+			cmp.Compare(a.Value, b.Value),
+			cmp.Compare(a.Mismatch, b.Mismatch),
+		)
+	})
+
 	var b strings.Builder
 
-	b.WriteString(hr.Method)
-	b.WriteByte('\x00')
-	b.WriteString(hr.Path)
-	b.WriteByte('\x00')
-	b.WriteString(hr.Host)
-
-	if len(hr.Headers) > 0 {
-		sorted := make([]string, len(hr.Headers))
-		copy(sorted, hr.Headers)
-		sort.Strings(sorted)
-
-		for _, h := range sorted {
-			b.WriteByte('\x00')
-			b.WriteString(h)
-		}
-	}
-
-	if len(hr.HeaderMatches) > 0 {
-		sorted := make([]HeaderMatch, len(hr.HeaderMatches))
-		copy(sorted, hr.HeaderMatches)
-		sort.Slice(sorted, func(i, j int) bool {
-			if sorted[i].Name != sorted[j].Name {
-				return sorted[i].Name < sorted[j].Name
-			}
-
-			return sorted[i].Value < sorted[j].Value
-		})
-
-		for _, hm := range sorted {
-			b.WriteByte('\x01')
-			b.WriteString(hm.Name)
-			b.WriteByte('=')
-			b.WriteString(hm.Value)
-			b.WriteByte(':')
-			b.WriteString(string(hm.Mismatch))
-		}
-	}
+	writeHTTPRuleKey(&b, hr)
 
 	return b.String()
 }
 
-// sortHTTPRules sorts resolved HTTP rules by path, method, host, then
-// by full canonical key for deterministic output when those fields tie.
-func sortHTTPRules(rules []ResolvedHTTPRule) {
-	sort.Slice(rules, func(i, j int) bool {
-		if rules[i].Path != rules[j].Path {
-			return rules[i].Path < rules[j].Path
-		}
+// writeHTTPRuleKey writes the fields of hr to b. It writes the Method,
+// the Path, the Host, and each Headers entry, and then the Name, the
+// Value, and the Mismatch of each HeaderMatches entry. It puts the
+// length of each string and of each list before its content, so the
+// bytes of one field never read as another field. Two rules therefore
+// give the same bytes only when they hold the same fields, with the
+// Headers and the HeaderMatches in the same order.
+func writeHTTPRuleKey(b *strings.Builder, hr ResolvedHTTPRule) {
+	writeKeyString(b, hr.Method)
+	writeKeyString(b, hr.Path)
+	writeKeyString(b, hr.Host)
 
-		if rules[i].Method != rules[j].Method {
-			return rules[i].Method < rules[j].Method
-		}
+	writeKeyCount(b, len(hr.Headers))
 
-		if rules[i].Host != rules[j].Host {
-			return rules[i].Host < rules[j].Host
-		}
+	for _, h := range hr.Headers {
+		writeKeyString(b, h)
+	}
 
-		return httpRuleKey(rules[i]) < httpRuleKey(rules[j])
+	writeKeyCount(b, len(hr.HeaderMatches))
+
+	for _, hm := range hr.HeaderMatches {
+		writeKeyString(b, hm.Name)
+		writeKeyString(b, hm.Value)
+		writeKeyString(b, string(hm.Mismatch))
+	}
+}
+
+// writeKeyString writes the length of s, a colon, and s to b.
+func writeKeyString(b *strings.Builder, s string) {
+	b.WriteString(strconv.Itoa(len(s)))
+	b.WriteByte(':')
+	b.WriteString(s)
+}
+
+// writeKeyCount writes n and a semicolon to b.
+func writeKeyCount(b *strings.Builder, n int) {
+	b.WriteString(strconv.Itoa(n))
+	b.WriteByte(';')
+}
+
+// keyedHTTPRule holds a [ResolvedHTTPRule] and its [httpRuleKey].
+type keyedHTTPRule struct {
+	key  string
+	rule ResolvedHTTPRule
+}
+
+// sortedHTTPRules returns the rules of keyed, sorted by path, method,
+// and host, and then by key. Each entry of keyed must have its own key.
+// The key then decides the order of two rules that tie on path, method,
+// and host. The order therefore does not depend on the order of keyed.
+// It sorts keyed in place.
+func sortedHTTPRules(keyed []keyedHTTPRule) []ResolvedHTTPRule {
+	slices.SortFunc(keyed, func(a, b keyedHTTPRule) int {
+		return cmp.Or(
+			cmp.Compare(a.rule.Path, b.rule.Path),
+			cmp.Compare(a.rule.Method, b.rule.Method),
+			cmp.Compare(a.rule.Host, b.rule.Host),
+			cmp.Compare(a.key, b.key),
+		)
 	})
+
+	rules := make([]ResolvedHTTPRule, len(keyed))
+	for i, kr := range keyed {
+		rules[i] = kr.rule
+	}
+
+	return rules
 }
 
 // Prefixes for nftables set names. Set names are built by
@@ -259,16 +293,18 @@ func (c *Config) ResolveRulesForPort(ctx context.Context, port int) []ResolvedRu
 			// Deduplicate HTTP rules by all fields (method,
 			// path, host, headers, header matches).
 			seen := make(map[string]bool, len(m.httpRules))
+			keyed := make([]keyedHTTPRule, 0, len(m.httpRules))
+
 			for _, hr := range m.httpRules {
 				k := httpRuleKey(hr)
 				if !seen[k] {
 					seen[k] = true
 
-					r.HTTPRules = append(r.HTTPRules, hr)
+					keyed = append(keyed, keyedHTTPRule{key: k, rule: hr})
 				}
 			}
 
-			sortHTTPRules(r.HTTPRules)
+			r.HTTPRules = sortedHTTPRules(keyed)
 		}
 
 		result = append(result, r)
@@ -500,12 +536,12 @@ func (c *Config) ResolveRules(ctx context.Context) []ResolvedRule {
 		m := byDomain[d]
 		r := ResolvedRule{Domain: d}
 		if !m.unrestricted && len(m.httpRules) > 0 {
-			r.HTTPRules = make([]ResolvedHTTPRule, 0, len(m.httpRules))
-			for _, hr := range m.httpRules {
-				r.HTTPRules = append(r.HTTPRules, hr)
+			keyed := make([]keyedHTTPRule, 0, len(m.httpRules))
+			for k, hr := range m.httpRules {
+				keyed = append(keyed, keyedHTTPRule{key: k, rule: hr})
 			}
 
-			sortHTTPRules(r.HTTPRules)
+			r.HTTPRules = sortedHTTPRules(keyed)
 		}
 
 		result = append(result, r)
