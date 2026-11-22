@@ -542,6 +542,16 @@ func isReadOnly(err error) bool {
 	return errors.As(err, &serr) && serr.Code()&0xff == sqlite3.SQLITE_READONLY
 }
 
+// isReadOnlyDirectory reports whether err is the
+// SQLITE_READONLY_DIRECTORY result of SQLite. A connection gets that
+// result when it must create a missing `-wal` file or journal file in
+// a directory where the caller lacks the permission to create files.
+func isReadOnlyDirectory(err error) bool {
+	var serr *sqlite.Error
+
+	return errors.As(err, &serr) && serr.Code() == sqlite3.SQLITE_READONLY_DIRECTORY
+}
+
 // applySchema reads the user_version pragma and applies any pending
 // migrations. A version 0 (fresh) database lands on [schemaVersion] in
 // one step via [schemaSQL]. A database of an earlier version migrates

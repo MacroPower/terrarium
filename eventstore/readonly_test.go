@@ -393,3 +393,169 @@ func TestOpenReadOnly_KeepsFilesItCannotWrite(t *testing.T) {
 		})
 	}
 }
+
+// setDirMode sets the mode of dir. The end of the test gives the
+// caller its write access back, so that the test can remove the
+// directory.
+func setDirMode(t *testing.T, dir string, mode os.FileMode) {
+	t.Helper()
+
+	require.NoError(t, os.Chmod(dir, mode))
+
+	t.Cleanup(func() { assert.NoError(t, os.Chmod(dir, 0o755)) })
+}
+
+// A store that closes cleanly with no reader open removes the `-wal`
+// file. A reader that lacks the permission to create files in the
+// directory cannot create the `-wal` file again. The reader then reads
+// the database file alone and does not create a file.
+func TestOpenReadOnly_DirectoryItCannotWrite(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the mode of a directory")
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "stats.db")
+	closedStore(t, path)
+
+	want, err := os.ReadFile(path)
+	require.NoError(t, err)
+
+	setDirMode(t, dir, 0o555)
+
+	db, err := eventstore.OpenReadOnly(t.Context(), path)
+	require.NoError(t, err)
+
+	for range 2 {
+		assert.Equal(t, 1, countInstances(t, db))
+	}
+
+	_, err = db.ExecContext(t.Context(), `DELETE FROM instances`)
+	require.ErrorContains(t, err, "attempt to write a readonly database")
+
+	require.NoError(t, db.Close())
+
+	assertNoWALFiles(t, path)
+
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, want, got, "the reader changed the database file")
+}
+
+// A store that opens after the reader writes to the `-wal` file. The
+// next query of the reader must read that file, also when the query
+// before it read the database file alone.
+func TestOpenReadOnly_StoreOpensInDirectoryItCannotWrite(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the mode of a directory")
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "stats.db")
+	closedStore(t, path)
+
+	setDirMode(t, dir, 0o555)
+
+	db, err := eventstore.OpenReadOnly(t.Context(), path)
+	require.NoError(t, err)
+
+	assert.Equal(t, 1, countInstances(t, db))
+
+	setDirMode(t, dir, 0o755)
+
+	store, err := eventstore.Open(t.Context(), path)
+	require.NoError(t, err)
+
+	setDirMode(t, dir, 0o555)
+
+	// The instance row of the open store is a frame of the `-wal` file.
+	assert.Equal(t, 2, countInstances(t, db))
+
+	require.NoError(t, db.Close())
+
+	setDirMode(t, dir, 0o755)
+
+	require.NoError(t, store.Close())
+
+	assertNoWALFiles(t, path)
+}
+
+func TestOpenReader_DirectoryItCannotWrite(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the mode of a directory")
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "stats.db")
+	closedStore(t, path)
+
+	setDirMode(t, dir, 0o555)
+
+	reader, err := eventstore.OpenReader(t.Context(), path)
+	require.NoError(t, err)
+
+	instances, err := reader.Instances(t.Context())
+	require.NoError(t, err)
+	assert.Len(t, instances, 1)
+
+	require.NoError(t, reader.Close())
+
+	assertNoWALFiles(t, path)
+}
+
+// A `-wal` file that the reader cannot open can hold commits that the
+// database file lacks. SQLite reports such a file with an error other
+// than SQLITE_READONLY_DIRECTORY. The reader returns that error and
+// does not read the database file alone.
+func TestOpenReadOnly_WALItCannotOpen(t *testing.T) {
+	t.Parallel()
+
+	tcs := map[string]struct {
+		// setup writes the database file at path and its `-wal` file.
+		setup func(t *testing.T, path string)
+		// skipRoot holds the reason that the case skips for root, or
+		// the empty string.
+		skipRoot string
+	}{
+		"write-ahead log with frames that the caller cannot read": {
+			setup: func(t *testing.T, path string) {
+				t.Helper()
+
+				stoppedStore(t, path)
+				require.NoError(t, os.Chmod(path+"-wal", 0o000))
+			},
+			skipRoot: "root ignores the mode of a file",
+		},
+		"write-ahead log that is a directory": {
+			setup: func(t *testing.T, path string) {
+				t.Helper()
+
+				closedStore(t, path)
+				require.NoError(t, os.Mkdir(path+"-wal", 0o755))
+			},
+		},
+	}
+
+	for name, tc := range tcs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			if tc.skipRoot != "" && os.Geteuid() == 0 {
+				t.Skip(tc.skipRoot)
+			}
+
+			path := filepath.Join(t.TempDir(), "stats.db")
+			tc.setup(t, path)
+
+			db, err := eventstore.OpenReadOnly(t.Context(), path)
+			require.ErrorContains(t, err, "unable to open database file")
+			assert.Nil(t, db)
+		})
+	}
+}
