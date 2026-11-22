@@ -91,3 +91,39 @@ jobs:
           module: ci/tests
           cloud-token: ${{ secrets.DAGGER_CLOUD_TOKEN }}
           enable-github-summary: "true"
+
+  # Runs the tests of the terrarium command on macOS. Every other job of this
+  # workflow runs on Linux, where the kernel kills Envoy when `terrarium proxy`
+  # dies. On every other system, the proxy starts a guard process that kills
+  # Envoy, and only this job runs the guard on the kernel of macOS. The
+  # functions of the `ci` toolchain run in Linux containers. This job
+  # therefore installs the Go version of go.work on the runner and runs the
+  # tests there.
+  #
+  # The runner does not have envoy on PATH, so the tests that start a real
+  # Envoy skip. The tests of the guard and of the proxy start a stub in its
+  # place.
+  #
+  # TestValidateWorkflowTestsOnMacOS in `cmd/terrarium` reads this job, so
+  # change the job and the test together.
+  test-macos:
+    name: test (macos)
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # The job compiles the tests of one package, so a cache saves it little
+      # time.
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.work
+          cache: false
+
+      # The -count flag turns off the test cache.
+      - name: Test the terrarium command
+        run: go test -race -count=1 ./cmd/terrarium

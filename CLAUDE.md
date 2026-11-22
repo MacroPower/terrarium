@@ -27,6 +27,21 @@ The `ci` module composes the shared toolchains from github.com/MacroPower/x
 `dagger.json`; the `dagger` CLI must be on PATH and match the pinned
 `engineVersion`.
 
+The `validate` workflow also runs the tests of `cmd/terrarium` on a macOS
+runner, without Dagger or devbox. On macOS, `terrarium proxy` starts a guard
+process that kills Envoy when the proxy dies. The Linux jobs do not run the
+guard on the macOS kernel.
+
+The `actions/setup-go` step of the macOS job installs the Go version of
+`go.work` on the runner. The runner does not have `envoy` on PATH, so the tests
+that start a real Envoy skip there. `TestValidateWorkflowTestsOnMacOS` in
+`cmd/terrarium` reads the job, so change the job and the test together. The job
+runs this command:
+
+```bash
+go test -race -count=1 ./cmd/terrarium
+```
+
 The `cmd/envoymanifest` tool maintains the Envoy pin in `envoybin/manifest.go`.
 Run its commands from the root of the repository. They need internet access.
 
