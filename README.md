@@ -378,6 +378,10 @@ proxy might not record those requests. Envoy runs outside the process
 group of the proxy, so a Ctrl-C at the terminal reaches only the proxy.
 The proxy then waits as it does for a SIGINT from `kill`.
 
+The wait for the last events is at most `envoy.drainTimeout`, which
+defaults to 5 seconds. With a longer flush interval, the proxy might not
+record the requests of the last interval before the signal.
+
 A hangup of the terminal sends SIGHUP to the proxy and not to Envoy, and
 the proxy then stops Envoy as it does after SIGTERM. Proxies that start
 with SIGHUP ignored, such as under `nohup`, keep ignoring it.
@@ -405,10 +409,6 @@ It therefore keeps running when you send one of those signals by process
 name, such as with `pkill -QUIT terrarium`. A SIGKILL or a SIGSTOP of
 the guard process leaves Envoy without a guard, and so does a SIGEMT.
 When the proxy then dies, Envoy keeps running, and both files stay.
-
-The wait is at most `envoy.drainTimeout`, which defaults to 5 seconds. With
-a longer flush interval, the proxy might not record the requests of the last
-interval before the signal.
 
 The Envoy events of a request depend on the
 [security mode](#security-modes) of the policy and on the kind of the
