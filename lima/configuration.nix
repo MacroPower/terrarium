@@ -33,14 +33,21 @@ in
   virtualisation.containerd.enable = true;
 
   # Docker (rootful + rootless). Rootless uses rootlesskit's pasta
-  # network driver by default; pasta's built-in DNS forwarder
+  # network driver by default. pasta's built-in DNS forwarder
   # (--dns-forward=10.0.2.3) drops queries under rate (upstream:
-  # containers/podman#21947). Pointing the daemon at a non-loopback IP
-  # other than 10.0.2.3 routes container queries through pasta's
-  # general UDP flow tracker instead of the buggy DNS-forwarder.
-  # Terrarium's nat_prerouting DNATs any non-loopback DNS query to
-  # 127.0.0.1:53 regardless (firewall/chains.go:1357-1368), so the
-  # specific IP is cosmetic -- 1.1.1.1 is convenient. Both daemons
+  # https://github.com/containers/podman/issues/21947). Pointing the
+  # daemon at a non-loopback IP other than 10.0.2.3 routes container
+  # queries through pasta's general UDP flow tracker instead of the
+  # buggy DNS-forwarder. Terrarium redirects the DNS queries of a
+  # container to its DNS proxy on 127.0.0.1:53 whatever their
+  # destination, so the specific IP is cosmetic, and 1.1.1.1 is
+  # convenient. pasta sends the queries of a rootless container from
+  # its own socket in the VM, so the nat_output chain redirects them
+  # (addDNSRedirect in firewall/chains.go). The VM forwards the
+  # queries of a rootful container from the kernel bridge, so the
+  # nat_prerouting chain DNATs them (addNATPreRouting and
+  # addUnrestrictedNATPreRouting in firewall/chains.go). Under a
+  # blocked policy, the FORWARD chain drops them instead. Both daemons
   # get the same setting for symmetry even though rootful (kernel
   # bridge) does not hit the pasta bug.
   #
