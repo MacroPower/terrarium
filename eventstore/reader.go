@@ -77,8 +77,11 @@ type Reader struct {
 // OpenReader creates a new [Reader] on the SQLite event store at path.
 // A path that holds no file returns an error, and OpenReader does not
 // create the file. A database with a schema newer than this package
-// supports returns [ErrSchemaTooNew]. The caller must call
-// [Reader.Close].
+// supports returns [ErrSchemaTooNew]. A database can lack its `-shm`
+// file and have a `-wal` file that is a regular file that is not empty.
+// OpenReader then returns an error that wraps [ErrMissingSHM] when the
+// caller can read the `-wal` file and cannot create the `-shm` file.
+// The caller must call [Reader.Close].
 func OpenReader(ctx context.Context, path string) (*Reader, error) {
 	db, err := OpenReadOnly(ctx, path)
 	if err != nil {

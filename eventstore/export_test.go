@@ -2,6 +2,10 @@ package eventstore
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
+	"fmt"
+	"path/filepath"
 	"time"
 )
 
@@ -10,6 +14,71 @@ import (
 // so a test can call it on a `-wal` file that holds frames.
 func RemoveWALIfEmpty(ctx context.Context, path string) error {
 	return removeWALIfEmpty(ctx, path)
+}
+
+// OpenReadOnlyWithExecHook opens the database file at path for reads
+// only, as [OpenReadOnly] does. It does not open a connection before
+// the first query. Each connection calls afterFailedExec after a
+// statement that it runs with ExecContext fails, and before the
+// connector reads the error. The first read of a connection is such a
+// statement. A test changes the files of the database in that call, as
+// a [Store] of another process does in the middle of a connect.
+func OpenReadOnlyWithExecHook(path string, afterFailedExec func()) (*sql.DB, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return nil, fmt.Errorf("opening db: %w", err)
+	}
+
+	connector, err := newReadOnlyConnector(resolved)
+	if err != nil {
+		return nil, fmt.Errorf("opening db: %w", err)
+	}
+
+	connector.driver = execHookDriver{Driver: connector.driver, afterFailedExec: afterFailedExec}
+
+	return sql.OpenDB(connector), nil
+}
+
+// execHookDriver opens each connection of the SQLite driver as an
+// [execHookConn].
+type execHookDriver struct {
+	driver.Driver
+
+	afterFailedExec func()
+}
+
+// Open opens one connection. It implements [driver.Driver].
+func (d execHookDriver) Open(name string) (driver.Conn, error) {
+	conn, err := d.Driver.Open(name)
+	if err != nil {
+		return nil, err //nolint:wrapcheck // The hook passes the error of the driver on.
+	}
+
+	sc, ok := conn.(sqliteConn)
+	if !ok {
+		return conn, nil
+	}
+
+	return execHookConn{sqliteConn: sc, afterFailedExec: d.afterFailedExec}, nil
+}
+
+// execHookConn is a connection of the SQLite driver that calls
+// afterFailedExec after each statement of ExecContext that fails.
+type execHookConn struct {
+	sqliteConn
+
+	afterFailedExec func()
+}
+
+// ExecContext runs one statement. It implements
+// [driver.ExecerContext].
+func (c execHookConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	res, err := c.sqliteConn.ExecContext(ctx, query, args)
+	if err != nil {
+		c.afterFailedExec()
+	}
+
+	return res, err //nolint:wrapcheck // The hook passes the error of the driver on.
 }
 
 // OpenWithoutWriter opens a store as [Open] does, but it does not

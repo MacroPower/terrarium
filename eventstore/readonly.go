@@ -58,7 +58,31 @@ const immutableDSNQuery = "?mode=ro&immutable=1"
 // another connection does not remove the two files.
 const firstReadQuery = `SELECT COUNT(*) FROM sqlite_master`
 
+// connectAttempts is the number of connections of [readOnlyDSNQuery]
+// that [readOnlyConnector.Connect] opens before it returns the error
+// of their first read. A [Store] that opens during an attempt changes
+// the files of the database, so the next attempt can succeed. The
+// number limits the attempts on files that do not change.
+const connectAttempts = 3
+
 var (
+	// ErrMissingSHM is the error of [OpenReadOnly] and [OpenReader],
+	// and of each query through their results, when all of these hold:
+	//
+	//   - The `-wal` file of the database is a regular file that is not
+	//     empty, and the caller can read it.
+	//   - The `-shm` file of the database is missing.
+	//   - The caller cannot create the `-shm` file, because it lacks
+	//     the permission to create files in the directory or because
+	//     the file system is read-only.
+	//
+	// SQLite reads the frames of a `-wal` file only through the `-shm`
+	// file. The frames can hold commits that the database file lacks,
+	// so the reader does not read the database file alone. A process
+	// that can create files in the directory creates the `-shm` file
+	// when it opens the database, for example with [Open].
+	ErrMissingSHM = errors.New("eventstore: the reader cannot create the missing -shm file of the database")
+
 	// WalCleanupMu lets one [removeWALIfEmpty] run at a time in this
 	// process. SQLite removes the `-wal` file only at the close of the
 	// last connection, so two calls that overlap each keep the file
@@ -109,6 +133,9 @@ var (
 //   - The caller cannot write the `-wal` file or the `-shm` file, for
 //     example when a reader of another user created them. The close
 //     cannot take the write lock, so it keeps both files.
+//   - The caller cannot create the missing `-shm` file. SQLite opens a
+//     `-wal` file only together with its `-shm` file, so the close
+//     keeps an empty `-wal` file.
 //   - Readers of two processes close at the same moment. Each of them
 //     can keep the files for the other. The next close of a reader
 //     removes them.
@@ -126,18 +153,30 @@ var (
 // that commits and closes inside that last close, before SQLite locks
 // the database file, leaves frames that the close checkpoints.
 //
-// When the `-wal` file is missing and the caller cannot create it,
-// each query reads the database file alone. The caller cannot create
-// the file in a directory where it lacks the permission to create
-// files, or on a read-only file system. A read-only bind mount of the
-// directory into a container is such a file system. A database
-// without a `-wal` file holds every commit in its database file, so
-// the query reads every commit.
+// The caller cannot create a missing `-wal` or `-shm` file in a
+// directory where it lacks the permission to create files, or on a
+// read-only file system. A read-only bind mount of the directory into
+// a container is such a file system. When a query cannot create a file
+// that it needs, its result depends on the `-wal` file:
 //
-// Each such query uses a connection of its own, which does not take a
-// lock and does not create a file. The next query looks for the `-wal`
-// file again, so it reads the writes of a [Store] that opened between
-// the two queries.
+//   - A database whose `-wal` file is missing or empty holds every
+//     commit in its database file. The query reads that file alone,
+//     so it reads every commit. A [Store] that closed cleanly removed
+//     its `-wal` file. A [Store] that opens creates an empty `-wal`
+//     file before it creates the `-shm` file.
+//   - Every other `-wal` file can hold commits that the database file
+//     lacks, and SQLite reads its frames only through the `-shm`
+//     file. The query connects again, because a [Store] that opens
+//     creates the `-shm` file before it writes its first frame. When
+//     the `-shm` file is still missing and the `-wal` file is a
+//     regular file that the caller can read, the query returns an
+//     error that wraps [ErrMissingSHM]. OpenReadOnly runs such a
+//     query, so it returns the same error.
+//
+// Each query that reads the database file alone uses a connection of
+// its own. That connection does not take a lock and does not create a
+// file. The next query looks for the `-wal` file again, so it reads the
+// writes of a [Store] that opened between the two queries.
 //
 // A [Store] that opens and then checkpoints during such a query
 // changes the database file under the query. The query can then
@@ -219,66 +258,131 @@ func newReadOnlyConnector(path string) (*readOnlyConnector, error) {
 // [driver.Connector].
 //
 // The connection has [readOnlyDSNQuery], and Connect runs
-// [firstReadQuery] on it. SQLite fails that read when the `-wal` file
-// is missing and the caller cannot create it. A database with no
-// `-wal` file holds every commit in its database file, so Connect then
-// returns an [immutableConn], which reads that file alone.
+// [firstReadQuery] on it. SQLite fails that read when it can neither
+// open nor create the `-wal` file or the `-shm` file. Connect then
+// closes the connection and checks the `-wal` file:
 //
-// Connect returns each other error of that read. A `-wal` file that
-// SQLite cannot open can hold commits that the database file lacks.
+//   - A database whose `-wal` file is missing or empty holds every
+//     commit in its database file. Connect returns an [immutableConn],
+//     which reads that file alone.
+//   - Every other `-wal` file can hold commits that the database file
+//     lacks, so Connect does not read the database file alone. A
+//     [Store] that opens creates both files and then writes its first
+//     frame. The check finds that frame when the store opened after
+//     the read failed, and the next read then succeeds. Connect
+//     therefore opens the next connection, up to [connectAttempts]
+//     connections.
+//
+// After the last attempt, Connect returns the error of the read. That
+// error wraps [ErrMissingSHM] when the `-shm` file is missing and the
+// `-wal` file is a regular file that the caller can read. Connect
+// returns every other error of the first read without another attempt.
 func (c *readOnlyConnector) Connect(ctx context.Context) (driver.Conn, error) {
-	conn, err := c.open(readOnlyDSNQuery)
-	if err != nil {
-		return nil, err
+	var readErr error
+
+	for range connectAttempts {
+		conn, err := c.open(readOnlyDSNQuery)
+		if err != nil {
+			return nil, err
+		}
+
+		_, readErr = conn.ExecContext(ctx, firstReadQuery, nil)
+		if readErr == nil {
+			return conn, nil
+		}
+
+		closeErr := conn.Close()
+		if closeErr != nil || !cannotOpenWAL(readErr) {
+			return nil, errors.Join(fmt.Errorf("connecting: %w", readErr), closeErr)
+		}
+
+		if c.walMissingOrEmpty() {
+			conn, err = c.open(immutableDSNQuery)
+			if err != nil {
+				return nil, err
+			}
+
+			return immutableConn{sqliteConn: conn}, nil
+		}
 	}
 
-	_, err = conn.ExecContext(ctx, firstReadQuery, nil)
-	if err == nil {
-		return conn, nil
+	if isCantOpen(readErr) && c.lacksSHM() {
+		return nil, fmt.Errorf("connecting: %w: %s: %w", ErrMissingSHM, c.path+"-shm", readErr)
 	}
 
-	closeErr := conn.Close()
-	if closeErr != nil || !c.cannotCreateWAL(err) {
-		return nil, errors.Join(fmt.Errorf("connecting: %w", err), closeErr)
-	}
-
-	conn, err = c.open(immutableDSNQuery)
-	if err != nil {
-		return nil, err
-	}
-
-	return immutableConn{sqliteConn: conn}, nil
+	return nil, fmt.Errorf("connecting: %w", readErr)
 }
 
-// cannotCreateWAL reports whether err says that the `-wal` file of the
-// database is missing and that SQLite cannot create it. The error is
-// the result of [firstReadQuery] on a connection of
+// cannotOpenWAL reports whether err says that SQLite can neither open
+// nor create the `-wal` file or the `-shm` file of a database. The
+// error is the result of [firstReadQuery] on a connection of
 // [readOnlyDSNQuery].
 //
-// SQLite reports the create as SQLITE_READONLY_DIRECTORY when the
-// caller lacks the permission to create files in the directory. It
-// reports every other create that fails as SQLITE_CANTOPEN, for
-// example on a read-only file system.
+// SQLite reports a missing `-wal` file that it cannot create as
+// SQLITE_READONLY_DIRECTORY when the caller lacks the permission to
+// create files in the directory. It reports each of these files as
+// SQLITE_CANTOPEN:
 //
-// SQLITE_CANTOPEN is also the result for a `-wal` file that SQLite
-// cannot open, and for a `-shm` file that SQLite can neither open nor
-// create. Such a `-wal` file can hold commits that the database file
-// lacks. For that result, cannotCreateWAL therefore checks that the
-// name of the `-wal` file is missing from the directory.
-func (c *readOnlyConnector) cannotCreateWAL(err error) bool {
-	if isReadOnlyDirectory(err) {
-		return true
+//   - A missing `-wal` file that it cannot create for another reason,
+//     for example on a read-only file system.
+//   - A `-wal` file that it cannot open.
+//   - A `-shm` file that it can neither open nor create.
+func cannotOpenWAL(err error) bool {
+	return isReadOnlyDirectory(err) || isCantOpen(err)
+}
+
+// walMissingOrEmpty reports whether the `-wal` file of the database is
+// missing or empty. The database file then holds every commit. An
+// empty `-wal` file is a regular file of zero bytes. SQLite writes the
+// header of the file together with the first frame, so such a file
+// does not hold a frame.
+//
+// An entry of another type at the name of the `-wal` file, such as a
+// directory or a FIFO, does not count as empty. File systems report
+// different sizes for an empty directory, but its type is the same on
+// every file system. Connect therefore returns the same error for such
+// an entry on every file system.
+func (c *readOnlyConnector) walMissingOrEmpty() bool {
+	// SQLite does not follow a symbolic link at the name of the `-wal`
+	// file, so the check does not follow one either.
+	info, err := os.Lstat(c.path + "-wal")
+	if err != nil {
+		return errors.Is(err, fs.ErrNotExist)
 	}
 
-	if !isCantOpen(err) {
+	return info.Mode().IsRegular() && info.Size() == 0
+}
+
+// lacksSHM reports whether the `-shm` file of the database is missing
+// and the `-wal` file is a regular file that the caller can read.
+// SQLite creates a missing `-shm` file after it opens the `-wal` file.
+// A read that fails with SQLITE_CANTOPEN on such files therefore means
+// that the caller cannot create the `-shm` file.
+//
+// An entry of another type at the name of the `-wal` file is not a
+// `-wal` file that SQLite wrote, as in
+// [readOnlyConnector.walMissingOrEmpty]. An open of a FIFO for reads
+// also waits until a process opens the FIFO for writes, so lacksSHM
+// opens only a regular file.
+func (c *readOnlyConnector) lacksSHM() bool {
+	// SQLite does not follow a symbolic link at the name of either
+	// file, so the checks do not follow one either.
+	_, err := os.Lstat(c.path + "-shm")
+	if !errors.Is(err, fs.ErrNotExist) {
 		return false
 	}
 
-	// SQLite does not follow a symbolic link at the name of the `-wal`
-	// file, so the check does not follow one either.
-	_, err = os.Lstat(c.path + "-wal")
+	info, err := os.Lstat(c.path + "-wal")
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
 
-	return errors.Is(err, fs.ErrNotExist)
+	wal, err := os.Open(c.path + "-wal")
+	if err != nil {
+		return false
+	}
+
+	return wal.Close() == nil
 }
 
 // open opens one connection to the database. The connection has the
@@ -323,8 +427,8 @@ type sqliteConn interface {
 }
 
 // immutableConn is a connection of [immutableDSNQuery]. It reads a
-// database with no `-wal` file for a caller that cannot create that
-// file.
+// database whose `-wal` file is missing or empty, for a caller that
+// can neither open nor create the `-wal` file or the `-shm` file.
 //
 // A [Store] that opens later writes to a `-wal` file, which an
 // immutableConn does not read. [immutableConn.IsValid] therefore
@@ -408,6 +512,11 @@ func walIsEmpty(path string) (bool, error) {
 // as it is. The same order applies when the cleaner does not get the
 // write lock within the busy timeout, and when it cannot take the lock
 // because the caller cannot write the `-wal` or `-shm` file.
+//
+// The pin fails its first read when SQLite can neither open nor create
+// the `-wal` file or the `-shm` file. The cleaner cannot open those
+// files either, so removeWALIfEmpty then keeps every file as it is and
+// does not return an error.
 func removeWALIfEmpty(ctx context.Context, path string) error {
 	pin, err := openHeldConn(ctx, path, readOnlyDSNQuery)
 	if err != nil {
@@ -418,7 +527,11 @@ func removeWALIfEmpty(ctx context.Context, path string) error {
 	// read of a database in the write-ahead log mode until it closes.
 	// That lock is what stops the checkpoint of the cleaner.
 	_, err = pin.conn.ExecContext(ctx, firstReadQuery)
-	if err != nil {
+
+	switch {
+	case cannotOpenWAL(err):
+		return pin.Close()
+	case err != nil:
 		return errors.Join(fmt.Errorf("pinning the write-ahead log: %w", err), pin.Close())
 	}
 

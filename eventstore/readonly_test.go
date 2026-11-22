@@ -509,11 +509,169 @@ func TestOpenReader_DirectoryItCannotWrite(t *testing.T) {
 	assertNoWALFiles(t, path)
 }
 
+// A store that opens creates the `-wal` file before the `-shm` file,
+// so a reader can find an empty `-wal` file whose `-shm` file is
+// missing. A reader that lacks the permission to create files in the
+// directory cannot create the `-shm` file. An empty `-wal` file does
+// not hold a frame, so the reader reads the database file alone and
+// does not create a file.
+func TestOpenReadOnly_EmptyWALInDirectoryItCannotWrite(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the mode of a directory")
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "stats.db")
+	closedStore(t, path)
+
+	database, err := os.ReadFile(path)
+	require.NoError(t, err)
+
+	require.NoError(t, os.WriteFile(path+"-wal", nil, 0o600))
+
+	want := map[string][]byte{"": database, "-wal": {}}
+
+	setDirMode(t, dir, 0o555)
+
+	db, err := eventstore.OpenReadOnly(t.Context(), path)
+	require.NoError(t, err)
+
+	for range 2 {
+		assert.Equal(t, 1, countInstances(t, db))
+	}
+
+	_, err = db.ExecContext(t.Context(), `DELETE FROM instances`)
+	require.ErrorContains(t, err, "attempt to write a readonly database")
+
+	require.NoError(t, db.Close())
+
+	reader, err := eventstore.OpenReader(t.Context(), path)
+	require.NoError(t, err)
+
+	instances, err := reader.Instances(t.Context())
+	require.NoError(t, err)
+	assert.Len(t, instances, 1)
+
+	require.NoError(t, reader.Close())
+
+	assertFilesEqual(t, want, path)
+	assert.NoFileExists(t, path+"-shm")
+}
+
+// SQLite reads the frames of a `-wal` file through its `-shm` file. A
+// reader that lacks the permission to create files in the directory
+// cannot create a missing `-shm` file. This `-wal` file holds commits
+// that the database file lacks, so the reader does not read the
+// database file alone. Its error names the `-shm` file.
+func TestOpenReadOnly_MissingSHMInDirectoryItCannotWrite(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the mode of a directory")
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "stats.db")
+
+	want := stoppedStore(t, path)
+	require.NoError(t, os.Remove(path+"-shm"))
+
+	setDirMode(t, dir, 0o555)
+
+	db, err := eventstore.OpenReadOnly(t.Context(), path)
+	require.ErrorIs(t, err, eventstore.ErrMissingSHM)
+	require.ErrorContains(t, err, "stats.db-shm")
+	assert.Nil(t, db)
+
+	reader, err := eventstore.OpenReader(t.Context(), path)
+	require.ErrorIs(t, err, eventstore.ErrMissingSHM)
+	assert.Nil(t, reader)
+
+	assertFilesEqual(t, want, path)
+	assert.NoFileExists(t, path+"-shm")
+}
+
+// A store of another process can open between the read of a reader
+// that fails and the check of the `-wal` file that follows. The `-wal`
+// file then holds the instance row of that store as a frame, which the
+// database file lacks. The reader must connect again and read the
+// frame.
+func TestOpenReadOnly_StoreOpensDuringConnect(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the mode of a directory")
+	}
+
+	tcs := map[string]struct {
+		// emptyWAL reports whether the database has an empty `-wal`
+		// file, without a `-shm` file, when the reader connects.
+		emptyWAL bool
+	}{
+		"no -wal file":                        {emptyWAL: false},
+		"empty -wal file without a -shm file": {emptyWAL: true},
+	}
+
+	for name, tc := range tcs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			path := filepath.Join(dir, "stats.db")
+			closedStore(t, path)
+
+			if tc.emptyWAL {
+				require.NoError(t, os.WriteFile(path+"-wal", nil, 0o600))
+			}
+
+			var store *eventstore.Store
+
+			// This cleanup runs after the cleanup of setDirMode, so the
+			// store closes in a directory that it can write.
+			t.Cleanup(func() {
+				if store != nil {
+					assert.NoError(t, store.Close())
+				}
+			})
+
+			setDirMode(t, dir, 0o555)
+
+			// The first query of db connects in the goroutine of the
+			// test, so the hook runs there too.
+			db, err := eventstore.OpenReadOnlyWithExecHook(path, func() {
+				if store != nil {
+					return
+				}
+
+				require.NoError(t, os.Chmod(dir, 0o755))
+
+				var err error
+
+				store, err = eventstore.Open(t.Context(), path)
+				require.NoError(t, err)
+				require.NoError(t, os.Chmod(dir, 0o555))
+			})
+			require.NoError(t, err)
+
+			assert.Equal(t, 2, countInstances(t, db))
+			require.NotNil(t, store)
+
+			require.NoError(t, db.Close())
+		})
+	}
+}
+
 // A `-wal` file that the reader cannot open can hold commits that the
-// database file lacks. SQLite reports such a file as SQLITE_CANTOPEN,
-// which is also its result for a `-wal` file that it cannot create on
-// a read-only file system. The `-wal` file exists here, so the reader
-// returns the error and does not read the database file alone.
+// database file lacks. SQLite reports such a file as SQLITE_CANTOPEN.
+// It reports a `-shm` file that it can neither open nor create in the
+// same way. None of these `-wal` files is an empty file, so the reader
+// returns the error and does not read the database file alone. The
+// error wraps [eventstore.ErrMissingSHM] only when the `-shm` file is
+// missing and the `-wal` file is a regular file that the reader can
+// read. In each case here, the `-shm` file exists, the reader cannot
+// read the `-wal` file, or the `-wal` entry is not a regular file.
 func TestOpenReadOnly_WALItCannotOpen(t *testing.T) {
 	t.Parallel()
 
@@ -530,6 +688,25 @@ func TestOpenReadOnly_WALItCannotOpen(t *testing.T) {
 
 				stoppedStore(t, path)
 				require.NoError(t, os.Chmod(path+"-wal", 0o000))
+			},
+			skipRoot: "root ignores the mode of a file",
+		},
+		"write-ahead log with frames that the caller cannot read and no -shm file": {
+			setup: func(t *testing.T, path string) {
+				t.Helper()
+
+				stoppedStore(t, path)
+				require.NoError(t, os.Remove(path+"-shm"))
+				require.NoError(t, os.Chmod(path+"-wal", 0o000))
+			},
+			skipRoot: "root ignores the mode of a file",
+		},
+		"write-ahead log with frames and a -shm file that the caller cannot read": {
+			setup: func(t *testing.T, path string) {
+				t.Helper()
+
+				stoppedStore(t, path)
+				require.NoError(t, os.Chmod(path+"-shm", 0o000))
 			},
 			skipRoot: "root ignores the mode of a file",
 		},
@@ -556,6 +733,7 @@ func TestOpenReadOnly_WALItCannotOpen(t *testing.T) {
 
 			db, err := eventstore.OpenReadOnly(t.Context(), path)
 			require.ErrorContains(t, err, "unable to open database file")
+			require.NotErrorIs(t, err, eventstore.ErrMissingSHM)
 			assert.Nil(t, db)
 		})
 	}
