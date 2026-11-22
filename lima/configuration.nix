@@ -32,24 +32,41 @@ in
   # Containerd for running bridge-networked test containers.
   virtualisation.containerd.enable = true;
 
-  # Docker (rootful + rootless). Rootless uses rootlesskit's pasta
-  # network driver by default. pasta's built-in DNS forwarder
-  # (--dns-forward=10.0.2.3) drops queries under rate (upstream:
-  # https://github.com/containers/podman/issues/21947). Pointing the
-  # daemon at a non-loopback IP other than 10.0.2.3 routes container
-  # queries through pasta's general UDP flow tracker instead of the
-  # buggy DNS-forwarder. Terrarium redirects the DNS queries of a
+  # Docker (rootful + rootless). Both daemons give their containers
+  # 1.1.1.1 as the DNS server. Terrarium redirects the DNS queries of a
   # container to its DNS proxy on 127.0.0.1:53 whatever their
   # destination, so the specific IP is cosmetic, and 1.1.1.1 is
-  # convenient. pasta sends the queries of a rootless container from
-  # its own socket in the VM, so the nat_output chain redirects them
-  # (addDNSRedirect in firewall/chains.go). The VM forwards the
-  # queries of a rootful container from the kernel bridge, so the
-  # nat_prerouting chain DNATs them (addNATPreRouting and
-  # addUnrestrictedNATPreRouting in firewall/chains.go). Under a
-  # blocked policy, the FORWARD chain drops them instead. Both daemons
-  # get the same setting for symmetry even though rootful (kernel
-  # bridge) does not hit the pasta bug.
+  # convenient.
+  #
+  # The VM forwards the queries of a rootful container from the kernel
+  # bridge, so the nat_prerouting chain DNATs them (addNATPreRouting and
+  # addUnrestrictedNATPreRouting in firewall/chains.go). Under a blocked
+  # policy, the FORWARD chain drops them instead.
+  #
+  # The rootful daemon needs the setting for user-defined networks,
+  # whose containers query the embedded DNS server of Docker. Without
+  # the setting, that server sends the queries to the nameserver in
+  # /etc/resolv.conf of the VM. It sends them from the network namespace
+  # of the VM instead of from the network namespace of the container
+  # (dialExtDNS in daemon/libnetwork/resolver.go of moby). The server is
+  # part of the daemon, and the daemon runs as root. The nat_output
+  # chain accepts the packets of root before the DNS redirect
+  # (addDNSRedirect in firewall/chains.go), so those queries skip the
+  # DNS proxy.
+  #
+  # The rootless daemon runs under RootlessKit. This file does not
+  # select a network driver for RootlessKit, so dockerd-rootless.sh
+  # picks slirp4netns. The docker package of nixpkgs puts slirp4netns on
+  # the PATH of that script. slirp4netns runs in the VM as an
+  # unprivileged user and sends the queries of a rootless container from
+  # its own socket. The nat_output chain redirects those queries
+  # (addDNSRedirect in firewall/chains.go).
+  #
+  # The rootless daemon gets the same setting, so that the containers of
+  # both daemons name the same DNS server. Without the setting, the
+  # queries of rootless containers go to 10.0.2.3, the built-in DNS
+  # address of slirp4netns. The setting does not work around a fault of
+  # that address.
   #
   # Rootful dockerd attaches to the system containerd socket above
   # (moby/daemon.go systemContainerdRunning check) using the "moby"
