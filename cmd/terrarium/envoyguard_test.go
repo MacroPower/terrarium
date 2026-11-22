@@ -380,25 +380,53 @@ func TestEnvoyGuardRemoveOnDeath(t *testing.T) {
 }
 
 // TestEnvoyGuardRemoveOnDeathWriteError checks that
-// [envoyGuard.removeOnDeath] returns the error of its write. The test
-// closes the read end of the pipe. The death of the guard process
-// closes that end too.
+// [envoyGuard.removeOnDeath] returns the error of its write. The read
+// end of the pipe of the test has closed, see [brokenPipe]. The death
+// of the guard process closes the read end of the guard pipe too.
 func TestEnvoyGuardRemoveOnDeathWriteError(t *testing.T) {
 	t.Parallel()
 
+	guard := &envoyGuard{pipe: brokenPipe(t)}
+
+	err := guard.removeOnDeath("/run/terrarium/ready")
+	require.ErrorIs(t, err, syscall.EPIPE)
+	assert.Contains(t, err.Error(), "writing to the envoy guard pipe")
+}
+
+// brokenPipe returns the write end of a pipe after every process has
+// closed the read end. Each write to the returned file fails with
+// [syscall.EPIPE]. The file closes when the test ends.
+//
+// The function closes the read end, but a child process of another
+// test can hold a copy of it for a moment. A child process inherits
+// the open descriptors of its parent and closes them only when it
+// executes its own program. A child that starts between the creation
+// of the pipe and the close of the read end therefore holds a copy of
+// the read end. A write to the pipe succeeds until the child closes
+// the copy.
+//
+// brokenPipe returns only after a write of its own has failed with
+// [syscall.EPIPE]. After that write, every process has closed the
+// read end, and a child that starts later does not inherit it.
+func brokenPipe(t *testing.T) *os.File {
+	t.Helper()
+
 	r, w, err := os.Pipe()
 	require.NoError(t, err)
-	require.NoError(t, r.Close())
 
 	t.Cleanup(func() {
 		assert.NoError(t, w.Close())
 	})
 
-	guard := &envoyGuard{pipe: w}
+	require.NoError(t, r.Close())
 
-	err = guard.removeOnDeath("/run/terrarium/ready")
-	require.ErrorIs(t, err, syscall.EPIPE)
-	assert.Contains(t, err.Error(), "writing to the envoy guard pipe")
+	require.Eventually(t, func() bool {
+		_, err := w.Write([]byte{0})
+
+		return errors.Is(err, syscall.EPIPE)
+	}, 5*time.Second, 10*time.Millisecond, "each process must close its copy of the read end")
+
+	return w
 }
 
 // TestReadEnvoyGuardPaths checks the paths that [readEnvoyGuardPaths]
