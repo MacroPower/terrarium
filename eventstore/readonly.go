@@ -126,18 +126,18 @@ var (
 // that commits and closes inside that last close, before SQLite locks
 // the database file, leaves frames that the close checkpoints.
 //
-// When the `-wal` file is missing and the caller lacks the permission
-// to create files in the directory of the database, each query reads
-// the database file alone. A database without a `-wal` file holds
-// every commit in its database file, so the query reads every commit.
+// When the `-wal` file is missing and the caller cannot create it,
+// each query reads the database file alone. The caller cannot create
+// the file in a directory where it lacks the permission to create
+// files, or on a read-only file system. A read-only bind mount of the
+// directory into a container is such a file system. A database
+// without a `-wal` file holds every commit in its database file, so
+// the query reads every commit.
+//
 // Each such query uses a connection of its own, which does not take a
 // lock and does not create a file. The next query looks for the `-wal`
 // file again, so it reads the writes of a [Store] that opened between
 // the two queries.
-//
-// On a read-only file system, SQLite reports the missing `-wal` file
-// as SQLITE_CANTOPEN. OpenReadOnly and each query of the returned
-// [*sql.DB] then fail with `unable to open database file`.
 //
 // A [Store] that opens and then checkpoints during such a query
 // changes the database file under the query. The query can then
@@ -219,12 +219,10 @@ func newReadOnlyConnector(path string) (*readOnlyConnector, error) {
 // [driver.Connector].
 //
 // The connection has [readOnlyDSNQuery], and Connect runs
-// [firstReadQuery] on it. SQLite fails that read with
-// SQLITE_READONLY_DIRECTORY when the `-wal` file is missing and the
-// caller lacks the permission to create files in the directory of the
-// database. A database with no `-wal` file holds every commit in its
-// database file, so Connect then returns an [immutableConn], which
-// reads that file alone.
+// [firstReadQuery] on it. SQLite fails that read when the `-wal` file
+// is missing and the caller cannot create it. A database with no
+// `-wal` file holds every commit in its database file, so Connect then
+// returns an [immutableConn], which reads that file alone.
 //
 // Connect returns each other error of that read. A `-wal` file that
 // SQLite cannot open can hold commits that the database file lacks.
@@ -240,7 +238,7 @@ func (c *readOnlyConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	}
 
 	closeErr := conn.Close()
-	if !isReadOnlyDirectory(err) || closeErr != nil {
+	if closeErr != nil || !c.cannotCreateWAL(err) {
 		return nil, errors.Join(fmt.Errorf("connecting: %w", err), closeErr)
 	}
 
@@ -250,6 +248,37 @@ func (c *readOnlyConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	}
 
 	return immutableConn{sqliteConn: conn}, nil
+}
+
+// cannotCreateWAL reports whether err says that the `-wal` file of the
+// database is missing and that SQLite cannot create it. The error is
+// the result of [firstReadQuery] on a connection of
+// [readOnlyDSNQuery].
+//
+// SQLite reports the create as SQLITE_READONLY_DIRECTORY when the
+// caller lacks the permission to create files in the directory. It
+// reports every other create that fails as SQLITE_CANTOPEN, for
+// example on a read-only file system.
+//
+// SQLITE_CANTOPEN is also the result for a `-wal` file that SQLite
+// cannot open, and for a `-shm` file that SQLite can neither open nor
+// create. Such a `-wal` file can hold commits that the database file
+// lacks. For that result, cannotCreateWAL therefore checks that the
+// name of the `-wal` file is missing from the directory.
+func (c *readOnlyConnector) cannotCreateWAL(err error) bool {
+	if isReadOnlyDirectory(err) {
+		return true
+	}
+
+	if !isCantOpen(err) {
+		return false
+	}
+
+	// SQLite does not follow a symbolic link at the name of the `-wal`
+	// file, so the check does not follow one either.
+	_, err = os.Lstat(c.path + "-wal")
+
+	return errors.Is(err, fs.ErrNotExist)
 }
 
 // open opens one connection to the database. The connection has the
@@ -294,8 +323,8 @@ type sqliteConn interface {
 }
 
 // immutableConn is a connection of [immutableDSNQuery]. It reads a
-// database with no `-wal` file for a caller that lacks the permission
-// to create that file.
+// database with no `-wal` file for a caller that cannot create that
+// file.
 //
 // A [Store] that opens later writes to a `-wal` file, which an
 // immutableConn does not read. [immutableConn.IsValid] therefore

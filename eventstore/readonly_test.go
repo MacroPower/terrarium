@@ -510,9 +510,10 @@ func TestOpenReader_DirectoryItCannotWrite(t *testing.T) {
 }
 
 // A `-wal` file that the reader cannot open can hold commits that the
-// database file lacks. SQLite reports such a file with an error other
-// than SQLITE_READONLY_DIRECTORY. The reader returns that error and
-// does not read the database file alone.
+// database file lacks. SQLite reports such a file as SQLITE_CANTOPEN,
+// which is also its result for a `-wal` file that it cannot create on
+// a read-only file system. The `-wal` file exists here, so the reader
+// returns the error and does not read the database file alone.
 func TestOpenReadOnly_WALItCannotOpen(t *testing.T) {
 	t.Parallel()
 

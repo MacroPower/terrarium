@@ -552,6 +552,18 @@ func isReadOnlyDirectory(err error) bool {
 	return errors.As(err, &serr) && serr.Code() == sqlite3.SQLITE_READONLY_DIRECTORY
 }
 
+// isCantOpen reports whether err is the SQLITE_CANTOPEN result of
+// SQLite or one of its extended codes. A connection gets that result
+// for a file that SQLite cannot open. It also gets that result for a
+// missing file that SQLite cannot create, except for the create that
+// [isReadOnlyDirectory] names.
+func isCantOpen(err error) bool {
+	var serr *sqlite.Error
+
+	// The low byte of an extended result code is the primary code.
+	return errors.As(err, &serr) && serr.Code()&0xff == sqlite3.SQLITE_CANTOPEN
+}
+
 // applySchema reads the user_version pragma and applies any pending
 // migrations. A version 0 (fresh) database lands on [schemaVersion] in
 // one step via [schemaSQL]. A database of an earlier version migrates
