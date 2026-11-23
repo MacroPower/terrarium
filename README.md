@@ -1951,6 +1951,11 @@ DNS proxy listens on both `127.0.0.1:53` and `[::1]:53`. NAT OUTPUT REDIRECT
 rules intercept port 53 for both address families, so no `/etc/resolv.conf`
 modification is needed.
 
+In container mode, each TCP listener of Envoy listens on `127.0.0.1` and on
+`[::1]`. The REDIRECT verdict rewrites the destination of a connection to the
+loopback address of its address family. So Envoy receives the redirected TCP
+of both address families.
+
 Under every policy, the `output` chain accepts the ICMPv6 neighbor discovery
 messages that the kernel sends: router solicitations, neighbor solicitations,
 and neighbor advertisements. The kernel resolves the link-layer address of each
@@ -1989,7 +1994,8 @@ At startup, init checks whether IPv6 is actually available via
 `net.ipv6.conf.all.disable_ipv6`. If the stack appears disabled, IPv6 is
 explicitly turned off via sysctl on all interfaces as defense-in-depth. The
 `ipv6Disabled` flag is threaded through to the DNS proxy so it skips binding
-`[::1]`.
+`[::1]`. Envoy binds `[::1]` with `IP_FREEBIND`, so its listeners start on a
+host whose loopback interface does not hold that address.
 
 ### Lifecycle
 

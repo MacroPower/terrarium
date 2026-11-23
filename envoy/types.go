@@ -109,6 +109,9 @@ type StaticResources struct {
 // gives no chain uses DefaultFilterChain. When FilterChainMatcher is
 // set, each chain of FilterChains has a name that no other chain of
 // the listener has, and no chain sets a filter_chain_match.
+//
+// Freebind sets IP_FREEBIND on the sockets of the listener, so Envoy
+// binds an address of the listener that the host does not hold.
 type Listener struct {
 	DefaultFilterChain               *filterChain          `yaml:"default_filter_chain,omitempty"`
 	FilterChainMatcher               *matcher              `yaml:"filter_chain_matcher,omitempty"`
@@ -123,6 +126,7 @@ type Listener struct {
 	AccessLog                        []AccessLog           `yaml:"access_log,omitempty"`
 	AdditionalAddresses              []additionalAddr      `yaml:"additional_addresses,omitempty"`
 	Transparent                      bool                  `yaml:"transparent,omitempty"`
+	Freebind                         bool                  `yaml:"freebind,omitempty"`
 	ContinueOnListenerFiltersTimeout bool                  `yaml:"continue_on_listener_filters_timeout,omitempty"`
 }
 
@@ -135,7 +139,9 @@ type internalListenerOpts struct{}
 // additionalAddr is an additional address for a [Listener]. Used to
 // bind both IPv4 and IPv6 on a single logical listener. Required for
 // TPROXY because the kernel's IPv4 socket lookup only finds AF_INET
-// sockets, not dual-stack AF_INET6 sockets.
+// sockets, not dual-stack AF_INET6 sockets. A listener on loopback
+// also needs it, because a socket on 127.0.0.1 does not accept the
+// connections to [::1].
 type additionalAddr struct {
 	Address address `yaml:"address"`
 }

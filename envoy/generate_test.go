@@ -145,6 +145,128 @@ func TestBuildCatchAllUDPListener_NoAccessLog(t *testing.T) {
 	assert.NotContains(t, y, "envoy.access_loggers.tcp_grpc")
 }
 
+// TestTCPListenerAddresses checks the addresses that each TCP listener
+// binds.
+//
+// In container mode, a REDIRECT verdict rewrites the destination of
+// each workload connection to the loopback address of its address
+// family. So each listener binds 127.0.0.1 and [::1], and the kernel
+// refuses the IPv6 connections to a listener without the second
+// address. The listener also sets IP_FREEBIND, because Envoy exits
+// when it cannot bind [::1] on a host that does not hold the address.
+//
+// In VM mode, TPROXY delivers each connection with its original
+// destination, so each listener binds the wildcard address of each
+// address family and sets IP_TRANSPARENT.
+func TestTCPListenerAddresses(t *testing.T) {
+	t.Parallel()
+
+	builders := map[string]struct {
+		build func(transparent bool) envoy.Listener
+		port  int
+	}{
+		"tls": {
+			port: 15443,
+			build: func(transparent bool) envoy.Listener {
+				return envoy.BuildTLSListener(
+					"tls_test", 15443, 443, "tls_test",
+					nil, true, nil, nil, "", transparent,
+				)
+			},
+		},
+		"http forward": {
+			port: 15080,
+			build: func(transparent bool) envoy.Listener {
+				return envoy.BuildHTTPForwardListener(nil, true, nil, transparent)
+			},
+		},
+		"tcp forward": {
+			port: 23080,
+			build: func(transparent bool) envoy.Listener {
+				return envoy.BuildTCPForwardListener("tcp_fwd_8080", 23080, "tcp_fwd_8080", nil, transparent)
+			},
+		},
+		"catch-all": {
+			port: 15001,
+			build: func(transparent bool) envoy.Listener {
+				return envoy.BuildCatchAllTCPListener(15001, true, nil, transparent)
+			},
+		},
+		"cidr catch-all": {
+			port: 15003,
+			build: func(transparent bool) envoy.Listener {
+				return envoy.BuildCIDRCatchAllListener(15003, nil, transparent)
+			},
+		},
+		"open port": {
+			port: 24090,
+			build: func(transparent bool) envoy.Listener {
+				return envoy.BuildOpenPortListener("open_port_9090", 24090, nil, transparent)
+			},
+		},
+	}
+
+	modes := map[string]struct {
+		wantAddress    string
+		wantAdditional string
+		transparent    bool
+	}{
+		"not transparent": {
+			wantAddress:    "127.0.0.1",
+			wantAdditional: "::1",
+		},
+		"transparent": {
+			transparent:    true,
+			wantAddress:    "0.0.0.0",
+			wantAdditional: "::",
+		},
+	}
+
+	type socketAddress struct {
+		Address   string `yaml:"address"`
+		PortValue int    `yaml:"port_value"`
+	}
+
+	type address struct {
+		SocketAddress socketAddress `yaml:"socket_address"`
+	}
+
+	for builderName, builder := range builders {
+		for modeName, mode := range modes {
+			t.Run(builderName+" "+modeName, func(t *testing.T) {
+				t.Parallel()
+
+				// Envoy reads the YAML of the listener, so the test
+				// reads the addresses and the socket options from it.
+				out, err := yaml.Marshal(builder.build(mode.transparent))
+				require.NoError(t, err)
+
+				var got struct {
+					Address             address `yaml:"address"`
+					AdditionalAddresses []struct {
+						Address address `yaml:"address"`
+					} `yaml:"additional_addresses"`
+					Transparent bool `yaml:"transparent"`
+					Freebind    bool `yaml:"freebind"`
+				}
+
+				require.NoError(t, yaml.Unmarshal(out, &got))
+
+				assert.Equal(t, socketAddress{Address: mode.wantAddress, PortValue: builder.port},
+					got.Address.SocketAddress)
+
+				require.Len(t, got.AdditionalAddresses, 1)
+				assert.Equal(t, socketAddress{Address: mode.wantAdditional, PortValue: builder.port},
+					got.AdditionalAddresses[0].Address.SocketAddress)
+
+				assert.Equal(t, mode.transparent, got.Transparent)
+				assert.Equal(t, !mode.transparent, got.Freebind,
+					"only a listener on loopback sets IP_FREEBIND")
+			})
+		}
+	}
+}
+
 func TestBuildTLSListener_Transparent(t *testing.T) {
 	t.Parallel()
 
@@ -262,7 +384,8 @@ func TestBuildOpenPortListener(t *testing.T) {
 		transparent    bool
 	}{
 		"not transparent": {
-			wantAddress: "127.0.0.1",
+			wantAddress:    "127.0.0.1",
+			wantAdditional: []string{"::1"},
 		},
 		"transparent": {
 			transparent:    true,

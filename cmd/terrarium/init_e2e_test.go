@@ -44,16 +44,43 @@ func requireTransparentSockets(t *testing.T) {
 	}
 }
 
+// hasIPv6Loopback reports whether the loopback interface of the host
+// holds [::1]. The interface does not hold the address when the sysctl
+// net.ipv6.conf.all.disable_ipv6 is 1.
+func hasIPv6Loopback(t *testing.T) bool {
+	t.Helper()
+
+	lc := net.ListenConfig{}
+
+	ln, err := lc.Listen(t.Context(), "tcp6", net.JoinHostPort(loopbackIPv6, "0"))
+	if err != nil {
+		return false
+	}
+
+	require.NoError(t, ln.Close())
+
+	return true
+}
+
 // requireFreeListenerPorts skips the test when another process holds
 // one of ports on loopback. The container-mode bootstrap binds fixed
-// ports, so a terrarium on the host of the test holds them.
+// ports on 127.0.0.1 and on [::1], so a terrarium on the host of the
+// test holds them. The check leaves out [::1] on a host that does not
+// hold the address, where Envoy still binds it with IP_FREEBIND.
 func requireFreeListenerPorts(t *testing.T, ports ...int) {
 	t.Helper()
 
+	addrs := []string{loopbackIPv4}
+	if hasIPv6Loopback(t) {
+		addrs = append(addrs, loopbackIPv6)
+	}
+
 	for _, port := range ports {
-		err := checkListenAddress(t.Context(), fmt.Sprintf("%s:%d", loopbackIPv4, port))
-		if err != nil {
-			t.Skipf("envoy listener port in use: %v", err)
+		for _, addr := range addrs {
+			err := checkListenAddress(t.Context(), net.JoinHostPort(addr, strconv.Itoa(port)))
+			if err != nil {
+				t.Skipf("envoy listener port in use: %v", err)
+			}
 		}
 	}
 }
@@ -345,6 +372,98 @@ func TestInitE2EEnvoyReady(t *testing.T) {
 	// A connection to the port succeeds, so the port does not show
 	// whose listener accepts the connection.
 	require.NoError(t, dial(15080))
+}
+
+// TestInitE2EEnvoyListensOnBothLoopbacks checks that each TCP listener
+// of a container-mode bootstrap accepts connections on 127.0.0.1 and
+// on [::1], in a real Envoy.
+//
+// The REDIRECT verdict of the firewall rewrites the destination of
+// each workload connection to the loopback address of its address
+// family. So the kernel refuses each IPv6 TCP connection of the
+// workload when the listener of its port does not listen on [::1].
+//
+//nolint:paralleltest // e2e tests run envoy subprocesses on fixed ports.
+func TestInitE2EEnvoyListensOnBothLoopbacks(t *testing.T) {
+	requireEnvoy(t)
+	requireTransparentSockets(t)
+
+	if !hasIPv6Loopback(t) {
+		t.Skip("the loopback interface does not hold ::1")
+	}
+
+	// The policy gives the bootstrap one TCP listener of each kind.
+	tcpPorts := map[string]int{
+		"tls":            15443,
+		"http forward":   15080,
+		"tcp forward":    config.ProxyPortBase + 2222,
+		"open port":      config.ProxyPortBase + 9090,
+		"cidr catch-all": config.CIDRCatchAllPort,
+		"catch-all":      config.CatchAllProxyPort,
+	}
+
+	for _, port := range tcpPorts {
+		requireFreeListenerPorts(t, port)
+	}
+
+	ctx := t.Context()
+
+	cfg, err := config.ParseConfig(ctx, []byte("tcpForwards:\n"+
+		"  - port: 2222\n"+
+		"    host: git.example.com\n"+
+		"egress:\n"+
+		"  - toFQDNs:\n"+
+		"      - matchName: api.example.com\n"+
+		"    toPorts:\n"+
+		"      - ports:\n"+
+		"          - port: \"443\"\n"+
+		"          - port: \"80\"\n"+
+		"  - toCIDR:\n"+
+		"      - 192.0.2.0/24\n"+
+		"  - toPorts:\n"+
+		"      - ports:\n"+
+		"          - port: \"9090\"\n"+
+		"            protocol: TCP\n"))
+	require.NoError(t, err)
+
+	bootstrap, err := GenerateEnvoyFromConfig(ctx, cfg, "", "", false)
+	require.NoError(t, err)
+
+	dir := t.TempDir()
+	bootstrapPath := filepath.Join(dir, "envoy.yaml")
+	logPath := filepath.Join(dir, "envoy.log")
+
+	require.NoError(t, os.WriteFile(bootstrapPath, []byte(bootstrap), 0o644))
+
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+
+		envoyLog, readErr := os.ReadFile(logPath)
+		if readErr == nil {
+			t.Logf("envoy log:\n%s", envoyLog)
+		}
+	})
+
+	cmd, proc, err := startContainerEnvoy(t, bootstrapPath, logPath, 30*time.Second)
+	require.NoError(t, err)
+
+	dialer := net.Dialer{Timeout: 2 * time.Second}
+
+	for name, port := range tcpPorts {
+		for _, addr := range []string{loopbackIPv4, loopbackIPv6} {
+			conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(addr, strconv.Itoa(port)))
+			if !assert.NoErrorf(t, err, "%s listener on %s port %d", name, addr, port) {
+				continue
+			}
+
+			assert.NoError(t, conn.Close())
+		}
+	}
+
+	stopEnvoy(ctx, proc, 15*time.Second)
+	require.NotNil(t, cmd.ProcessState, "envoy must have exited")
 }
 
 // TestInitE2EStatsEventsAtStop checks the stop of Envoy at an init

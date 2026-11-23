@@ -9,9 +9,16 @@ import (
 )
 
 const (
-	// The default listener bind address for container mode
-	// (non-transparent) listeners.
+	// The IPv4 loopback address, which is the primary bind address of
+	// container mode (non-transparent) listeners. A REDIRECT verdict
+	// rewrites the destination of an IPv4 connection to this address.
 	loopbackAddr = "127.0.0.1"
+
+	// The IPv6 loopback address, which is the additional bind address
+	// of container mode (non-transparent) listeners. A REDIRECT
+	// verdict rewrites the destination of an IPv6 connection to this
+	// address.
+	loopbackIPv6Addr = "::1"
 
 	// The wildcard IPv4 address for VM mode transparent
 	// listeners. TPROXY requires AF_INET sockets
@@ -29,8 +36,9 @@ const (
 // listenSocketAddr returns the primary socket address for a listener.
 // When transparent is true, the address is 0.0.0.0 (IPv4 wildcard)
 // so the kernel's TPROXY IPv4 socket lookup can find the socket.
-// Callers should also add an IPv6 additional address via
-// [listenAdditionalAddrs] for IPv6 TPROXY support.
+// When transparent is false, the address is 127.0.0.1. Callers also
+// add the IPv6 address of [listenAdditionalAddrs], so that the
+// listener accepts the connections of both address families.
 func listenSocketAddr(transparent bool, port int) socketAddress {
 	if transparent {
 		return socketAddress{
@@ -45,26 +53,43 @@ func listenSocketAddr(transparent bool, port int) socketAddress {
 	}
 }
 
-// listenAdditionalAddrs returns additional addresses for transparent
-// listeners: an IPv6 wildcard socket so IPv6 TPROXY dispatch rules
-// can find the listener. Returns nil for non-transparent listeners.
+// listenAdditionalAddrs returns the IPv6 address that a listener binds
+// beside the IPv4 address of [listenSocketAddr]. When transparent is
+// true, the address is the IPv6 wildcard, so IPv6 TPROXY dispatch
+// rules can find the listener. When transparent is false, the address
+// is [::1], which is the destination of each IPv6 connection that a
+// REDIRECT verdict sends to the listener port.
 func listenAdditionalAddrs(transparent bool, port int) []additionalAddr {
-	if !transparent {
-		return nil
+	addr := loopbackIPv6Addr
+	if transparent {
+		addr = ipv6AnyAddr
 	}
 
 	return []additionalAddr{{
 		Address: address{SocketAddress: socketAddress{
-			Address:   ipv6AnyAddr,
+			Address:   addr,
 			PortValue: port,
 		}},
 	}}
 }
 
+// listenFreebind reports whether a listener sets IP_FREEBIND on its
+// sockets. A non-transparent listener sets the option, so Envoy binds
+// [::1] on a host whose loopback interface does not hold that address.
+// The interface does not hold it when the sysctl
+// net.ipv6.conf.all.disable_ipv6 is 1, and Envoy exits when it cannot
+// bind an address of a listener. A transparent listener binds wildcard
+// addresses, which do not need the option.
+func listenFreebind(transparent bool) bool {
+	return !transparent
+}
+
 // BuildTLSListener creates a TLS listener that matches connections by
 // SNI, with passthrough and MITM filter chains. When transparent is
 // true, the listener binds to [::] (dual-stack) with IP_TRANSPARENT
-// for TPROXY-delivered traffic in VM mode.
+// for TPROXY-delivered traffic in VM mode. When transparent is false,
+// the listener binds to 127.0.0.1 and to [::1] for the traffic that
+// nftables redirects in container mode.
 //
 // The filter chain matcher of the listener selects the chain of each
 // connection by its SNI. An exact domain of rules matches only its own
@@ -103,6 +128,7 @@ func BuildTLSListener(
 		Address:             &address{SocketAddress: listenSocketAddr(transparent, listenPort)},
 		AdditionalAddresses: listenAdditionalAddrs(transparent, listenPort),
 		Transparent:         transparent,
+		Freebind:            listenFreebind(transparent),
 		DefaultFilterChain:  &defaultChain,
 		FilterChainMatcher:  chainMatcher,
 		ListenerFilters:     []NamedTyped{tlsInspectorListenerFilter()},
@@ -232,7 +258,9 @@ func tlsInspectorListenerFilter() NamedTyped {
 // BuildHTTPForwardListener creates an HTTP listener that forwards
 // requests based on Host header virtual host matching. When
 // transparent is true, the listener binds to [::] (dual-stack) with
-// IP_TRANSPARENT for TPROXY-delivered traffic in VM mode.
+// IP_TRANSPARENT for TPROXY-delivered traffic in VM mode. When
+// transparent is false, the listener binds to 127.0.0.1 and to [::1]
+// for the traffic that nftables redirects in container mode.
 func BuildHTTPForwardListener(
 	rules []config.ResolvedRule, open bool, accessLog []AccessLog, transparent bool,
 ) Listener {
@@ -245,6 +273,7 @@ func BuildHTTPForwardListener(
 		Address:             &address{SocketAddress: listenSocketAddr(transparent, 15080)},
 		AdditionalAddresses: listenAdditionalAddrs(transparent, 15080),
 		Transparent:         transparent,
+		Freebind:            listenFreebind(transparent),
 		FilterChains:        []filterChain{{Filters: []filter{hcm}}},
 	}
 }
@@ -384,7 +413,9 @@ func buildHTTPForwardHCM(
 // BuildTCPForwardListener creates a plain TCP proxy listener that
 // forwards all connections to the named cluster. When transparent is
 // true, the listener binds to [::] (dual-stack) with IP_TRANSPARENT
-// for TPROXY-delivered traffic in VM mode.
+// for TPROXY-delivered traffic in VM mode. When transparent is false,
+// the listener binds to 127.0.0.1 and to [::1] for the traffic that
+// nftables redirects in container mode.
 func BuildTCPForwardListener(
 	name string,
 	listenPort int,
@@ -397,6 +428,7 @@ func BuildTCPForwardListener(
 		Address:             &address{SocketAddress: listenSocketAddr(transparent, listenPort)},
 		AdditionalAddresses: listenAdditionalAddrs(transparent, listenPort),
 		Transparent:         transparent,
+		Freebind:            listenFreebind(transparent),
 		FilterChains: []filterChain{{
 			Filters: []filter{{
 				Name: tcpProxyFilterName,
@@ -424,7 +456,9 @@ func BuildTCPForwardListener(
 // filter chain, so without Envoy-level rejection, non-policy-port
 // traffic would be silently forwarded. When transparent is true, the
 // listener binds to [::] (dual-stack) with IP_TRANSPARENT for
-// TPROXY-delivered traffic in VM mode.
+// TPROXY-delivered traffic in VM mode. When transparent is false, the
+// listener binds to 127.0.0.1 and to [::1] for the traffic that
+// nftables redirects in container mode.
 func BuildCatchAllTCPListener(listenPort int, open bool, accessLog []AccessLog, transparent bool) Listener {
 	cluster := MissingSNIBlackholeCluster
 	if open {
@@ -436,6 +470,7 @@ func BuildCatchAllTCPListener(listenPort int, open bool, accessLog []AccessLog, 
 		Address:             &address{SocketAddress: listenSocketAddr(transparent, listenPort)},
 		AdditionalAddresses: listenAdditionalAddrs(transparent, listenPort),
 		Transparent:         transparent,
+		Freebind:            listenFreebind(transparent),
 		ListenerFilters: []NamedTyped{{
 			Name: "envoy.filters.listener.original_dst",
 			TypedConfig: typeOnly{
@@ -472,7 +507,9 @@ const originalDstListenerFiltersTimeout = "1s"
 // destination from conntrack, and the tls_inspector extracts SNI for
 // access log visibility on TLS connections. When transparent is true,
 // the listener binds to [::] (dual-stack) with IP_TRANSPARENT for
-// TPROXY-delivered traffic in VM mode.
+// TPROXY-delivered traffic in VM mode. When transparent is false, the
+// listener binds to 127.0.0.1 and to [::1] for the traffic that
+// nftables redirects in container mode.
 //
 // The tls_inspector waits for the first bytes from the client. In a
 // protocol where the server sends first, such as SMTP or MySQL, the
@@ -503,6 +540,8 @@ func BuildCIDRCatchAllListener(listenPort int, accessLog []AccessLog, transparen
 // connection in a protocol where the server sends first, after
 // [originalDstListenerFiltersTimeout]. When transparent is true, the
 // listener binds to [::] (dual-stack) with IP_TRANSPARENT for VM
+// mode. When transparent is false, the listener binds to 127.0.0.1
+// and to [::1] for the traffic that nftables redirects in container
 // mode.
 func BuildOpenPortListener(name string, listenPort int, accessLog []AccessLog, transparent bool) Listener {
 	return buildOriginalDstListener(name, listenPort, accessLog, transparent)
@@ -519,6 +558,7 @@ func buildOriginalDstListener(name string, listenPort int, accessLog []AccessLog
 		Address:                          &address{SocketAddress: listenSocketAddr(transparent, listenPort)},
 		AdditionalAddresses:              listenAdditionalAddrs(transparent, listenPort),
 		Transparent:                      transparent,
+		Freebind:                         listenFreebind(transparent),
 		ListenerFiltersTimeout:           originalDstListenerFiltersTimeout,
 		ContinueOnListenerFiltersTimeout: true,
 		ListenerFilters: []NamedTyped{
