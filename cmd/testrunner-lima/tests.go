@@ -1053,6 +1053,13 @@ egressDeny:
 			networkDenied("https://target-allow:443/", "entity-world-ipv4: HTTPS port 443 denied"),
 		},
 	},
+	// The rule with icmps allows only its ICMP types, so it must not
+	// open another port to target-allow. Envoy keeps the allowed
+	// domains of each port that a rule opens, and the third rule opens
+	// port 80 to target-b. The denied request on port 80 then shows
+	// that the domain of the rule with icmps is not among the domains
+	// of that port. Without the third rule, Envoy rejects each
+	// connection to port 80 before it reads the domain.
 	{
 		name: "vm-icmp-fqdn",
 		config: `egress:
@@ -1068,18 +1075,54 @@ egressDeny:
       - fields:
           - type: 8
             family: IPv4
+  - toFQDNs:
+      - matchName: "target-b"
+    toPorts:
+      - ports:
+          - port: "80"
+            protocol: TCP
 `,
 		services: []serviceSpec{
 			nginxService("target-allow", defaultNginxConf),
 			nginxService("target-deny", defaultNginxConf),
+			nginxService("target-b", defaultNginxConf),
 		},
 		assertions: []assertion{
 			httpsPassthrough("https://target-allow:443/", "OK", "icmp-fqdn: HTTPS passthrough"),
 			networkDenied("https://target-deny:443/", "icmp-fqdn: HTTPS to target-deny denied"),
+			httpAllowed("http://target-b:80/", "icmp-fqdn: HTTP to target-b"),
+			httpDenied("http://target-allow:80/", "icmp-fqdn: HTTP port 80 to target-allow denied"),
 		},
 		rootAssertions: []assertion{
 			pingAllowed("target-allow", "icmp-fqdn: ping to target-allow"),
 			pingDenied("target-deny", "icmp-fqdn: ping to target-deny denied"),
+		},
+	},
+	// A rule with icmps and toCIDR allows only its ICMP types to the
+	// CIDR. No rule opens a TCP port, so HTTP and HTTPS to target-allow
+	// must fail. Every service name resolves to the address of the VM,
+	// which the suite does not know in advance, so the CIDR is
+	// 0.0.0.0/0. The policy then allows a ping to every IPv4 address,
+	// so the case does not assert a denied ping.
+	{
+		name: "vm-icmp-cidr",
+		config: `egress:
+  - toCIDR:
+      - "0.0.0.0/0"
+    icmps:
+      - fields:
+          - type: 8
+            family: IPv4
+`,
+		services: []serviceSpec{
+			nginxService("target-allow", defaultNginxConf),
+		},
+		assertions: []assertion{
+			httpDenied("http://target-allow:80/", "icmp-cidr: HTTP port 80 to target-allow denied"),
+			httpDenied("https://target-allow:443/", "icmp-cidr: HTTPS port 443 to target-allow denied"),
+		},
+		rootAssertions: []assertion{
+			pingAllowed("target-allow", "icmp-cidr: ping to target-allow"),
 		},
 	},
 	{

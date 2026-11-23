@@ -102,6 +102,7 @@ var e2eTestFuncs = []struct {
 	{"egress-deny-port", (*Tests).TestEgressDenyPortOnly},
 	{"entity-world-ipv4", (*Tests).TestEgressEntityWorldIpv4},
 	{"icmp-fqdn", (*Tests).TestEgressIcmpFqdn},
+	{"icmp-cidr", (*Tests).TestEgressIcmpCidr},
 	{"header-match-mismatch", (*Tests).TestEgressHeaderMatchMismatch},
 	{"server-name-bare-wildcard", (*Tests).TestEgressServerNameBareWildcard},
 	{"fqdn-wildcard-http-rbac", (*Tests).TestEgressFqdnWildcardHttpRbac},
@@ -1407,8 +1408,20 @@ func (m *Tests) TestEgressEntityWorldIpv4(ctx context.Context) error {
 
 // TestEgressIcmpFqdn verifies that ICMP rules combined with toFQDNs create
 // dedicated FQDN ipsets for ICMP traffic. DNS resolution through the proxy
-// populates the ICMP ipset, enabling ping to allowed FQDNs while denying
-// ping to unlisted FQDNs.
+// populates the ICMP ipset, so ping to the allowed FQDN passes and ping to
+// an unlisted FQDN fails.
+//
+// The rule with icmps allows only its ICMP types, so it must not open
+// another port to target-allow. Envoy keeps the allowed domains of each
+// port that a rule opens, and the third rule opens port 80 to target-b.
+// The denied request on port 80 then shows that the domain of the rule
+// with icmps is not among the domains of that port. Without the third
+// rule, Envoy rejects each connection to port 80 before it reads the
+// domain.
+//
+// The HTTP assertions run as UID 1000, because the firewall of a container
+// applies the policy only to that UID. The ping assertions run as root, and
+// terrarium exec switches each ping to UID 1000.
 //
 //	dagger call -m ci/tests test-egress-icmp-fqdn
 func (m *Tests) TestEgressIcmpFqdn(ctx context.Context) error {
@@ -1425,15 +1438,63 @@ func (m *Tests) TestEgressIcmpFqdn(ctx context.Context) error {
       - fields:
           - type: 8
             family: IPv4
+  - toFQDNs:
+      - matchName: "target-b"
+    toPorts:
+      - ports:
+          - port: "80"
+            protocol: TCP
 `,
 		targetService("target-allow", defaultNginxConf),
 		targetService("target-deny", defaultNginxConf),
+		targetService("target-b", defaultNginxConf),
 		withPackages("iputils-ping"),
-		withRootAssertions(
+		withAssertions(
 			httpsPassthrough("https://target-allow:443/", "OK", "icmp-fqdn: HTTPS passthrough"),
 			networkDenied("https://target-deny:443/", "icmp-fqdn: HTTPS to target-deny denied"),
+			httpAllowed("http://target-b:80/", "icmp-fqdn: HTTP to target-b"),
+			httpDenied("http://target-allow:80/", "icmp-fqdn: HTTP port 80 to target-allow denied"),
+		),
+		withRootAssertions(
 			pingAllowed("target-allow", "icmp-fqdn: ping to target-allow"),
 			pingDenied("target-deny", "icmp-fqdn: ping to target-deny denied"),
+		),
+	).run(ctx)
+}
+
+// TestEgressIcmpCidr verifies that a rule with icmps and toCIDR allows only
+// its ICMP types to the CIDR. Ping to target-allow passes, and ping to
+// target-deny, which is outside the CIDR, fails. No rule opens a TCP port,
+// so HTTP and HTTPS to target-allow must fail. The terrarium container
+// resolves the placeholder to the address of target-allow.
+//
+// The HTTP assertions run as UID 1000, because the firewall of a container
+// applies the policy only to that UID. The ping assertions run as root, and
+// terrarium exec switches each ping to UID 1000.
+//
+//	dagger call -m ci/tests test-egress-icmp-cidr
+func (m *Tests) TestEgressIcmpCidr(ctx context.Context) error {
+	return newTestCase("icmp-cidr", `egress:
+  - toCIDR:
+      - "__TARGET_ALLOW_IP__/32"
+    icmps:
+      - fields:
+          - type: 8
+            family: IPv4
+`,
+		targetService("target-allow", defaultNginxConf),
+		targetService("target-deny", defaultNginxConf),
+		withConfigReplacements(map[string]string{
+			"__TARGET_ALLOW_IP__": "target-allow",
+		}),
+		withPackages("iputils-ping"),
+		withAssertions(
+			httpDenied("http://target-allow:80/", "icmp-cidr: HTTP port 80 to target-allow denied"),
+			httpDenied("https://target-allow:443/", "icmp-cidr: HTTPS port 443 to target-allow denied"),
+		),
+		withRootAssertions(
+			pingAllowed("target-allow", "icmp-cidr: ping to target-allow"),
+			pingDenied("target-deny", "icmp-cidr: ping to target-deny denied"),
 		),
 	).run(ctx)
 }
