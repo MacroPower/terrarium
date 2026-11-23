@@ -47,7 +47,9 @@ egress:
         rules:
           # L7 HTTP rules require an L3 selector (toFQDNs or toCIDR/toCIDRSet).
           http:
-            # Path and method regex capped at 1000 characters.
+            # The method, the path, and the host are regular expressions of
+            # at most 1000 bytes. Terrarium rejects a pattern that does not
+            # compile.
             - method: "GET|POST"
               path: "/v1/.*"
               host: "api\\.example\\.com"
@@ -295,9 +297,17 @@ are present. Cilium allows any valid pattern with L7. MITM certificate
 generation requires a wildcard-free suffix for the SAN (RFC 6125 only supports
 `*.suffix` form).
 
-HTTP path and method regex patterns are capped at 1000 characters. Cilium has
-no explicit length limit. These regexes compile into RE2 matchers in Envoy's
-route config; bounding prevents denial-of-service from pathological regexes.
+The `path`, the `method`, and the `host` of an HTTP rule are regular
+expressions. Terrarium rejects each of these patterns that is longer than 1000
+bytes, and Cilium does not limit their length. Envoy compiles each pattern into
+an RE2 matcher of its route config, so the limit bounds the work that one
+pattern causes there.
+
+Terrarium rejects a `path`, a `method`, or a `host` that is not a valid regular
+expression. Cilium compiles only the `path` and the `method` when it validates
+an HTTP rule. Envoy does not load a route config with a pattern that does not
+compile, and its message does not name the rule of the policy. Terrarium
+therefore reports the rule before it generates the config.
 
 Terrarium reads each `headers` entry as Cilium does. Each entry without a space
 is a header name, and the HTTP rule checks only that the request holds the

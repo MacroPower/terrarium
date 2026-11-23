@@ -177,7 +177,7 @@ func httpRuleMatch(hr config.ResolvedHTTPRule) routeMatch {
 	}
 
 	if hr.Host != "" {
-		match.Headers = append(match.Headers, buildHostHeaderMatcher(hr.Host)...)
+		match.Headers = append(match.Headers, buildHostHeaderMatcher(hr.HostRegex()))
 	}
 
 	for _, hdr := range hr.Headers {
@@ -280,33 +280,16 @@ func buildMethodHeaderMatcher(methods []string) []headerMatcher {
 }
 
 // buildHostHeaderMatcher creates an Envoy header matcher for the
-// :authority pseudo-header using the given host regex. Envoy
-// normalizes HTTP/1.1 Host into :authority for route matching. The
-// regex is anchored with ^ and $ so it uses RE2::FullMatch semantics,
-// matching Cilium's extended POSIX regex behavior.
-//
-// An optional port suffix (:\d+) is allowed after the host pattern
-// because HTTP/1.1 clients may include the port in the Host header
-// (e.g. "api.example.com:8443"), and Envoy preserves it in
-// :authority. Cilium's Go extension strips the port before matching,
-// but raw Envoy route matchers see the full value.
-//
-// Leading ^ and trailing $ anchors in the user-provided pattern are
-// stripped before wrapping, since Terrarium adds its own anchors.
-// Without this, a user-provided trailing $ would land before the port
-// suffix and prevent it from matching.
-func buildHostHeaderMatcher(host string) []headerMatcher {
-	if host == "" {
-		return nil
-	}
-
-	host = strings.TrimLeft(host, "^")
-	host = strings.TrimRight(host, "$")
-
-	return []headerMatcher{{
+// :authority pseudo-header from the host regex of an HTTP rule, see
+// [config.ResolvedHTTPRule.HostRegex]. Envoy normalizes the HTTP/1.1
+// Host header into :authority for route matching. The regex starts
+// with "^" and ends with "$", so it uses RE2::FullMatch semantics,
+// which match the extended POSIX regex semantics of Cilium.
+func buildHostHeaderMatcher(regex string) headerMatcher {
+	return headerMatcher{
 		Name:        authorityHeader,
-		StringMatch: &stringMatch{SafeRegex: &safeRegex{Regex: quotedString("^" + host + `(:[0-9]+)?$`)}},
-	}}
+		StringMatch: &stringMatch{SafeRegex: &safeRegex{Regex: quotedString(regex)}},
+	}
 }
 
 // headerMismatchRoutes builds the routes of the HTTP rules of one set

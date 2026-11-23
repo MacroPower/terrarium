@@ -3173,6 +3173,197 @@ func TestParseConfigInvalidHeaders(t *testing.T) {
 	}
 }
 
+// TestValidateHTTPRulePatterns checks the path, the method, and the
+// host of an HTTP rule. Each of them is a regular expression that must
+// compile and that must not be longer than 1000 bytes. Envoy does not
+// load a route whose regular expression does not compile. The HTTP
+// rule of each case sits in the second egress rule, so each message
+// names rule 1.
+func TestValidateHTTPRulePatterns(t *testing.T) {
+	t.Parallel()
+
+	longest := strings.Repeat("a", 1000)
+
+	tests := map[string]struct {
+		err error
+		// want is the part of the message that names the rule and the
+		// pattern.
+		want string
+		rule config.HTTPRule
+	}{
+		"path with an open group rejected": {
+			rule: config.HTTPRule{Path: "("},
+			err:  config.ErrPathInvalidRegex,
+			want: `rule 1 path "("`,
+		},
+		"path longer than the limit rejected": {
+			rule: config.HTTPRule{Path: longest + "a"},
+			err:  config.ErrPathInvalidRegex,
+			want: "rule 1 path too long (1001 > 1000)",
+		},
+		"path of the maximum length accepted": {
+			rule: config.HTTPRule{Path: longest},
+		},
+		"method with an open group rejected": {
+			rule: config.HTTPRule{Method: "("},
+			err:  config.ErrMethodInvalidRegex,
+			want: `rule 1 method "("`,
+		},
+		"method longer than the limit rejected": {
+			rule: config.HTTPRule{Method: longest + "a"},
+			err:  config.ErrMethodInvalidRegex,
+			want: "rule 1 method too long (1001 > 1000)",
+		},
+		"method of the maximum length accepted": {
+			rule: config.HTTPRule{Method: longest},
+		},
+		"host with an open group rejected": {
+			rule: config.HTTPRule{Host: "("},
+			err:  config.ErrHostInvalidRegex,
+			want: `rule 1 host "("`,
+		},
+		"host with an open group after a literal rejected": {
+			rule: config.HTTPRule{Host: "(a"},
+			err:  config.ErrHostInvalidRegex,
+			want: `rule 1 host "(a"`,
+		},
+		"host with two repetition operators rejected": {
+			rule: config.HTTPRule{Host: "a**"},
+			err:  config.ErrHostInvalidRegex,
+			want: `rule 1 host "a**"`,
+		},
+		"host that ends with a backslash rejected": {
+			rule: config.HTTPRule{Host: `a\`},
+			err:  config.ErrHostInvalidRegex,
+			want: `rule 1 host "a\\"`,
+		},
+		// The port suffix that the Envoy route adds to the host closes
+		// this character class and this group, so Envoy loads the
+		// route.
+		"host with an open group and an open class rejected": {
+			rule: config.HTTPRule{Host: "(a["},
+			err:  config.ErrHostInvalidRegex,
+			want: `rule 1 host "(a["`,
+		},
+		"host longer than the limit rejected": {
+			rule: config.HTTPRule{Host: longest + "a"},
+			err:  config.ErrHostInvalidRegex,
+			want: "rule 1 host too long (1001 > 1000)",
+		},
+		// The limit counts bytes. Each character of this host takes two
+		// bytes.
+		"host of 501 characters of two bytes rejected": {
+			rule: config.HTTPRule{Host: strings.Repeat("\u00e9", 501)},
+			err:  config.ErrHostInvalidRegex,
+			want: "rule 1 host too long (1002 > 1000)",
+		},
+		"host of the maximum length accepted": {
+			rule: config.HTTPRule{Host: longest},
+		},
+		"host with anchors accepted": {
+			rule: config.HTTPRule{Host: `^api\.example\.com$`},
+		},
+		"path, method, and host accepted": {
+			rule: config.HTTPRule{Path: "/v1/.*", Method: "GET|HEAD", Host: `api\.example\.com`},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := &config.Config{
+				Egress: egressRules(
+					config.EgressRule{ToCIDR: []string{"192.0.2.0/24"}},
+					config.EgressRule{
+						ToFQDNs: []config.FQDNSelector{{MatchName: "api.example.com"}},
+						ToPorts: []config.PortRule{{
+							Ports: []config.Port{{Port: "443"}},
+							Rules: &config.L7Rules{HTTP: []config.HTTPRule{tt.rule}},
+						}},
+					},
+				),
+			}
+
+			err := cfg.Validate(t.Context())
+			if tt.err != nil {
+				require.ErrorIs(t, err, tt.err)
+				require.EqualError(t, err, tt.err.Error()+": "+tt.want)
+
+				return
+			}
+
+			require.NoError(t, err)
+		})
+	}
+}
+
+// TestParseConfigInvalidHost checks that [config.ParseConfig] rejects
+// a policy whose HTTP rule holds a host that is not a valid regular
+// expression, or a host that is longer than 1000 bytes. Envoy does not
+// load the proxy bootstrap of a host that does not compile.
+func TestParseConfigInvalidHost(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		rule string
+		err  error
+	}{
+		"open group": {
+			rule: `host: "("`,
+			err:  config.ErrHostInvalidRegex,
+		},
+		"open group after a literal": {
+			rule: `host: '(a'`,
+			err:  config.ErrHostInvalidRegex,
+		},
+		"two repetition operators": {
+			rule: `host: "a**"`,
+			err:  config.ErrHostInvalidRegex,
+		},
+		"backslash at the end": {
+			rule: `host: 'a\'`,
+			err:  config.ErrHostInvalidRegex,
+		},
+		"5000 characters": {
+			rule: `host: "` + strings.Repeat("a", 5000) + `"`,
+			err:  config.ErrHostInvalidRegex,
+		},
+		"escaped dots": {
+			rule: `host: 'api\.example\.com'`,
+		},
+		"escaped dots with a path and a method": {
+			rule: `{host: 'api\.example\.com', path: "/v1/.*", method: GET}`,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			policy := "egress:\n" +
+				"  - toFQDNs:\n" +
+				"      - matchName: test.example\n" +
+				"    toPorts:\n" +
+				"      - ports:\n" +
+				"          - port: \"80\"\n" +
+				"        rules:\n" +
+				"          http:\n" +
+				"            - " + tt.rule + "\n"
+
+			_, err := config.ParseConfig(t.Context(), []byte(policy))
+			if tt.err != nil {
+				require.ErrorIs(t, err, tt.err)
+				assert.ErrorContains(t, err, "rule 0 host")
+
+				return
+			}
+
+			require.NoError(t, err)
+		})
+	}
+}
+
 // TestValidateHeaderMatchAfterChange checks which headerMatches entries
 // the validation rejects because an earlier entry of the same HTTP rule
 // changes their header. Cilium compares such an entry with the changed

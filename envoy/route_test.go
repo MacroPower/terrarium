@@ -37,6 +37,20 @@ func TestHostHeaderMatcherStripsAnchors(t *testing.T) {
 			host: `^api\.example\.com$`,
 			want: `^api\\.example\\.com(:[0-9]+)?$`,
 		},
+		// A backslash escapes the "$", so the "$" stays. Without it, the
+		// backslash escapes the "(" of the port.
+		"escaped dollar sign": {
+			host: `a\$`,
+			want: `^a\\$(:[0-9]+)?$`,
+		},
+		"escaped dollar sign and an anchor": {
+			host: `a\$$`,
+			want: `^a\\$(:[0-9]+)?$`,
+		},
+		"escaped backslash and an anchor": {
+			host: `a\\$`,
+			want: `^a\\\\(:[0-9]+)?$`,
+		},
 	}
 
 	for name, tt := range tests {

@@ -157,6 +157,15 @@ func TestMismatchRuleSets(t *testing.T) {
 			},
 			want: [][]int{{0}, {1}},
 		},
+		// Each "$" at the end of these hosts is a literal, so the host
+		// regexes of the two rules start with different literals.
+		"hosts that end with an escaped dollar sign": {
+			rules: []config.ResolvedHTTPRule{
+				logRule(0, config.ResolvedHTTPRule{Host: `a\$`}),
+				logRule(1, config.ResolvedHTTPRule{Host: `b\$$`}),
+			},
+			want: [][]int{{0}, {1}},
+		},
 		"host pattern that matches the other host": {
 			rules: []config.ResolvedHTTPRule{
 				logRule(0, config.ResolvedHTTPRule{Host: `example\.com.*`}),

@@ -665,6 +665,40 @@ type ResolvedHTTPRule struct {
 	HeaderMatches []HeaderMatch // name/value constraints with optional mismatch actions
 }
 
+// HostRegex returns the regular expression that the Envoy route of the
+// rule matches against the :authority header. It returns an empty
+// string when the rule has no Host.
+//
+// The expression is "^" and the Host pattern, followed by an optional
+// port and "$". The port is optional because HTTP/1.1 clients can send
+// it in the Host header. Cilium removes the port before it matches the
+// Host pattern. The expression leaves out each "^" at the
+// start of the Host pattern and each "$" anchor at its end. A "$"
+// anchor before the port keeps the port from matching. A "$" after an
+// odd number of backslashes is a literal dollar sign, so it stays.
+// [regexp.Compile] accepts the expression when it accepts the Host
+// pattern.
+func (r ResolvedHTTPRule) HostRegex() string {
+	if r.Host == "" {
+		return ""
+	}
+
+	host := strings.TrimLeft(r.Host, "^")
+
+	for strings.HasSuffix(host, "$") {
+		rest := host[:len(host)-1]
+
+		backslashes := len(rest) - len(strings.TrimRight(rest, `\`))
+		if backslashes%2 == 1 {
+			break
+		}
+
+		host = rest
+	}
+
+	return "^" + host + `(:[0-9]+)?$`
+}
+
 // ResolvedRule bridges between the Cilium-shaped config and Envoy-shaped
 // output. Each ResolvedRule represents a single domain with optional
 // HTTP-level restrictions.

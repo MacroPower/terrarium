@@ -4726,6 +4726,48 @@ func TestProxyBootstrapHTTPRuleControlCharacters(t *testing.T) {
 	}
 }
 
+// TestProxyBootstrapHTTPRuleHostAnchors checks that Envoy accepts the
+// proxy bootstrap of HTTP rules whose host ends with a "$". The route
+// of such a rule leaves out each "$" anchor at the end of the host and
+// keeps each "$" that a backslash escapes. Envoy does not load a route
+// that leaves out an escaped "$", because the backslash then escapes
+// the "(" of the port after the host.
+func TestProxyBootstrapHTTPRuleHostAnchors(t *testing.T) {
+	t.Parallel()
+	requireEnvoy(t)
+
+	// The bootstrap of an HTTP rule names the CA bundle that verifies
+	// the upstream certificates, and Envoy reads that file.
+	caPath, _ := e2eCerts(t, "test.example")
+
+	hosts := map[string]string{
+		"anchors at both ends":                      `^test\.example$`,
+		"escaped dollar sign":                       `a\$`,
+		"escaped dollar sign and an anchor":         `a\$$`,
+		"only an escaped dollar sign and an anchor": `\$$`,
+		"escaped backslash and an anchor":           `a\\$`,
+	}
+
+	for name, host := range hosts {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			// A YAML single-quoted scalar holds each backslash as it is.
+			cfg := parseProxyConfig(t, "egress:\n"+
+				"  - toFQDNs:\n"+
+				"      - matchName: test.example\n"+
+				"    toPorts:\n"+
+				"      - ports:\n"+
+				"          - port: \"80\"\n"+
+				"        rules:\n"+
+				"          http:\n"+
+				"            - host: '"+host+"'\n")
+
+			requireEnvoyLoadsProxyBootstrap(t, cfg, caPath)
+		})
+	}
+}
+
 // requireEnvoyLoadsProxyBootstrap fails the test when the envoy on PATH
 // rejects the proxy bootstrap of cfg. The bootstrap verifies upstream
 // certificates against the CA bundle at caBundlePath.

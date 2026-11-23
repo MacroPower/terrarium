@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"regexp"
 	"testing"
 	"time"
 
@@ -151,6 +152,88 @@ func TestHasCIDRRules(t *testing.T) {
 			t.Parallel()
 
 			assert.Equal(t, tt.want, tt.cfg.HasCIDRRules())
+		})
+	}
+}
+
+// TestResolvedHTTPRuleHostRegex checks the regular expression that the
+// Envoy route of an HTTP rule matches against the :authority header.
+// The expression drops the "^" and "$" anchors of the Host pattern and
+// keeps each "$" that a backslash escapes. Envoy does not load a route
+// whose expression ends the pattern with a lone backslash, as in
+// "^a\(:[0-9]+)?$".
+func TestResolvedHTTPRuleHostRegex(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		host string
+		want string
+		// match is an :authority value that the expression must match.
+		match string
+	}{
+		"no host": {},
+		"no anchors": {
+			host:  `api\.example\.com`,
+			want:  `^api\.example\.com(:[0-9]+)?$`,
+			match: "api.example.com:8443",
+		},
+		"anchors at both ends": {
+			host:  `^api\.example\.com$`,
+			want:  `^api\.example\.com(:[0-9]+)?$`,
+			match: "api.example.com:8443",
+		},
+		"two anchors at each end": {
+			host: `^^a$$`,
+			want: `^a(:[0-9]+)?$`,
+		},
+		"only an anchor": {
+			host: `$`,
+			want: `^(:[0-9]+)?$`,
+		},
+		"escaped dollar sign": {
+			host:  `a\$`,
+			want:  `^a\$(:[0-9]+)?$`,
+			match: "a$:8443",
+		},
+		"escaped dollar sign and an anchor": {
+			host:  `a\$$`,
+			want:  `^a\$(:[0-9]+)?$`,
+			match: "a$",
+		},
+		"only an escaped dollar sign and an anchor": {
+			host:  `\$$`,
+			want:  `^\$(:[0-9]+)?$`,
+			match: "$",
+		},
+		"escaped backslash and an anchor": {
+			host:  `a\\$`,
+			want:  `^a\\(:[0-9]+)?$`,
+			match: `a\:8443`,
+		},
+		"escaped backslash and an escaped dollar sign": {
+			host:  `a\\\$`,
+			want:  `^a\\\$(:[0-9]+)?$`,
+			match: `a\$`,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			got := config.ResolvedHTTPRule{Host: tt.host}.HostRegex()
+			assert.Equal(t, tt.want, got)
+
+			if tt.host == "" {
+				return
+			}
+
+			re, err := regexp.Compile(got)
+			require.NoError(t, err)
+
+			if tt.match != "" {
+				assert.True(t, re.MatchString(tt.match), "%q does not match %q", got, tt.match)
+			}
 		})
 	}
 }

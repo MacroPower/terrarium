@@ -343,18 +343,12 @@ func newRuleMatchers(rules []ResolvedHTTPRule) ([]ruleMatchers, []int) {
 
 		candidates = append(candidates, i)
 
+		// The Envoy route matches the :authority header against the
+		// host regex of the rule and not against its Host pattern.
 		m := ruleMatchers{
 			path:   compileFullMatch(r.Path),
 			method: compileFullMatch(r.Method),
-		}
-
-		// The Envoy route matches the Host pattern without its "^" at
-		// the start and its "$" at the end. It accepts a port after the
-		// host, see the buildHostHeaderMatcher function of the envoy
-		// package.
-		if r.Host != "" {
-			host := strings.TrimRight(strings.TrimLeft(r.Host, "^"), "$")
-			m.host = compileFullMatch("^" + host + `(:[0-9]+)?$`)
+			host:   compileFullMatch(r.HostRegex()),
 		}
 
 		for _, hm := range r.HeaderMatches {

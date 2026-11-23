@@ -49,6 +49,10 @@ var (
 	// not a valid regular expression.
 	ErrMethodInvalidRegex = errors.New("method must be a valid regex")
 
+	// ErrHostInvalidRegex is returned when a host in an [HTTPRule] is not
+	// a valid regular expression.
+	ErrHostInvalidRegex = errors.New("host must be a valid regex")
+
 	// ErrHeaderMatchNameEmpty is returned when a [HeaderMatch] has an
 	// empty Name field.
 	ErrHeaderMatchNameEmpty = errors.New("headerMatch name must not be empty")

@@ -27,10 +27,11 @@ const plainHTTPPort = 80
 // listener, and large ranges risk exhausting the proxy port space.
 const maxFQDNEndPortRange = 100
 
-// maxRegexLen is the maximum allowed length for path and method
-// regex patterns. Envoy uses RE2 with a default max program size
-// of 100; extremely long patterns could pass Go validation but
-// fail in RE2.
+// maxRegexLen is the maximum length in bytes of the path pattern, of
+// the method pattern, and of the host pattern of an HTTP rule. Envoy
+// compiles each pattern with RE2 and does not load a pattern whose
+// RE2 program is larger than 100. A long pattern can pass the Go
+// validation and fail in RE2.
 const maxRegexLen = 1000
 
 // maxHeaderLen is the maximum length in bytes of a header name and of
@@ -1051,9 +1052,9 @@ func headerValueWhitespace(c byte) string {
 // [headerNameFault] and [headerValueFault]. A headers entry holds a
 // name, or a name and a value, see [splitHeadersEntry]. The value of
 // such an entry must not be empty. The function also checks the
-// Mismatch actions of the headerMatches. Each path pattern and each
-// method pattern must be a valid regular expression of at most
-// [maxRegexLen] bytes.
+// Mismatch actions of the headerMatches. Each path pattern, each
+// method pattern, and each host pattern must be a valid regular
+// expression of at most [maxRegexLen] bytes, see [validateHTTPPattern].
 func validateHTTPRules(pr PortRule, ruleIdx int) error {
 	if pr.Rules == nil {
 		return nil
@@ -1149,39 +1150,46 @@ func validateHTTPRules(pr PortRule, ruleIdx int) error {
 			)
 		}
 
-		if h.Path != "" {
-			if len(h.Path) > maxRegexLen {
-				return fmt.Errorf(
-					"%w: rule %d path too long (%d > %d)",
-					ErrPathInvalidRegex,
-					ruleIdx,
-					len(h.Path),
-					maxRegexLen,
-				)
-			}
-
-			_, err := regexp.Compile(h.Path)
-			if err != nil {
-				return fmt.Errorf("%w: rule %d path %q", ErrPathInvalidRegex, ruleIdx, h.Path)
-			}
+		err := validateHTTPPattern(h.Path, "path", ErrPathInvalidRegex, ruleIdx)
+		if err != nil {
+			return err
 		}
 
-		if h.Method != "" {
-			if len(h.Method) > maxRegexLen {
-				return fmt.Errorf(
-					"%w: rule %d method too long (%d > %d)",
-					ErrMethodInvalidRegex,
-					ruleIdx,
-					len(h.Method),
-					maxRegexLen,
-				)
-			}
-
-			_, err := regexp.Compile(h.Method)
-			if err != nil {
-				return fmt.Errorf("%w: rule %d method %q", ErrMethodInvalidRegex, ruleIdx, h.Method)
-			}
+		err = validateHTTPPattern(h.Method, "method", ErrMethodInvalidRegex, ruleIdx)
+		if err != nil {
+			return err
 		}
+
+		err = validateHTTPPattern(h.Host, "host", ErrHostInvalidRegex, ruleIdx)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// validateHTTPPattern checks one regular expression of an HTTP rule,
+// which is its path, its method, or its host. The pattern must compile
+// with [regexp.Compile], and it must not be longer than [maxRegexLen]
+// bytes. An empty pattern stands for a field that the rule does not
+// set. The error wraps invalid, and its message names the rule and the
+// field.
+func validateHTTPPattern(pattern, field string, invalid error, ruleIdx int) error {
+	if pattern == "" {
+		return nil
+	}
+
+	if len(pattern) > maxRegexLen {
+		return fmt.Errorf(
+			"%w: rule %d %s too long (%d > %d)",
+			invalid, ruleIdx, field, len(pattern), maxRegexLen,
+		)
+	}
+
+	_, err := regexp.Compile(pattern)
+	if err != nil {
+		return fmt.Errorf("%w: rule %d %s %q", invalid, ruleIdx, field, pattern)
 	}
 
 	return nil
