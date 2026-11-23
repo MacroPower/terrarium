@@ -1433,8 +1433,15 @@ func (m *Tests) TestEgressEntityWorldIpv4(ctx context.Context) error {
 
 // TestEgressIcmpFqdn verifies that ICMP rules combined with toFQDNs create
 // dedicated FQDN ipsets for ICMP traffic. DNS resolution through the proxy
-// populates the ICMP ipset, so ping to the allowed FQDN passes and ping to
-// an unlisted FQDN fails.
+// populates the ICMP ipset, so ping to target-allow passes.
+//
+// The rule with icmps allows a ping only to the addresses of target-allow.
+// The DNS proxy resolves target-b, because the third rule names it, and
+// target-b has an address of its own. So the ping to target-b sends an
+// echo request to an address that is not an address of target-allow. The
+// firewall must drop that request. A ping to target-deny shows nothing
+// about the firewall. No rule names target-deny, so the DNS proxy does not
+// resolve the name, and ping does not send a request.
 //
 // The rule with icmps allows only its ICMP types, so it must not open
 // another port to target-allow. Envoy keeps the allowed domains of each
@@ -1482,7 +1489,7 @@ func (m *Tests) TestEgressIcmpFqdn(ctx context.Context) error {
 		),
 		withRootAssertions(
 			pingAllowed("target-allow", "icmp-fqdn: ping to target-allow"),
-			pingDenied("target-deny", "icmp-fqdn: ping to target-deny denied"),
+			pingDenied("target-b", "icmp-fqdn: ping to target-b denied"),
 		),
 	).run(ctx)
 }

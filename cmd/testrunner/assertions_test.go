@@ -7,6 +7,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -592,6 +594,94 @@ func TestNewHeaderRequestFormat(t *testing.T) {
 
 			_, err := newHeaderRequest(t.Context(), http.MethodGet, "http://127.0.0.1/", headers)
 			require.ErrorContains(t, err, "header "+strconv.Quote(tc.header)+` is not in the form "Name: value"`)
+		})
+	}
+}
+
+// stubPing puts a stub terrarium first on PATH. The stub stands for
+// `terrarium exec` and for the ping that it runs. It prints out and
+// exits with status.
+func stubPing(t *testing.T, out string, status int) {
+	t.Helper()
+
+	binDir := t.TempDir()
+	outPath := filepath.Join(binDir, "out")
+
+	terrarium := "#!/bin/sh\n" +
+		"case \"$*\" in\n" +
+		"'exec --reuid=1000 --regid=1000 --clear-groups -- ping '*) ;;\n" +
+		"*) exit 64 ;;\n" +
+		"esac\n" +
+		"cat '" + outPath + "'\n" +
+		"exit " + strconv.Itoa(status) + "\n"
+
+	require.NoError(t, os.WriteFile(outPath, []byte(out), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "terrarium"), []byte(terrarium), 0o755))
+
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// TestAssertPingDenied runs the assertion with the stub terrarium of
+// [stubPing]. Each case holds the output and the exit status of iputils
+// ping, or of terrarium exec when it does not start ping.
+//
+// The test sets PATH, which is incompatible with t.Parallel().
+//
+//nolint:paralleltest // see comment above.
+func TestAssertPingDenied(t *testing.T) {
+	tests := map[string]struct {
+		out    string
+		want   string
+		detail string
+		status int
+	}{
+		"request without a reply": {
+			out: "PING target-b (10.213.0.3) 56(84) bytes of data.\n\n" +
+				"--- target-b ping statistics ---\n" +
+				"1 packets transmitted, 0 received, 100% packet loss, time 0ms\n\n",
+			status: 1,
+			want:   statusPass,
+		},
+		"reply": {
+			out: "PING target-b (10.213.0.3) 56(84) bytes of data.\n" +
+				"64 bytes from 10.213.0.3: icmp_seq=1 ttl=64 time=0.017 ms\n\n" +
+				"--- target-b ping statistics ---\n" +
+				"1 packets transmitted, 1 received, 0% packet loss, time 0ms\n" +
+				"rtt min/avg/max/mdev = 0.017/0.017/0.017/0.000 ms\n",
+			status: 0,
+			want:   statusFail,
+			detail: "ping succeeded unexpectedly",
+		},
+		"name that does not resolve": {
+			out:    "ping: target-b: Name or service not known\n",
+			status: 2,
+			want:   statusFail,
+			detail: "expected a lost echo request, got exit status 2: ping: target-b: Name or service not known",
+		},
+		"no route to the host": {
+			out:    "ping: connect: Network is unreachable\n",
+			status: 2,
+			want:   statusFail,
+			detail: "expected a lost echo request, got exit status 2: ping: connect: Network is unreachable",
+		},
+		"terrarium exec does not find ping": {
+			out:    "terrarium exec: resolving ping: ping: not found in PATH\n",
+			status: 1,
+			want:   statusFail,
+			detail: "expected a lost echo request, got exit status 1: " +
+				"terrarium exec: resolving ping: ping: not found in PATH",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			stubPing(t, tc.out, tc.status)
+
+			got := assertPingDenied(t.Context(), assertion{Type: "ping_denied", Host: "target-b", Desc: name})
+
+			assert.Equal(t, tc.want, got.Status)
+			assert.Equal(t, name, got.Desc)
+			assert.Equal(t, tc.detail, got.Detail)
 		})
 	}
 }

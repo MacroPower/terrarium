@@ -15,7 +15,9 @@
 # has these addresses:
 #
 #   - 10.213.0.1 is the address of the VM.
-#   - 10.213.0.2 is the address of the namespace.
+#   - 10.213.0.2 is the first address of the namespace.
+#   - 10.213.0.3 is the second address of the namespace. With it, the
+#     names of two remote services resolve to different addresses.
 #
 # The firewall of the VM does not redirect TCP to an address of the VM
 # to the CIDR catch-all listener of Envoy. So the services of a case
@@ -26,10 +28,12 @@ NAMESPACE=tremote
 LINK=tremote-s0
 PEER=tremote-s1
 
-# The addresses of the link. remoteHostAddress in remotehost.go holds
-# the address of the namespace.
+# The addresses of the link. remoteHostAddress and
+# remoteHostSecondAddress in remotehost.go hold the addresses of the
+# namespace.
 VM_ADDRESS=10.213.0.1
 REMOTE_ADDRESS=10.213.0.2
+REMOTE_SECOND_ADDRESS=10.213.0.3
 
 down() {
 	# The kernel keeps a namespace while a process runs in it.
@@ -54,6 +58,7 @@ up() {
 		set -e
 		ip link set lo up
 		ip addr add $REMOTE_ADDRESS/24 dev $PEER
+		ip addr add $REMOTE_SECOND_ADDRESS/24 dev $PEER
 		ip link set $PEER up
 		ip route add default via $VM_ADDRESS
 	"

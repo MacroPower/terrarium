@@ -721,8 +721,8 @@ func (d *driver) stopContainerServices(ctx context.Context) {
 // setupContainerDNS writes dnsmasq host entries mapping all service
 // hostnames to the VM's IP. Container services run with host
 // networking so they listen on the VM's IP alongside VM services. The
-// hostname of each remote service maps to [remoteHostAddress]
-// instead.
+// hostname of each remote service maps to the address of the remote
+// host that the service names instead.
 func (d *driver) setupContainerDNS(ctx context.Context, vmServices, containerServices []serviceSpec) error {
 	var lines []string
 

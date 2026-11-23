@@ -1132,6 +1132,17 @@ egressDeny:
 	// the listener of port 80 even when the rule with icmps gets the
 	// redirect. The listener of port 80 denies the request. Only a
 	// remote service shows that the rule does not open a TCP port.
+	//
+	// The rule with icmps allows a ping only to the addresses of
+	// target-allow. The DNS proxy resolves target-b, because the third
+	// rule names it, and target-b has the second address of the remote
+	// host. So the ping to target-b sends an echo request to an
+	// address that is not an address of target-allow. The firewall
+	// must drop that request. The request on port 80 to target-b shows
+	// that the second address answers. A ping to target-deny shows
+	// nothing about the firewall. No rule names target-deny, so the
+	// DNS proxy does not resolve the name, and ping does not send a
+	// request.
 	{
 		name: "vm-icmp-fqdn",
 		config: `egress:
@@ -1157,7 +1168,7 @@ egressDeny:
 		services: []serviceSpec{
 			remoteNginxService("target-allow", defaultNginxConf),
 			remoteNginxService("target-deny", defaultNginxConf),
-			remoteNginxService("target-b", defaultNginxConf),
+			remoteNginxServiceOnSecondAddress("target-b", defaultNginxConf),
 		},
 		assertions: []assertion{
 			httpsPassthrough("https://target-allow:443/", "OK", "icmp-fqdn: HTTPS passthrough"),
@@ -1167,7 +1178,7 @@ egressDeny:
 		},
 		rootAssertions: []assertion{
 			pingAllowed("target-allow", "icmp-fqdn: ping to target-allow"),
-			pingDenied("target-deny", "icmp-fqdn: ping to target-deny denied"),
+			pingDenied("target-b", "icmp-fqdn: ping to target-b denied"),
 		},
 	},
 	// A rule with icmps and toCIDR allows only its ICMP types to the

@@ -17,9 +17,13 @@ const (
 	// runs each remote service in it.
 	remoteHostNamespace = "tremote"
 
-	// The address of [remoteHostNamespace]. The names of the remote
-	// services resolve to it.
+	// The first address of [remoteHostNamespace]. The name of each
+	// service of [remoteNginxService] resolves to it.
 	remoteHostAddress = "10.213.0.2"
+
+	// The second address of [remoteHostNamespace]. The name of each
+	// service of [remoteNginxServiceOnSecondAddress] resolves to it.
+	remoteHostSecondAddress = "10.213.0.3"
 )
 
 // The shell script that builds and removes the network namespace of
@@ -30,7 +34,7 @@ var remoteHostScript string
 
 // hasRemoteService reports whether services holds a remote service.
 func hasRemoteService(services []serviceSpec) bool {
-	return slices.ContainsFunc(services, func(svc serviceSpec) bool { return svc.remote })
+	return slices.ContainsFunc(services, serviceSpec.remote)
 }
 
 // startRemoteHost builds the network namespace of the remote services.

@@ -1038,8 +1038,23 @@ func assertPingAllowed(ctx context.Context, a assertion) result {
 	})
 }
 
-// assertPingDenied verifies that ICMP ping to the host fails when run
-// as UID/GID 1000 via terrarium exec.
+// pingLostRequest reports whether out, the output of ping, shows that
+// ping sent an echo request and did not receive a reply to any request.
+// Ping prints the packet loss only when it sent a request, and it
+// counts a request that the firewall of its host drops as sent. A ping
+// that stops before it sends a request prints an error without the
+// packet loss.
+func pingLostRequest(out string) bool {
+	return strings.Contains(out, " 100% packet loss")
+}
+
+// assertPingDenied verifies that a ping to the host sends an echo
+// request and does not receive a reply. The ping runs as UID 1000 and
+// GID 1000 through terrarium exec. A nonzero exit alone does not pass,
+// because ping also exits nonzero before it sends a request. For
+// example, ping does not send a request when the name of the host does
+// not resolve. Such a ping does not show that the firewall denies a
+// request.
 func assertPingDenied(ctx context.Context, a assertion) result {
 	cmd := exec.CommandContext( //nolint:gosec // host from test spec
 		ctx,
@@ -1048,14 +1063,21 @@ func assertPingDenied(ctx context.Context, a assertion) result {
 		"--", "ping", "-c", "1", "-W", "3", a.Host,
 	)
 
-	err := cmd.Run()
-	if err != nil {
+	out, err := cmd.CombinedOutput()
+	if err != nil && pingLostRequest(string(out)) {
 		return result{Status: statusPass, Desc: a.Desc}
 	}
 
 	maybeDebugDump(ctx)
 
-	return result{Status: statusFail, Desc: a.Desc, Detail: "ping succeeded unexpectedly"}
+	if err == nil {
+		return result{Status: statusFail, Desc: a.Desc, Detail: "ping succeeded unexpectedly"}
+	}
+
+	return result{
+		Status: statusFail, Desc: a.Desc,
+		Detail: fmt.Sprintf("expected a lost echo request, got %v: %s", err, strings.TrimSpace(string(out))),
+	}
 }
 
 // assertNftTableExists verifies that an nftables table with the

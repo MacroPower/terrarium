@@ -13,11 +13,20 @@ type serviceSpec struct {
 	hostname  string
 	nginxConf string
 	socat     string // "tcp" or "udp" for socat echo services
-	port      int    // port for socat services
 
-	// Runs the service in the network namespace of [remoteHostScript],
-	// which stands for another host, instead of on the VM.
-	remote bool
+	// The address of the remote host of [remoteHostScript] that the
+	// hostname resolves to. A service with an address runs in the
+	// network namespace of the script, which stands for another host,
+	// instead of on the VM.
+	remoteAddress string
+
+	port int // port for socat services
+}
+
+// remote reports whether svc runs on the remote host of
+// [remoteHostScript].
+func (svc serviceSpec) remote() bool {
+	return svc.remoteAddress != ""
 }
 
 // nginxService creates a serviceSpec for an nginx target.
@@ -36,14 +45,24 @@ func nginxService(hostname, conf string) serviceSpec {
 //
 //nolint:unparam // parameterized for consistency with nginxService.
 func remoteNginxService(hostname, conf string) serviceSpec {
-	return serviceSpec{hostname: hostname, nginxConf: conf, remote: true}
+	return serviceSpec{hostname: hostname, nginxConf: conf, remoteAddress: remoteHostAddress}
+}
+
+// remoteNginxServiceOnSecondAddress creates a serviceSpec for an nginx
+// target on the remote host of [remoteHostScript]. The hostname
+// resolves to [remoteHostSecondAddress], which is not the address of a
+// service of [remoteNginxService]. So a case can show that the
+// firewall tells the address of one remote service from the address of
+// another.
+func remoteNginxServiceOnSecondAddress(hostname, conf string) serviceSpec {
+	return serviceSpec{hostname: hostname, nginxConf: conf, remoteAddress: remoteHostSecondAddress}
 }
 
 // serviceAddress returns the address that the hostname of svc resolves
 // to.
 func (d *driver) serviceAddress(svc serviceSpec) string {
-	if svc.remote {
-		return remoteHostAddress
+	if svc.remote() {
+		return svc.remoteAddress
 	}
 
 	return d.ip
@@ -53,7 +72,7 @@ func (d *driver) serviceAddress(svc serviceSpec) string {
 // runs args as root on the host of svc. The command of a remote
 // service runs in [remoteHostNamespace].
 func serviceCommand(svc serviceSpec, args ...string) []string {
-	if svc.remote {
+	if svc.remote() {
 		args = slices.Insert(args, 0, "ip", "netns", "exec", remoteHostNamespace)
 	}
 
