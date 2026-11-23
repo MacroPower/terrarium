@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -119,19 +120,25 @@ type verifier struct {
 	// checksums of the Envoy release.
 	fingerprint string
 
+	// Dir is the directory that receives the build after every check
+	// passes. The verifier does not keep a build when dir is empty.
+	dir string
+
 	src      sources
 	platform envoybin.Platform
 	manifest envoybin.Manifest
 }
 
 // newVerifier returns a [verifier] that checks the build of m for platform
-// against the public sources of the pinned version.
-func newVerifier(m envoybin.Manifest, platform envoybin.Platform, token string) *verifier {
+// against the public sources of the pinned version. The verifier keeps the
+// checked build in dir, and it does not keep a build when dir is empty.
+func newVerifier(m envoybin.Manifest, platform envoybin.Platform, token, dir string) *verifier {
 	return &verifier{
 		client:      &http.Client{},
 		run:         runCommand,
 		token:       token,
 		fingerprint: signingKeyFingerprint,
+		dir:         dir,
 		src:         defaultSources(m.Version),
 		platform:    platform,
 		manifest:    m,
@@ -152,26 +159,48 @@ func newVerifier(m envoybin.Manifest, platform envoybin.Platform, token string) 
 // The binary runs only after the first two checks pass. The platform must
 // be the platform of the host, because the host runs the binary. The
 // method writes one line to out for each check that passes.
+//
+// The method always downloads the build into a new temporary directory.
+// When the verifier has a directory, the method moves the binary into
+// that directory after the last check passes. It then writes the path of
+// the moved binary to out. The path is the install path of an
+// [envoybin.Installer] for the directory, so a later
+// [envoybin.Installer.Install] finds the binary and downloads nothing.
+// When a check fails, the method does not add a binary to the directory.
+//
+// The checks do not read a binary that the directory already holds at the
+// install path. The method replaces that binary when it has the pinned
+// hash. When it has another hash, the method returns
+// [envoybin.ErrHashMismatch] before the download, as
+// [envoybin.Installer.Install] does.
 func (v *verifier) verify(ctx context.Context, out io.Writer) error {
 	build, ok := v.manifest.Builds[v.platform]
 	if !ok {
 		return fmt.Errorf("%w: %s", envoybin.ErrUnsupportedPlatform, v.platform)
 	}
 
-	dir, err := os.MkdirTemp("", "envoymanifest-*")
+	var dest string
+
+	if v.dir != "" {
+		var err error
+
+		dest, err = v.prepareDir()
+		if err != nil {
+			return err
+		}
+	}
+
+	// The temporary directory is inside the directory of the verifier,
+	// so the rename of the checked binary stays on one file system. An
+	// empty parent selects the default directory for temporary files.
+	tmp, err := os.MkdirTemp(v.dir, "envoymanifest-*")
 	if err != nil {
 		return fmt.Errorf("create temporary directory: %w", err)
 	}
 
-	defer os.RemoveAll(dir)
+	defer os.RemoveAll(tmp)
 
-	inst := envoybin.NewInstaller(dir,
-		envoybin.WithManifest(v.manifest),
-		envoybin.WithPlatform(v.platform),
-		envoybin.WithHTTPClient(v.client),
-	)
-
-	path, err := inst.Install(ctx)
+	path, err := v.installer(tmp).Install(ctx)
 	if err != nil {
 		return fmt.Errorf("install envoy %s for %s: %w", v.manifest.Version, v.platform, err)
 	}
@@ -206,7 +235,57 @@ func (v *verifier) verify(ctx context.Context, out io.Writer) error {
 
 	report(out, "binary reports the release commit "+want)
 
+	if dest == "" {
+		return nil
+	}
+
+	err = os.Rename(path, dest) //nolint:gosec // G703: the caller names the directory.
+	if err != nil {
+		return fmt.Errorf("move binary into place: %w", err)
+	}
+
+	report(out, "checked binary is at "+dest)
+
 	return nil
+}
+
+// installer returns an [envoybin.Installer] that keeps the build of the
+// verifier below dir.
+func (v *verifier) installer(dir string) *envoybin.Installer {
+	return envoybin.NewInstaller(dir,
+		envoybin.WithManifest(v.manifest),
+		envoybin.WithPlatform(v.platform),
+		envoybin.WithHTTPClient(v.client),
+	)
+}
+
+// prepareDir creates the directory of the verifier and returns the path
+// at which an [envoybin.Installer] for the directory keeps the binary. It
+// returns [envoybin.ErrHashMismatch] when that path holds a binary whose
+// hash differs from the hash in the manifest.
+func (v *verifier) prepareDir() (string, error) {
+	inst := v.installer(v.dir)
+
+	dest, err := inst.Verify()
+	if err == nil {
+		return dest, nil
+	}
+
+	if !errors.Is(err, envoybin.ErrNotInstalled) {
+		return "", fmt.Errorf("check the binary in %s: %w", v.dir, err)
+	}
+
+	dest, err = inst.Path()
+	if err != nil {
+		return "", fmt.Errorf("find the install path in %s: %w", v.dir, err)
+	}
+
+	err = os.MkdirAll(filepath.Dir(dest), 0o755) //nolint:gosec // G703: the caller names the directory.
+	if err != nil {
+		return "", fmt.Errorf("create install directory: %w", err)
+	}
+
+	return dest, nil
 }
 
 // report writes one line about a check that passed. The line informs the

@@ -1,16 +1,22 @@
 name: envoy
 
-# Checks the Envoy builds that envoybin/manifest.go pins. A verify job checks
-# the provenance of its build. It fails when a hash, a signature, an
-# attestation, or the version commit of the build does not match. A verify job
-# also fails when its build of the pinned version does not exist. Tetrate
-# publishes the macOS build after the Envoy release, so a bump waits with
-# failed jobs until that build exists.
+# Checks the Envoy builds that envoybin/manifest.go pins. Each verify job
+# checks the build of one platform with a provenance step and a load step.
 #
-# A verify job then loads the proxy bootstraps of terrarium with its build. It
+# The provenance step fails when a hash, a signature, an attestation, or the
+# version commit of the build does not match. It also fails when the build of
+# the pinned version does not exist. Tetrate publishes the macOS build after
+# the Envoy release, so a bump waits with failed jobs until that build exists.
+# The step reads documents of the publishers and of the GitHub API, so an
+# outage of one of those services fails it. It therefore runs only for a
+# change to the pin, to the code that checks the pin, or to this workflow.
+#
+# The load step loads the proxy bootstraps of terrarium with the build. It
 # fails when the build rejects a bootstrap, for example because the build
 # lacks an Envoy extension that the bootstrap names. The verify jobs therefore
-# also run for a change to the code that generates the bootstraps.
+# also run for a change to the code that generates the bootstraps. For such a
+# change, the jobs skip the provenance step, because the pin still names the
+# builds that passed it.
 #
 # The workflow runs for every pull request, and the envoy-pin job reports its
 # result under one fixed name. Two rules keep a pin that fails a check out of
@@ -51,6 +57,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       verify: ${{ steps.diff.outputs.verify }}
+      provenance: ${{ steps.diff.outputs.provenance }}
     steps:
       # A push can hold any number of commits, so the commit before the push
       # can sit at any depth of the history.
@@ -60,16 +67,21 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # The verify output is "true" when the change touches a file that the
-      # verify jobs check. The first group of paths holds the pin, the tool
-      # that checks it, the Go workspace, and this workflow. The second
-      # group holds the code that generates the proxy bootstraps and the
-      # dependencies of that code. For a pull request, the checkout is the
-      # merge commit, and its first parent is the base branch. For a push,
-      # the base is the commit before the push. A manual run has no base, and
-      # the history does not hold the base of every push. The output is
-      # "true" in both cases, so the verify jobs run whenever the diff is
-      # unknown.
+      # The step compares the change with two groups of paths. The first
+      # group holds the pin, the tool that checks it, the Go workspace, and
+      # this workflow. The second group holds the code that generates the
+      # proxy bootstraps and the dependencies of that code.
+      #
+      # The provenance output is "true" when the change touches a path of
+      # the first group. The verify jobs then run the provenance step. The
+      # verify output is "true" when the change touches a path of the first
+      # group or of the second group. The verify jobs then run.
+      #
+      # For a pull request, the checkout is the merge commit, and its first
+      # parent is the base branch. For a push, the base is the commit before
+      # the push. A manual run has no base, and the history does not hold the
+      # base of every push. Each output is "true" in those two cases, so the
+      # verify jobs run every step whenever the diff is unknown.
       - name: Find changes that the verify jobs check
         id: diff
         env:
@@ -83,38 +95,46 @@ jobs:
           esac
 
           verify=true
+          provenance=true
           if [ -n "$base" ] && git rev-parse --verify --quiet "$base^{commit}" >/dev/null; then
             if git diff --quiet "$base" HEAD -- \
               envoybin \
               cmd/envoymanifest \
               go.work \
               go.work.sum \
-              .github/workflows/envoy.yaml \
-              cmd/terrarium \
-              envoy \
-              config \
-              certs \
-              go.mod \
-              go.sum; then
-              verify=false
+              .github/workflows/envoy.yaml; then
+              provenance=false
+
+              if git diff --quiet "$base" HEAD -- \
+                cmd/terrarium \
+                envoy \
+                config \
+                certs \
+                go.mod \
+                go.sum; then
+                verify=false
+              fi
             fi
           fi
 
           echo "verify=$verify" >>"$GITHUB_OUTPUT"
+          echo "provenance=$provenance" >>"$GITHUB_OUTPUT"
 
   verify:
     name: verify (${{ matrix.platform }})
     needs: [changes]
     if: ${{ needs.changes.outputs.verify == 'true' }}
     runs-on: ${{ matrix.runner }}
+    # A job that ran every step without a cache took fewer than 90 seconds on
+    # each runner of the matrix. The timeout leaves room for a slow download.
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        # One runner for each platform of the manifest. The verify command
-        # runs the pinned binary, so each runner must be the platform that
-        # it checks. The command fails when the runner is another platform.
-        # The macOS runner must be an Apple Silicon machine.
+        # One runner for each platform of the manifest. The steps of the job
+        # run the pinned binary, so each runner must be the platform that it
+        # checks. The verify command fails when the runner is another
+        # platform. The macOS runner must be an Apple Silicon machine.
         include:
           - platform: linux-amd64
             runner: ubuntu-24.04
@@ -128,17 +148,56 @@ jobs:
         with:
           persist-credentials: false
 
-      # The job trusts no state of an earlier run, so it restores no cache.
+      # A job that runs the provenance step does not trust the state of an
+      # earlier run, so it does not restore a cache. With a restored build
+      # cache, the verify command runs object code that an earlier run
+      # compiled. A job that skips the provenance step restores the module
+      # cache and the build cache of Go. The condition is true only for the
+      # value "false", which is the only value that skips the provenance
+      # step.
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
           go-version-file: go.work
-          cache: false
+          cache: ${{ needs.changes.outputs.provenance == 'false' }}
 
+      # The cache holds the directory that the provenance step and the load
+      # step share. The key changes with the pin.
+      #
+      # A job that skips the provenance step restores the directory when the
+      # cache has the key. The load step then downloads nothing, so an outage
+      # of the publisher does not fail the job. After a cache miss, the load
+      # step downloads the build, so an outage of the publisher fails the
+      # job. The test of the load step compares the hash of the binary with
+      # the pin before it runs the binary.
+      #
+      # A job that runs the provenance step does not restore the directory.
+      # With the lookup-only input, the action checks only whether the cache
+      # has the key.
+      #
+      # After every step of a job passes, the action saves the directory
+      # when the cache does not have the key. A run for a push to the main
+      # branch saves the directory for the pull requests that follow. Before
+      # such a run saves the directory for a new pin, the jobs of a pull
+      # request miss the key. They also miss it after GitHub evicts the
+      # entry.
+      - name: Cache the pinned Envoy build
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/envoy
+          key: envoy-${{ matrix.platform }}-${{ hashFiles('envoybin/manifest.go') }}
+          lookup-only: ${{ needs.changes.outputs.provenance != 'false' }}
+
+      # The step runs unless the provenance output is "false", so a missing
+      # output runs it. The command downloads the build and checks it. After
+      # every check passes, the command moves the binary into the directory
+      # of the ENVOY_DIR variable, where the load step finds it.
       - name: Verify the pinned Envoy build
-        run: go run ./cmd/envoymanifest verify "$PLATFORM"
+        if: ${{ needs.changes.outputs.provenance != 'false' }}
+        run: go run ./cmd/envoymanifest verify "$PLATFORM" "$ENVOY_DIR"
         env:
           PLATFORM: ${{ matrix.platform }}
+          ENVOY_DIR: ${{ runner.temp }}/envoy
           # The gh CLI reads the token for `gh attestation verify`, and the
           # command sends it with its request to the GitHub API.
           GH_TOKEN: ${{ github.token }}
@@ -148,8 +207,14 @@ jobs:
       # command that a proxy bootstrap can name. The test installs the pinned
       # build into the directory of the variable, the way that `terrarium
       # proxy` installs it, and runs the build with `--mode validate` on each
-      # bootstrap. Without the variable, the test skips. The step runs after
-      # the provenance checks, so it runs only a build that passed them.
+      # bootstrap. Without the variable, the test skips.
+      #
+      # The install downloads nothing when the directory holds a binary with
+      # the pinned hash. The provenance step leaves such a binary, and so
+      # does a restored cache. After the provenance step, the test therefore
+      # runs the binary that passed the provenance checks. When the
+      # directory is empty, the install downloads the build and compares its
+      # hashes with the pin.
       - name: Load the proxy bootstraps with the pinned Envoy build
         run: go test -count=1 -run '^TestPinnedEnvoyLoadsProxyBootstraps$' ./cmd/terrarium
         env:

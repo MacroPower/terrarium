@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -557,6 +558,179 @@ func TestVerify(t *testing.T) {
 	}
 }
 
+// TestVerifyKeepsBinary checks what the verifier does with its directory.
+// The envoy workflow names one directory to the verify command and to the
+// test that loads the proxy bootstraps. That test installs the pinned
+// build into the directory with an [envoybin.Installer]. The directory
+// must therefore hold the binary where the installer keeps it, and only
+// after every check passed.
+func TestVerifyKeepsBinary(t *testing.T) {
+	t.Parallel()
+
+	key := newSigner(t)
+
+	otherBinary := []byte("another binary")
+
+	tests := map[string]struct {
+		// change edits the release before the check.
+		change func(r *release)
+		err    error
+		// before is the content of the install path before the check. The
+		// path does not hold a file when before is nil.
+		before []byte
+		// want is the content of the install path after the check. The
+		// path does not hold a file when want is nil.
+		want     []byte
+		platform envoybin.Platform
+	}{
+		"linux build": {
+			platform: linuxAMD64,
+			want:     testBinary,
+		},
+		"darwin build": {
+			platform: darwinARM64,
+			want:     testBinary,
+		},
+		"download is not published": {
+			platform: linuxAMD64,
+			change: func(r *release) {
+				delete(r.docs, "/release/"+linuxName)
+			},
+			err: envoybin.ErrDownload,
+		},
+		"publisher check fails": {
+			platform: darwinARM64,
+			change: func(r *release) {
+				r.attestation = errors.New("gh: exit status 1: HTTP 404: Not Found")
+			},
+			err: ErrAttestation,
+		},
+		"last check fails": {
+			platform: linuxAMD64,
+			change: func(r *release) {
+				r.docs["/commit"] = []byte(strings.Repeat("f", 40))
+			},
+			err: ErrCommit,
+		},
+		"directory holds the pinned binary": {
+			platform: linuxAMD64,
+			before:   testBinary,
+			want:     testBinary,
+		},
+		// The verifier does not take the binary of the directory for the
+		// download, so it checks the download of this run.
+		"directory holds the pinned binary and the download is not published": {
+			platform: linuxAMD64,
+			change: func(r *release) {
+				delete(r.docs, "/release/"+linuxName)
+			},
+			before: testBinary,
+			want:   testBinary,
+			err:    envoybin.ErrDownload,
+		},
+		// The installer does not replace such a binary either, because
+		// another program might have replaced the file.
+		"directory holds another binary": {
+			platform: linuxAMD64,
+			before:   otherBinary,
+			want:     otherBinary,
+			err:      envoybin.ErrHashMismatch,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			r := newRelease(t, key)
+			v := r.verifier(tc.platform, key.fingerprint)
+
+			// The command creates a directory that does not exist.
+			v.dir = filepath.Join(t.TempDir(), "envoy")
+
+			if tc.change != nil {
+				tc.change(r)
+			}
+
+			inst := envoybin.NewInstaller(v.dir,
+				envoybin.WithManifest(v.manifest),
+				envoybin.WithPlatform(tc.platform),
+				envoybin.WithHTTPClient(r.srv.Client()),
+			)
+
+			dest, err := inst.Path()
+			require.NoError(t, err)
+
+			if tc.before != nil {
+				require.NoError(t, os.MkdirAll(filepath.Dir(dest), 0o755))
+				require.NoError(t, os.WriteFile(dest, tc.before, 0o755))
+			}
+
+			var out bytes.Buffer
+
+			err = v.verify(t.Context(), &out)
+
+			if tc.err != nil {
+				require.ErrorIs(t, err, tc.err)
+				assert.NotContains(t, out.String(), dest)
+			} else {
+				require.NoError(t, err)
+				assert.Contains(t, out.String(), "ok: checked binary is at "+dest+"\n")
+			}
+
+			if tc.want == nil {
+				assert.NoFileExists(t, dest)
+			} else {
+				got, err := os.ReadFile(dest)
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, got)
+			}
+
+			// The verifier does not leave another file in the directory, so
+			// a cache of the directory holds only the binary.
+			var files []string
+
+			require.NoError(t, filepath.WalkDir(v.dir, func(path string, d os.DirEntry, err error) error {
+				if err == nil && !d.IsDir() {
+					files = append(files, path)
+				}
+
+				return err
+			}))
+
+			if tc.want == nil {
+				assert.Empty(t, files)
+			} else {
+				assert.Equal(t, []string{dest}, files)
+			}
+
+			// The binary ran from the temporary directory, which is gone.
+			for _, c := range r.calls {
+				if c.name != "gh" {
+					assert.NotEqual(t, dest, c.name)
+					assert.NoFileExists(t, c.name)
+				}
+			}
+
+			if tc.err != nil {
+				return
+			}
+
+			// A later install finds the checked binary and downloads
+			// nothing. Without the server, a download fails.
+			r.srv.Close()
+
+			got, err := inst.Install(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, dest, got)
+
+			info, err := os.Stat(dest)
+			require.NoError(t, err)
+			assert.Equal(t, os.FileMode(0o755), info.Mode().Perm())
+		})
+	}
+}
+
 // TestVerifyWithoutToken checks that the request for the commit of the
 // release tag carries no credentials when the verifier has no token.
 func TestVerifyWithoutToken(t *testing.T) {
@@ -600,8 +774,9 @@ func TestNewVerifier(t *testing.T) {
 		},
 	}
 
-	v := newVerifier(m, darwinARM64, testToken)
+	v := newVerifier(m, darwinARM64, testToken, "envoy")
 
+	assert.Equal(t, "envoy", v.dir)
 	assert.Equal(t, signingKeyFingerprint, v.fingerprint)
 	assert.Equal(t, defaultSources(testVersion), v.src)
 	assert.Equal(t, testToken, v.token)

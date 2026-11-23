@@ -46,26 +46,49 @@ The `cmd/envoymanifest` tool maintains the Envoy pin in `envoybin/manifest.go`.
 Run its commands from the root of the repository. They need internet access.
 
 ```bash
-go run ./cmd/envoymanifest update            # Write the hashes of the pinned Envoy version into envoybin/manifest.go
-go run ./cmd/envoymanifest verify [platform] # Check the provenance of the pinned Envoy build for the host
+go run ./cmd/envoymanifest update                  # Write the hashes of the pinned Envoy version into envoybin/manifest.go
+go run ./cmd/envoymanifest verify [platform [dir]] # Check the provenance of the pinned Envoy build for the host, and keep the build in dir
 ```
 
 Run `update` after every change to `Version` in `envoybin/manifest.go`, so that
 the version and the hashes change in one commit. Renovate runs `update` when it
-bumps the pin, and the `envoy` workflow runs `verify` on one runner for each
-platform of the manifest.
+bumps the pin.
 
-On each of those runners, the `envoy` workflow then runs
-`TestPinnedEnvoyLoadsProxyBootstraps` in `cmd/terrarium`. The test runs the
-pinned build with `--mode validate` on proxy bootstraps that together name
-every Envoy extension type and every format command of a proxy bootstrap. One
-bootstrap names the resolver of the `--resolver` flag. The others leave the
-resolver out, so Envoy also loads the default DNS resolver of its platform. The
-test skips unless `TERRARIUM_TEST_ENVOY_DIR` names a directory for the managed build,
-and it downloads the build when the directory does not hold it. The workflow
-runs these jobs for a change to the pin and for a change to the code that
-generates the bootstraps: `cmd/terrarium`, `envoy`, `config`, `certs`, `go.mod`,
-and `go.sum`.
+The verify jobs of the `envoy` workflow check the pinned builds, on one runner
+for each platform of the manifest. Each job has a provenance step and a load
+step. The provenance step runs `verify`, which reads documents of the publishers
+and of the GitHub API. An outage of one of those services therefore fails the
+step. The load step runs `TestPinnedEnvoyLoadsProxyBootstraps` in
+`cmd/terrarium`.
+
+The paths that a change touches select the steps that run, as the following
+table shows.
+
+| Paths that the change touches                                                                                   | Steps of each verify job              |
+| --------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
+| `envoybin`, `cmd/envoymanifest`, `go.work`, `go.work.sum`, or `.github/workflows/envoy.yaml`                    | The provenance step and the load step |
+| Only the code that generates the bootstraps: `cmd/terrarium`, `envoy`, `config`, `certs`, `go.mod`, or `go.sum` | Only the load step                    |
+| None of those paths                                                                                             | No verify job runs                    |
+
+The `changes` job of the workflow holds both lists of paths, and
+`TestWorkflowFindsChanges` in `envoybin` runs the script of that job. Change the
+lists and the test together.
+
+`verify` moves the build that it checked into its `dir` argument, which is the
+directory of the load step. Each job therefore downloads its build one time.
+Jobs that skip the provenance step restore the Go caches from the cache of
+GitHub Actions. They also restore the build when that cache has the key of the
+pin. After a miss, the load step downloads the build, so an outage of the
+publisher fails the job. Jobs that run the provenance step do not restore a
+cache.
+
+`TestPinnedEnvoyLoadsProxyBootstraps` runs the pinned build with
+`--mode validate` on proxy bootstraps that together name every Envoy extension
+type and every format command of a proxy bootstrap. One bootstrap names the
+resolver of the `--resolver` flag. The others leave the resolver out, so Envoy
+also loads the default DNS resolver of its platform. The test skips unless
+`TERRARIUM_TEST_ENVOY_DIR` names a directory for the managed build, and it
+downloads the build when the directory does not hold it.
 
 ```bash
 TERRARIUM_TEST_ENVOY_DIR="$(mktemp -d)" go test -count=1 -run '^TestPinnedEnvoyLoadsProxyBootstraps$' ./cmd/terrarium
@@ -187,7 +210,7 @@ Three security modes drive the design: unrestricted (nil/empty egress rules), bl
 The data flow is: YAML config -> `config` (parse, validate, normalize, resolve) -> `firewall` (nftables rules) + `envoy` (bootstrap config) + `certs` (MITM CA/leaf for L7-restricted rules). The `dnsproxy` package handles FQDN resolution and updates nftables IP sets in real-time with per-element TTLs.
 
 - **cmd/terrarium**: CLI with `generate` (config + certs + Envoy bootstrap), `init` (firewall + DNS proxy + Envoy + privilege drop + exec), and `mcp` (MCP server for the stats event store) commands. Uses cobra + charmbracelet/fang for arg parsing.
-- **cmd/envoymanifest**: Maintains the Envoy pin of `envoybin`, which is `Version` and the SHA-256 hashes in `envoybin/manifest.go`. `update` downloads every build of the pinned version and replaces the hashes in that file. `verify` checks the hashes, the publisher's signature or build attestation, and the version commit of the build for the host platform. It is a separate module in `go.work`, so its OpenPGP dependency (`github.com/ProtonMail/go-crypto`) stays out of the root `go.mod`.
+- **cmd/envoymanifest**: Maintains the Envoy pin of `envoybin`, which is `Version` and the SHA-256 hashes in `envoybin/manifest.go`. `update` downloads every build of the pinned version and replaces the hashes in that file. `verify` checks the hashes, the publisher's signature or build attestation, and the version commit of the build for the host platform. With a directory argument, it moves the checked build to the path at which an `envoybin` installer for that directory keeps the build. It is a separate module in `go.work`, so its OpenPGP dependency (`github.com/ProtonMail/go-crypto`) stays out of the root `go.mod`.
 - **cmd/vendorhash**: Maintains the `vendorHash` of the Lima flake in `lima/flake.nix`. `check` creates the vendor tree of the root module with `go mod vendor` and computes the hash that Nix computes for the tree. It fails when the flake holds another hash. `update` writes that hash into the flake. The tool computes the hash in Go, so it does not need Nix.
 - **cmd/modsum**: Maintains `go.sum` in the Dagger modules in `ci` and `ci/tests`, where `go mod tidy` cannot run. `check` reads `go.mod` and `go.sum` and fails when `go.sum` does not hold the two hashes of a required module version, or holds the hash of another version of a required module. `update` removes the hashes of those other versions and adds the missing hashes with `go mod download`.
 - **config**: Policy engine. Parses Cilium-compatible YAML, validates, normalizes (lowercase FQDNs, uppercase protocols), and resolves into firewall/envoy-ready structures. Extensive typed errors with per-rule context.

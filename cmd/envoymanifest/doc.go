@@ -9,7 +9,8 @@
 //
 // The verify command checks the provenance of the build for the host
 // platform. The envoy workflow in .github/workflows runs it on one runner
-// for each platform of the manifest. The command fails when one of these
+// for each platform of the manifest, for every change to the pin or to
+// the code that checks the pin. The command fails when one of these
 // checks fails:
 //
 //   - The download and the binary in it have the hashes in the manifest.
@@ -25,7 +26,7 @@
 // Usage, from the root of the repository:
 //
 //	go run ./cmd/envoymanifest update [file]
-//	go run ./cmd/envoymanifest verify [platform]
+//	go run ./cmd/envoymanifest verify [platform [dir]]
 //
 // The file argument defaults to envoybin/manifest.go. The platform
 // argument, for example linux-arm64, names the platform that the caller
@@ -33,4 +34,14 @@
 // different platform. It sends the token in the GH_TOKEN or GITHUB_TOKEN
 // environment variable with its request to the GitHub API. The gh CLI
 // reads the same variables.
+//
+// The verify command downloads the build into a temporary directory, and
+// it removes that directory when it exits. With the dir argument, the
+// command keeps the binary. After every check passes, it moves the binary
+// to the install path of an [envoybin.Installer] for dir. A program that
+// then installs the pinned build into dir finds the checked binary and
+// downloads nothing. The envoy workflow passes the directory of the test
+// that loads the proxy bootstraps, so each of its jobs downloads the
+// build one time. The command fails before the download when dir already
+// holds a binary whose hash differs from the pinned hash.
 package main

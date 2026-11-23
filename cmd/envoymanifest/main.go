@@ -29,8 +29,8 @@ const (
 )
 
 const usage = `usage:
-  envoymanifest update [file]       write the hashes of the pinned version into file
-  envoymanifest verify [platform]   check the provenance of the build for this host`
+  envoymanifest update [file]             write the hashes of the pinned version into file
+  envoymanifest verify [platform [dir]]   check the provenance of the build for this host, and keep the build in dir`
 
 var (
 	// ErrUsage means that the arguments do not name a command.
@@ -39,6 +39,10 @@ var (
 	// ErrHost means that the host is not the platform that the caller
 	// expects.
 	ErrHost = errors.New("host is a different platform")
+
+	// ErrEmptyDir means that the directory argument of the verify command
+	// is an empty string.
+	ErrEmptyDir = errors.New("directory argument is empty")
 )
 
 func main() {
@@ -56,7 +60,7 @@ func main() {
 
 // run executes the command that args names and writes its report to out.
 func run(ctx context.Context, args []string, out io.Writer) error {
-	if len(args) == 0 || len(args) > 2 {
+	if len(args) == 0 {
 		return ErrUsage
 	}
 
@@ -64,6 +68,10 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 
 	switch args[0] {
 	case cmdUpdate:
+		if len(args) > 2 {
+			return ErrUsage
+		}
+
 		path := manifestSource
 		if len(args) == 2 {
 			path = args[1]
@@ -72,12 +80,28 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		return update(ctx, &http.Client{}, manifest, path, out)
 
 	case cmdVerify:
+		if len(args) > 3 {
+			return ErrUsage
+		}
+
+		// A script that names the directory with an unset variable passes
+		// an empty argument. Without this check, the command passes and
+		// does not keep a build.
+		var dir string
+
+		if len(args) == 3 {
+			dir = args[2]
+			if dir == "" {
+				return ErrEmptyDir
+			}
+		}
+
 		host := envoybin.HostPlatform()
-		if len(args) == 2 && args[1] != host.String() {
+		if len(args) >= 2 && args[1] != host.String() {
 			return fmt.Errorf("%w: want %s, host is %s", ErrHost, args[1], host)
 		}
 
-		return newVerifier(manifest, host, githubToken(os.Getenv)).verify(ctx, out)
+		return newVerifier(manifest, host, githubToken(os.Getenv), dir).verify(ctx, out)
 
 	default:
 		return ErrUsage

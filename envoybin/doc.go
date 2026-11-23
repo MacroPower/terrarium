@@ -48,5 +48,9 @@
 // A build with the right origin can still lack an Envoy extension that
 // terrarium configures, and Envoy rejects a bootstrap that names such an
 // extension. The same workflow therefore loads the proxy bootstraps of
-// terrarium with the build of each platform.
+// terrarium with the build of each platform. It loads them for each change
+// to the pin and for each change to the code that generates the
+// bootstraps. The verify command fails during an outage of a publisher.
+// The workflow therefore runs it only for a change to the pin or to the
+// code that checks the pin.
 package envoybin

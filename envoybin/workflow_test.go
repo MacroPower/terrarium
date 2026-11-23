@@ -31,11 +31,31 @@ const (
 	jobVerify  = "verify"
 	jobResult  = "result"
 
-	stepDiff   = "Find changes that the verify jobs check"
-	stepVerify = "Verify the pinned Envoy build"
-	stepLoad   = "Load the proxy bootstraps with the pinned Envoy build"
-	stepResult = "Check the results of the other jobs"
+	stepDiff    = "Find changes that the verify jobs check"
+	stepSetupGo = "Set up Go"
+	stepCache   = "Cache the pinned Envoy build"
+	stepVerify  = "Verify the pinned Envoy build"
+	stepLoad    = "Load the proxy bootstraps with the pinned Envoy build"
+	stepResult  = "Check the results of the other jobs"
 )
+
+// The conditions of the envoy workflow that read the provenance output of
+// the changes job. Each condition compares the output with "false", which
+// is the only value that turns the provenance step off. A verify job
+// therefore runs the step when the changes job did not set the output.
+const (
+	// provenanceRuns is true in a verify job that runs the provenance
+	// step.
+	provenanceRuns = "${{ needs.changes.outputs.provenance != 'false' }}"
+	// provenanceSkipped is true in a verify job that skips the provenance
+	// step.
+	provenanceSkipped = "${{ needs.changes.outputs.provenance == 'false' }}"
+)
+
+// pinnedEnvoyDir is the directory of the runner that holds the pinned
+// build of a verify job. A directory of the runner keeps the build out of
+// the checkout.
+const pinnedEnvoyDir = "${{ runner.temp }}/envoy"
 
 // The test that the load step of the envoy workflow runs, and the
 // variable that turns the test on. The test is in the terrarium command,
@@ -83,6 +103,7 @@ type workflowStep struct {
 	ID   string            `yaml:"id"`
 	Uses string            `yaml:"uses"`
 	Run  string            `yaml:"run"`
+	If   string            `yaml:"if"`
 }
 
 // readEnvoyWorkflow parses the envoy workflow of the repository.
@@ -211,7 +232,10 @@ func TestWorkflowReportsOneResult(t *testing.T) {
 
 	assert.Empty(t, changes.If)
 	assert.Empty(t, changes.Needs)
-	assert.Equal(t, map[string]string{"verify": "${{ steps.diff.outputs.verify }}"}, changes.Outputs)
+	assert.Equal(t, map[string]string{
+		"verify":     "${{ steps.diff.outputs.verify }}",
+		"provenance": "${{ steps.diff.outputs.provenance }}",
+	}, changes.Outputs)
 
 	// The diff step reads the commit before a push, so the checkout must
 	// fetch the history.
@@ -259,7 +283,7 @@ func TestWorkflowCoversManifestPlatforms(t *testing.T) {
 	// its matrix entry.
 	step := verify.step(t, stepVerify)
 
-	assert.Equal(t, `go run ./cmd/envoymanifest verify "$PLATFORM"`, step.Run)
+	assert.Equal(t, `go run ./cmd/envoymanifest verify "$PLATFORM" "$ENVOY_DIR"`, step.Run)
 	assert.Equal(t, "${{ matrix.platform }}", step.Env["PLATFORM"])
 
 	var jobs []string
@@ -294,12 +318,17 @@ func TestWorkflowLoadsProxyBootstraps(t *testing.T) {
 	// exactly one test.
 	assert.Equal(t, "go test -count=1 -run '^"+loadTestName+"$' ./cmd/terrarium", step.Run)
 
-	// The test installs the build into the directory of the variable. A
-	// directory of the runner keeps the build out of the checkout.
-	assert.Equal(t, map[string]string{loadTestEnv: "${{ runner.temp }}/envoy"}, step.Env)
+	// The test installs the build into the directory of the variable.
+	assert.Equal(t, map[string]string{loadTestEnv: pinnedEnvoyDir}, step.Env)
+
+	// The verify command keeps the build that it checked in the same
+	// directory. The test then runs that build and downloads nothing, so
+	// a job downloads its build one time.
+	assert.Equal(t, pinnedEnvoyDir, verify.step(t, stepVerify).Env["ENVOY_DIR"])
 
 	// The step must run a build only after the provenance checks of that
-	// build passed.
+	// build passed. A restored build must be in the directory before the
+	// test looks for it.
 	names := make([]string, 0, len(verify.Steps))
 
 	for _, s := range verify.Steps {
@@ -307,6 +336,7 @@ func TestWorkflowLoadsProxyBootstraps(t *testing.T) {
 	}
 
 	assert.Less(t, slices.Index(names, stepVerify), slices.Index(names, stepLoad))
+	assert.Less(t, slices.Index(names, stepCache), slices.Index(names, stepLoad))
 
 	src, err := os.ReadFile(filepath.FromSlash(loadTestPath))
 	require.NoError(t, err)
@@ -315,11 +345,79 @@ func TestWorkflowLoadsProxyBootstraps(t *testing.T) {
 	assert.Contains(t, string(src), "\nconst pinnedEnvoyDirEnv = \""+loadTestEnv+"\"\n")
 }
 
+// TestWorkflowChecksProvenanceForPinChanges checks the steps of a verify
+// job that read the provenance output of the changes job. The provenance
+// step reads documents of the publishers and of the GitHub API, so an
+// outage of one of those services fails it. A change that leaves the pin
+// as it is must therefore skip that step, and it must still run the load
+// step.
+func TestWorkflowChecksProvenanceForPinChanges(t *testing.T) {
+	t.Parallel()
+
+	wf := readEnvoyWorkflow(t)
+	verify := wf.Jobs[jobVerify]
+
+	assert.Equal(t, provenanceRuns, verify.step(t, stepVerify).If)
+
+	// A job that runs the provenance step must not run object code that
+	// an earlier run compiled. Only the other jobs therefore restore the
+	// caches of Go.
+	setup := verify.step(t, stepSetupGo)
+
+	assert.True(t, strings.HasPrefix(setup.Uses, "actions/setup-go@"), setup.Uses)
+	assert.Equal(t, provenanceSkipped, setup.With["cache"])
+
+	// A job that skips the provenance step restores the build, so it
+	// does not need the publisher. A job that runs the step must check
+	// the download of its own run, so it checks only whether the cache
+	// has the key.
+	cache := verify.step(t, stepCache)
+
+	assert.True(t, strings.HasPrefix(cache.Uses, "actions/cache@"), cache.Uses)
+	assert.Equal(t, pinnedEnvoyDir, cache.With["path"])
+	assert.Equal(t, provenanceRuns, cache.With["lookup-only"])
+
+	// The key must change with the platform and with the pin. Without
+	// the restore-keys input, the action never restores the directory of
+	// another pin.
+	key, ok := cache.With["key"].(string)
+	require.True(t, ok)
+
+	assert.Contains(t, key, "${{ matrix.platform }}")
+	assert.Contains(t, key, "hashFiles('envoybin/manifest.go')")
+	assert.NotContains(t, cache.With, "restore-keys")
+	assert.FileExists(t, "manifest.go")
+
+	// The provenance step is the only step with a condition, so every
+	// verify job runs the load step.
+	for _, s := range verify.Steps {
+		if s.Name != stepVerify {
+			assert.Empty(t, s.If, "step %q", s.Name)
+		}
+	}
+
+	// The two steps with a condition on their cache are the only steps of
+	// the workflow that restore the state of an earlier run.
+	for name, job := range wf.Jobs {
+		for _, s := range job.Steps {
+			if name == jobVerify && (s.Name == stepSetupGo || s.Name == stepCache) {
+				continue
+			}
+
+			assert.NotContains(t, s.Uses, "cache", "step %q of job %q", s.Name, name)
+			assert.NotContains(t, s.Uses, "actions/setup-go@", "step %q of job %q", s.Name, name)
+		}
+	}
+}
+
 // TestWorkflowFindsChanges runs the diff step of the envoy workflow in a
 // repository that holds one change. The verify output of the step decides
-// whether the verify jobs run. The verify jobs check the pin, and they
-// load the proxy bootstraps with the pinned builds. A change to the pin
-// or to the code that generates the bootstraps must therefore start them.
+// whether the verify jobs run, and the provenance output decides whether
+// they run the provenance step. A change to the pin or to the code that
+// checks it must run every step. A change to the code that generates the
+// proxy bootstraps must start the verify jobs, because they load the
+// bootstraps with the pinned builds. Such a change must skip the
+// provenance step, which fails during an outage of a publisher.
 func TestWorkflowFindsChanges(t *testing.T) {
 	t.Parallel()
 
@@ -328,8 +426,19 @@ func TestWorkflowFindsChanges(t *testing.T) {
 		eventPush        = "push"
 		eventManual      = "workflow_dispatch"
 
-		readme   = "README.md"
-		manifest = "envoybin/manifest.go"
+		readme    = "README.md"
+		manifest  = "envoybin/manifest.go"
+		generator = "envoy/route.go"
+	)
+
+	// The outputs that the step writes for each kind of change.
+	const (
+		// wantAll starts the verify jobs with every step.
+		wantAll = "verify=true\nprovenance=true\n"
+		// wantLoad starts the verify jobs without the provenance step.
+		wantLoad = "verify=true\nprovenance=false\n"
+		// wantNone does not start the verify jobs.
+		wantNone = "verify=false\nprovenance=false\n"
 	)
 
 	type changeTest struct {
@@ -337,7 +446,7 @@ func TestWorkflowFindsChanges(t *testing.T) {
 		event string
 		// before replaces the commit before a push when it is not empty.
 		before string
-		// want is the value of the verify output.
+		// want holds the lines that the step writes to its output file.
 		want string
 		// commits holds the paths that each commit of the change touches.
 		commits [][]string
@@ -350,115 +459,139 @@ func TestWorkflowFindsChanges(t *testing.T) {
 		"pull request changes the manifest": {
 			event:   eventPullRequest,
 			commits: [][]string{{manifest}},
-			want:    "true",
+			want:    wantAll,
 		},
 		"pull request changes the manifest in an earlier commit": {
 			event:   eventPullRequest,
 			commits: [][]string{{manifest}, {readme}},
-			want:    "true",
+			want:    wantAll,
+		},
+		"pull request changes the installer": {
+			event:   eventPullRequest,
+			commits: [][]string{{"envoybin/envoybin.go"}},
+			want:    wantAll,
 		},
 		"pull request changes the manifest tool": {
 			event:   eventPullRequest,
 			commits: [][]string{{"cmd/envoymanifest/verify.go"}},
-			want:    "true",
+			want:    wantAll,
 		},
 		"pull request changes the Go version": {
 			event:   eventPullRequest,
 			commits: [][]string{{"go.work"}},
-			want:    "true",
+			want:    wantAll,
 		},
 		"pull request changes the workspace sums": {
 			event:   eventPullRequest,
 			commits: [][]string{{"go.work.sum"}},
-			want:    "true",
+			want:    wantAll,
 		},
 		"pull request changes the workflow": {
 			event:   eventPullRequest,
 			commits: [][]string{{".github/workflows/envoy.yaml"}},
-			want:    "true",
+			want:    wantAll,
+		},
+		"pull request changes the manifest and the bootstrap generator": {
+			event:   eventPullRequest,
+			commits: [][]string{{generator}, {manifest}},
+			want:    wantAll,
 		},
 		"pull request changes the bootstrap generator": {
 			event:   eventPullRequest,
-			commits: [][]string{{"envoy/route.go"}},
-			want:    "true",
+			commits: [][]string{{generator}},
+			want:    wantLoad,
+		},
+		"pull request changes the bootstrap generator and other files": {
+			event:   eventPullRequest,
+			commits: [][]string{{readme}, {generator, "firewall/rules.go"}},
+			want:    wantLoad,
 		},
 		"pull request changes the proxy command": {
 			event:   eventPullRequest,
 			commits: [][]string{{"cmd/terrarium/proxy.go"}},
-			want:    "true",
+			want:    wantLoad,
 		},
 		"pull request changes the tests of the proxy bootstraps": {
 			event:   eventPullRequest,
 			commits: [][]string{{"cmd/terrarium/proxy_bootstrap_test.go"}},
-			want:    "true",
+			want:    wantLoad,
 		},
 		"pull request changes the module requirements": {
 			event:   eventPullRequest,
 			commits: [][]string{{"go.mod"}},
-			want:    "true",
+			want:    wantLoad,
 		},
 		"pull request changes the module sums": {
 			event:   eventPullRequest,
 			commits: [][]string{{"go.sum"}},
-			want:    "true",
+			want:    wantLoad,
 		},
 		"pull request changes other files": {
 			event:   eventPullRequest,
 			commits: [][]string{{readme}, {"firewall/rules.go", ".github/workflows/validate.yaml"}},
-			want:    "false",
+			want:    wantNone,
 		},
 		"base branch changes the manifest after the fork": {
 			event:   eventPullRequest,
 			commits: [][]string{{readme}},
 			base:    []string{manifest},
-			want:    "false",
+			want:    wantNone,
+		},
+		// The run for the push to the base branch checks the pin of the
+		// base branch.
+		"base branch changes the manifest after the fork of a change to the bootstrap generator": {
+			event:   eventPullRequest,
+			commits: [][]string{{generator}},
+			base:    []string{manifest},
+			want:    wantLoad,
 		},
 		"push changes the manifest": {
 			event:   eventPush,
 			commits: [][]string{{manifest}},
-			want:    "true",
+			want:    wantAll,
 		},
 		"push changes the manifest in an earlier commit": {
 			event:   eventPush,
 			commits: [][]string{{manifest}, {readme}},
-			want:    "true",
+			want:    wantAll,
 		},
 		"push changes the bootstrap generator": {
 			event:   eventPush,
-			commits: [][]string{{"envoy/route.go"}, {readme}},
-			want:    "true",
+			commits: [][]string{{generator}, {readme}},
+			want:    wantLoad,
 		},
 		"push changes other files": {
 			event:   eventPush,
 			commits: [][]string{{readme}, {"dnsproxy/proxy.go"}},
-			want:    "false",
+			want:    wantNone,
 		},
 		"push creates the branch": {
 			event:   eventPush,
 			before:  strings.Repeat("0", 40),
 			commits: [][]string{{readme}},
-			want:    "true",
+			want:    wantAll,
 		},
 		"push replaces a commit that the history does not hold": {
 			event:   eventPush,
 			before:  strings.Repeat("1", 40),
 			commits: [][]string{{readme}},
-			want:    "true",
+			want:    wantAll,
 		},
 		"manual run": {
 			event:   eventManual,
 			commits: [][]string{{readme}},
-			want:    "true",
+			want:    wantAll,
 		},
 	}
 
 	// A package that the generator of the proxy bootstraps imports can
 	// change the bootstraps, so a change to it must start the verify jobs.
+	// No such package holds the pin or the code that checks it.
 	for _, dir := range bootstrapPackageDirs(t) {
 		tests["pull request changes the package in "+dir] = changeTest{
 			event:   eventPullRequest,
 			commits: [][]string{{dir + "/change.go"}},
-			want:    "true",
+			want:    wantLoad,
 		}
 	}
 
@@ -512,7 +645,7 @@ func TestWorkflowFindsChanges(t *testing.T) {
 			got, err := os.ReadFile(vars["GITHUB_OUTPUT"])
 			require.NoError(t, err)
 
-			assert.Equal(t, "verify="+tt.want+"\n", string(got))
+			assert.Equal(t, tt.want, string(got))
 		})
 	}
 }

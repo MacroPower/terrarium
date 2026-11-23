@@ -18,6 +18,8 @@ func TestRunRejectsArguments(t *testing.T) {
 	// platform.
 	const otherPlatform = "testos-testarch"
 
+	keep := filepath.Join(t.TempDir(), "envoy")
+
 	tests := map[string]struct {
 		err  error
 		msg  string
@@ -34,14 +36,26 @@ func TestRunRejectsArguments(t *testing.T) {
 			args: []string{cmdUpdate, "a.go", "b.go"},
 			err:  ErrUsage,
 		},
-		"verify with two platforms": {
-			args: []string{cmdVerify, otherPlatform, otherPlatform},
+		"verify with two directories": {
+			args: []string{cmdVerify, otherPlatform, "a", "b"},
 			err:  ErrUsage,
 		},
 		"verify for a platform that is not the host": {
 			args: []string{cmdVerify, otherPlatform},
 			err:  ErrHost,
 			msg:  "want " + otherPlatform + ", host is " + envoybin.HostPlatform().String(),
+		},
+		// The command checks the platform before it creates the directory.
+		"verify with a directory for a platform that is not the host": {
+			args: []string{cmdVerify, otherPlatform, keep},
+			err:  ErrHost,
+			msg:  "want " + otherPlatform + ", host is " + envoybin.HostPlatform().String(),
+		},
+		// The shell passes an empty argument for an unset variable. A
+		// command that accepts it passes and does not keep a build.
+		"verify with an empty directory": {
+			args: []string{cmdVerify, otherPlatform, ""},
+			err:  ErrEmptyDir,
 		},
 	}
 
@@ -55,6 +69,7 @@ func TestRunRejectsArguments(t *testing.T) {
 			require.ErrorIs(t, err, tc.err)
 			require.ErrorContains(t, err, tc.msg)
 			assert.Empty(t, out.String())
+			assert.NoDirExists(t, keep)
 		})
 	}
 }

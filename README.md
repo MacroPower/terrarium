@@ -106,19 +106,22 @@ the next start of the proxy, and the changed Envoy does not run. Inspect
 the file that the error names, remove it, and run
 `terrarium envoy install`.
 
-The [`envoy` workflow](.github/workflows/envoy.yaml) checks each pinned
-build on every pull request that changes the pinned version or the code
-that generates the Envoy configuration of the proxy. For every build, the
-workflow confirms that the download and the binary have the pinned
-hashes. It then runs the binary and confirms that the binary reports the
-commit of the Envoy release tag. The workflow also confirms that the
-binary accepts Envoy configurations of the proxy. Together, those
-configurations name every Envoy extension type and every format command
-that the proxy configures.
+The [`envoy` workflow](.github/workflows/envoy.yaml) checks the origin
+of each pinned build on every pull request that changes the pinned
+version. For every build, the workflow confirms that the download and
+the binary have the pinned hashes. It then runs the binary and confirms
+that the binary reports the commit of the Envoy release tag.
+
+The workflow also confirms that each pinned binary accepts Envoy
+configurations of the proxy. Together, those configurations name every
+Envoy extension type and every format command that the proxy configures.
+The workflow runs that check on every pull request that changes the
+pinned version or the code that generates the Envoy configuration of the
+proxy.
 
 Terrarium pins one build for each platform in the following table. The
-table names the source of each build and the check that applies only to
-that source.
+table names the source of each build and the check of its origin that
+applies only to that source.
 
 | Platform                              | Source                                                                     | Check of the source                                                                                                      |
 | ------------------------------------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
