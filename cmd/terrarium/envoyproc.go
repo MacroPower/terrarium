@@ -77,6 +77,14 @@ const (
 	readyURL = "http://envoy/"
 )
 
+// The flags of Envoy that [proxyEnvoyArgs] and [initEnvoyArgs] pass.
+const (
+	envoyFlagLogLevel          = "--log-level"
+	envoyFlagLogPath           = "--log-path"
+	envoyFlagConcurrency       = "--concurrency"
+	envoyFlagDisableHotRestart = "--disable-hot-restart"
+)
+
 // checkListenAddress binds the TCP address addr and releases it again.
 // It returns [ErrListenAddressUnavailable] when the bind does not
 // succeed.

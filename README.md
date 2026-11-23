@@ -658,6 +658,18 @@ drop. Envoy config is written 0644 (root-owned, world-readable); TLS certs and
 private keys are also 0644 (Envoy needs read access at UID 1001). The user
 process can read these files but cannot modify them.
 
+#### Hot restart
+
+Envoy runs with `--disable-hot-restart`, in container mode and in
+[daemon mode](#daemon-mode). An Envoy with hot restart binds abstract Unix
+domain sockets, and it exits when it reads a terminate request from one of
+them. Abstract sockets have no file permissions, so every process in the
+network namespace of that Envoy can send the request. The user process shares
+that namespace.
+
+Terrarium does not use hot restart. At a reload, the daemon stops Envoy and
+then starts another Envoy process.
+
 #### Network-level enforcement
 
 All DNS traffic from policy-evaluated UIDs is intercepted by nftables NAT OUTPUT

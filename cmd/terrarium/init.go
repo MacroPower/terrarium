@@ -1035,21 +1035,44 @@ func startEnvoy(
 	}
 
 	//nolint:gosec // G204: args from config.User populated via CLI flags.
-	// Envoy v1.37 added cgroup-aware CPU detection that uses
-	// conservative floor rounding. In constrained containers
-	// this can reduce worker threads to 1. Pin to 2 for
-	// stable listener handling.
 	cmd := exec.CommandContext(ctx, "/proc/self/exe", "exec",
 		"--reuid="+usr.EnvoyUID, "--regid="+usr.EnvoyUID, "--clear-groups",
 		"--inh-caps=+cap_net_admin", "--ambient-caps=+cap_net_admin",
-		"--", "envoy", "-c", usr.EnvoyConfigPath,
-		"--config-yaml", readyOverlay,
-		"--log-level", cfg.EnvoyLogLevel(),
-		"--log-path", envoyLogPath,
-		"--concurrency", "2")
+		"--", "envoy")
+	cmd.Args = append(cmd.Args,
+		initEnvoyArgs(usr.EnvoyConfigPath, readyOverlay, cfg.EnvoyLogLevel(), envoyLogPath)...)
 	cmd.Stderr = os.Stderr
 
 	return startEnvoyAndWait(ctx, cmd, readySocket, settings)
+}
+
+// initEnvoyArgs returns the arguments of the Envoy that [startEnvoy]
+// runs for init and for the daemon. Envoy loads the bootstrap at
+// bootstrapPath together with readyOverlay, which is the YAML that
+// [readyOverlayYAML] returns. It logs at logLevel and writes its
+// process log to logPath.
+//
+// The arguments disable hot restart. An Envoy with hot restart binds
+// abstract Unix domain sockets, and it exits when it reads a terminate
+// request from one of them. Abstract sockets have no file permissions,
+// so every process in the network namespace of that Envoy can send the
+// request. In container mode, the workload runs in that namespace.
+//
+// A reload stops Envoy and then starts another Envoy process, so
+// terrarium does not use hot restart. See [replaceEnvoy].
+func initEnvoyArgs(bootstrapPath, readyOverlay, logLevel, logPath string) []string {
+	return []string{
+		"-c", bootstrapPath,
+		"--config-yaml", readyOverlay,
+		envoyFlagLogLevel, logLevel,
+		envoyFlagLogPath, logPath,
+		// Envoy v1.37 added cgroup-aware CPU detection that uses
+		// conservative floor rounding. In constrained containers
+		// this can reduce worker threads to 1. Pin to 2 for
+		// stable listener handling.
+		envoyFlagConcurrency, "2",
+		envoyFlagDisableHotRestart,
+	}
 }
 
 // prepareEnvoyLogFile creates the log file's parent directory, ensures

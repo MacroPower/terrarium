@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -59,7 +61,8 @@ func requireFreeListenerPorts(t *testing.T, ports ...int) {
 // startContainerEnvoy runs Envoy with the container-mode bootstrap at
 // bootstrapPath as init does, without the privilege drop. It waits
 // until that Envoy answers on its ready socket, as
-// [startEnvoyAndWait] does. Envoy writes its log to logPath.
+// [startEnvoyAndWait] does. Envoy has the arguments of
+// [initEnvoyArgs] and writes its log to logPath.
 func startContainerEnvoy(
 	t *testing.T, bootstrapPath, logPath string, startupTimeout time.Duration,
 ) (*exec.Cmd, *envoyProcess, error) {
@@ -73,14 +76,7 @@ func startContainerEnvoy(
 	overlay, err := readyOverlayYAML(socket)
 	require.NoError(t, err)
 
-	cmd := exec.CommandContext(ctx, "envoy",
-		"-c", bootstrapPath,
-		"--config-yaml", overlay,
-		"--log-path", logPath,
-		"--concurrency", "2",
-		// Hot restart uses a shared-memory region keyed by
-		// base-id, which the Envoys of other tests also use.
-		"--disable-hot-restart")
+	cmd := exec.CommandContext(ctx, "envoy", initEnvoyArgs(bootstrapPath, overlay, "info", logPath)...)
 
 	settings := config.EnvoySettings{
 		StartupTimeout: config.Duration{Duration: startupTimeout},
@@ -90,6 +86,103 @@ func startContainerEnvoy(
 	proc, err := startEnvoyAndWait(ctx, cmd, socket, settings)
 
 	return cmd, proc, err
+}
+
+// unixSocketNames returns the name of each Unix domain socket of the
+// process pid that has a name, as /proc/net/unix prints it. That file
+// prints the path of a socket that a process bound to a path. It
+// prints the name of an abstract socket with an @ in place of each NUL
+// byte, so that name starts with an @.
+func unixSocketNames(t *testing.T, pid int) []string {
+	t.Helper()
+
+	fdDir := "/proc/" + strconv.Itoa(pid) + "/fd"
+
+	entries, err := os.ReadDir(fdDir)
+	require.NoError(t, err)
+
+	// The link of a socket descriptor reads socket:[inode].
+	inodes := make(map[string]bool)
+
+	for _, entry := range entries {
+		link, err := os.Readlink(filepath.Join(fdDir, entry.Name()))
+		if err != nil {
+			// The process closed the descriptor after the listing.
+			continue
+		}
+
+		inode, ok := strings.CutPrefix(link, "socket:[")
+		if ok {
+			inodes[strings.TrimSuffix(inode, "]")] = true
+		}
+	}
+
+	data, err := os.ReadFile("/proc/net/unix")
+	require.NoError(t, err)
+
+	var names []string
+
+	// The seventh field of each line is the inode of a socket. The
+	// eighth field is the name of the socket, and a socket without a
+	// name does not have that field.
+	for line := range strings.Lines(string(data)) {
+		fields := strings.Fields(line)
+		if len(fields) >= 8 && inodes[fields[6]] {
+			names = append(names, fields[7])
+		}
+	}
+
+	return names
+}
+
+// TestInitE2EEnvoyHoldsNoAbstractSocket checks that a real Envoy with
+// the arguments of init and of the daemon does not hold an abstract
+// Unix domain socket. Abstract sockets have no file permissions, so
+// every process in the network namespace of Envoy can send to them.
+//
+// An Envoy with hot restart binds abstract sockets, and it exits when
+// it reads a terminate request from one of them. See [initEnvoyArgs].
+//
+// The bootstrap of the test does not hold a listener, so the test does
+// not need a fixed port. The ready overlay adds the ready listener,
+// which binds a socket at a path.
+func TestInitE2EEnvoyHoldsNoAbstractSocket(t *testing.T) {
+	t.Parallel()
+	requireEnvoy(t)
+
+	ctx := t.Context()
+
+	dir := t.TempDir()
+	bootstrapPath := filepath.Join(dir, "envoy.yaml")
+	logPath := filepath.Join(dir, "envoy.log")
+
+	require.NoError(t, os.WriteFile(bootstrapPath, []byte("static_resources: {}\n"), 0o644))
+
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+
+		envoyLog, readErr := os.ReadFile(logPath)
+		if readErr == nil {
+			t.Logf("envoy log:\n%s", envoyLog)
+		}
+	})
+
+	cmd, proc, err := startContainerEnvoy(t, bootstrapPath, logPath, 30*time.Second)
+	require.NoError(t, err)
+
+	names := unixSocketNames(t, cmd.Process.Pid)
+
+	stopEnvoy(ctx, proc, 15*time.Second)
+
+	// The ready socket shows that the lookup finds the sockets of
+	// Envoy.
+	require.NotEmpty(t, names, "envoy must hold its ready socket")
+
+	for _, name := range names {
+		assert.Falsef(t, strings.HasPrefix(name, "@"), "envoy holds the abstract socket %s", name)
+	}
 }
 
 // TestInitE2EEnvoyReady checks the readiness wait of container mode

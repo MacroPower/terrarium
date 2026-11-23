@@ -504,3 +504,28 @@ func TestEnvoyStopsAfterFlushWait(t *testing.T) {
 		}
 	}
 }
+
+// TestInitEnvoyArgs checks the Envoy arguments of init and of the
+// daemon. The arguments must disable hot restart. Every process in the
+// network namespace of an Envoy with hot restart can stop that Envoy.
+// See [initEnvoyArgs].
+func TestInitEnvoyArgs(t *testing.T) {
+	t.Parallel()
+
+	const (
+		bootstrapPath = "/etc/terrarium/envoy.yaml"
+		overlay       = "static_resources: {}\n"
+		logPath       = "/var/log/envoy.log"
+	)
+
+	got := initEnvoyArgs(bootstrapPath, overlay, "info", logPath)
+
+	assert.Equal(t, []string{
+		"-c", bootstrapPath,
+		"--config-yaml", overlay,
+		"--log-level", "info",
+		"--log-path", logPath,
+		"--concurrency", "2",
+		"--disable-hot-restart",
+	}, got)
+}

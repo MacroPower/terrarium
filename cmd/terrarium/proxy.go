@@ -243,18 +243,18 @@ func proxyStatsSocket(cfg *config.Config, opts proxyOptions) string {
 func proxyEnvoyArgs(goos, bootstrapPath, logLevel, logPath string) []string {
 	args := []string{
 		"-c", bootstrapPath,
-		"--log-level", logLevel,
+		envoyFlagLogLevel, logLevel,
 		// Hot restart uses a shared-memory region keyed by base-id.
 		// Disabling it lets multiple Envoys coexist on one host.
-		"--disable-hot-restart",
+		envoyFlagDisableHotRestart,
 	}
 
 	if logPath != "" {
-		args = append(args, "--log-path", logPath)
+		args = append(args, envoyFlagLogPath, logPath)
 	}
 
 	if goos != osLinux {
-		args = append(args, "--concurrency", strconv.Itoa(runtime.NumCPU()))
+		args = append(args, envoyFlagConcurrency, strconv.Itoa(runtime.NumCPU()))
 	}
 
 	return args
