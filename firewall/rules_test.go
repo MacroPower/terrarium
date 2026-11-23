@@ -3231,6 +3231,51 @@ func TestApplyRules_CIDR_NATRedirect(t *testing.T) {
 			},
 			want: map[string][]string{},
 		},
+		"CIDR with port 0 for TCP": {
+			egress: func() []config.EgressRule {
+				return []config.EgressRule{{ToCIDR: []string{"0.0.0.0/0"}, ToPorts: tcp("0", 0)}}
+			},
+			want: map[string][]string{"cidr_nat_0": {"redirect 0.0.0.0/0"}},
+		},
+		"CIDR with port 0 for TCP and except": {
+			egress: func() []config.EgressRule {
+				return []config.EgressRule{{
+					ToCIDRSet: []config.CIDRRule{{CIDR: "0.0.0.0/0", Except: []string{"10.0.0.0/8"}}},
+					ToPorts:   tcp("0", 0),
+				}}
+			},
+			want: map[string][]string{"cidr_nat_0": {"return 10.0.0.0/8", "redirect 0.0.0.0/0"}},
+		},
+		"CIDR with port 0 without a protocol": {
+			egress: func() []config.EgressRule {
+				return []config.EgressRule{{
+					ToCIDR:  []string{"0.0.0.0/0"},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0"}}}},
+				}}
+			},
+			want: map[string][]string{"cidr_nat_0": {"redirect 0.0.0.0/0"}},
+		},
+		"CIDR with port 0 for UDP": {
+			egress: func() []config.EgressRule {
+				return []config.EgressRule{{
+					ToCIDR:  []string{"0.0.0.0/0"},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "UDP"}}}},
+				}}
+			},
+			want: map[string][]string{},
+		},
+		"CIDR with port 0 for UDP beside a TCP port": {
+			egress: func() []config.EgressRule {
+				return []config.EgressRule{{
+					ToCIDR: []string{"0.0.0.0/0"},
+					ToPorts: []config.PortRule{{Ports: []config.Port{
+						{Port: "0", Protocol: "UDP"},
+						{Port: "8080", Protocol: "TCP"},
+					}}},
+				}}
+			},
+			want: map[string][]string{"cidr_nat_0": {"redirect 0.0.0.0/0 8080"}},
+		},
 		"CIDR with serverNames": {
 			egress: func() []config.EgressRule {
 				return []config.EgressRule{{
@@ -3333,6 +3378,203 @@ func TestApplyRules_CIDR_NATRedirect(t *testing.T) {
 					"the last rule of nat_output must match TCP")
 				assert.Empty(t, ruleDstCIDR(last), "the last rule of nat_output must match every address")
 				assert.Empty(t, ruleDstPorts(last), "the last rule of nat_output must match every port")
+			})
+		}
+	}
+}
+
+// ruleL4ProtoDesc names the transport protocol that a rule matches.
+// The name is "any" for a rule without a protocol match, and "other"
+// for a rule that matches a protocol other than TCP and UDP.
+func ruleL4ProtoDesc(r *nftables.Rule) string {
+	switch {
+	case !ruleHasMetaKey(r, expr.MetaKeyL4PROTO):
+		return "any"
+	case ruleMatchesL4Proto(r, unix.IPPROTO_TCP):
+		return "TCP"
+	case ruleMatchesL4Proto(r, unix.IPPROTO_UDP):
+		return "UDP"
+	default:
+		return "other"
+	}
+}
+
+// cidrFilterRuleDesc describes rule i of a per-rule CIDR chain of the
+// filter. The description holds the verdict of the rule, the
+// transport protocol that it matches, and its destination CIDR. It
+// also holds the destination port when the rule matches one. See
+// [ruleL4ProtoDesc] for the protocol. A verdict other than ACCEPT and
+// RETURN fails the test.
+func cidrFilterRuleDesc(t *testing.T, chain string, i int, r *nftables.Rule) string {
+	t.Helper()
+
+	verdict, _ := ruleVerdict(r)
+
+	var kind string
+
+	switch verdict {
+	case expr.VerdictAccept:
+		kind = "accept"
+	case expr.VerdictReturn:
+		kind = "return"
+	default:
+		require.Failf(t, "unexpected verdict", "%s: rule %d has verdict %v", chain, i, verdict)
+	}
+
+	desc := kind + " " + ruleL4ProtoDesc(r) + " " + ruleDstCIDR(r)
+	if ports := ruleDstPorts(r); ports != "" {
+		desc += " " + ports
+	}
+
+	return desc
+}
+
+func TestApplyRules_CIDR_FilterProtocols(t *testing.T) {
+	t.Parallel()
+
+	const (
+		chainPrefix    = "cidr_"
+		natChainPrefix = "cidr_nat_"
+		cidr           = "192.0.2.0/24"
+	)
+
+	toCIDR := func(toPorts ...config.PortRule) config.EgressRule {
+		return config.EgressRule{ToCIDR: []string{cidr}, ToPorts: toPorts}
+	}
+
+	ports := func(ports ...config.Port) config.PortRule {
+		return config.PortRule{Ports: ports}
+	}
+
+	tests := map[string]struct {
+		egress []config.EgressRule
+		// want holds the rules of each cidr_N chain of the filter,
+		// in rule order. See cidrFilterRuleDesc.
+		want map[string][]string
+	}{
+		"rule without toPorts": {
+			egress: []config.EgressRule{toCIDR()},
+			want:   map[string][]string{"cidr_0": {"accept any " + cidr}},
+		},
+		"toPorts entry without ports": {
+			egress: []config.EgressRule{toCIDR(config.PortRule{})},
+			want:   map[string][]string{"cidr_0": {"accept any " + cidr}},
+		},
+		"TCP port": {
+			egress: []config.EgressRule{toCIDR(ports(config.Port{Port: "8080", Protocol: "TCP"}))},
+			want:   map[string][]string{"cidr_0": {"accept TCP " + cidr + " 8080"}},
+		},
+		"wildcard TCP port": {
+			egress: []config.EgressRule{toCIDR(ports(config.Port{Port: "0", Protocol: "TCP"}))},
+			want:   map[string][]string{"cidr_0": {"accept TCP " + cidr}},
+		},
+		"wildcard UDP port": {
+			egress: []config.EgressRule{toCIDR(ports(config.Port{Port: "0", Protocol: "UDP"}))},
+			want:   map[string][]string{"cidr_0": {"accept UDP " + cidr}},
+		},
+		"wildcard ANY port": {
+			egress: []config.EgressRule{toCIDR(ports(config.Port{Port: "0", Protocol: "ANY"}))},
+			want:   map[string][]string{"cidr_0": {"accept TCP " + cidr, "accept UDP " + cidr}},
+		},
+		"wildcard port without a protocol": {
+			egress: []config.EgressRule{toCIDR(ports(config.Port{Port: "0"}))},
+			want:   map[string][]string{"cidr_0": {"accept TCP " + cidr, "accept UDP " + cidr}},
+		},
+		"wildcard TCP port beside a UDP port": {
+			egress: []config.EgressRule{toCIDR(ports(
+				config.Port{Port: "53", Protocol: "UDP"},
+				config.Port{Port: "0", Protocol: "TCP"},
+			))},
+			want: map[string][]string{"cidr_0": {"accept TCP " + cidr, "accept UDP " + cidr + " 53"}},
+		},
+		"wildcard TCP port before an entry without ports": {
+			egress: []config.EgressRule{toCIDR(
+				ports(config.Port{Port: "0", Protocol: "TCP"}),
+				config.PortRule{},
+			)},
+			want: map[string][]string{"cidr_0": {"accept any " + cidr}},
+		},
+		"wildcard TCP port with except": {
+			egress: []config.EgressRule{{
+				ToCIDRSet: []config.CIDRRule{{CIDR: cidr, Except: []string{"192.0.2.128/25"}}},
+				ToPorts:   []config.PortRule{ports(config.Port{Port: "0", Protocol: "TCP"})},
+			}},
+			want: map[string][]string{"cidr_0": {"return TCP 192.0.2.128/25", "accept TCP " + cidr}},
+		},
+		"wildcard TCP port to an IPv6 CIDR": {
+			egress: []config.EgressRule{{
+				ToCIDR:  []string{"2001:db8::/32"},
+				ToPorts: []config.PortRule{ports(config.Port{Port: "0", Protocol: "TCP"})},
+			}},
+			want: map[string][]string{"cidr_0": {"accept TCP 2001:db8::/32"}},
+		},
+		"each rule keeps its own protocols": {
+			egress: []config.EgressRule{
+				toCIDR(ports(config.Port{Port: "0", Protocol: "TCP"})),
+				{ToCIDR: []string{"198.51.100.0/24"}},
+				{
+					ToCIDR:  []string{"203.0.113.0/24"},
+					ToPorts: []config.PortRule{ports(config.Port{Port: "0", Protocol: "UDP"})},
+				},
+			},
+			want: map[string][]string{
+				"cidr_0": {"accept TCP " + cidr},
+				"cidr_1": {"accept any 198.51.100.0/24"},
+				"cidr_2": {"accept UDP 203.0.113.0/24"},
+			},
+		},
+	}
+
+	modes := map[string]firewall.UIDs{
+		"container": testUIDs,
+		"VM":        testVMUIDs,
+	}
+
+	for name, tc := range tests {
+		for modeName, uids := range modes {
+			t.Run(name+"/"+modeName, func(t *testing.T) {
+				t.Parallel()
+
+				rec := &ruleRecorder{}
+
+				err := firewall.ApplyRules(t.Context(), rec, &config.Config{Egress: &tc.egress}, uids)
+				require.NoError(t, err)
+
+				got := map[string][]string{}
+
+				for _, chain := range rec.chainNames() {
+					if !strings.HasPrefix(chain, chainPrefix) || strings.HasPrefix(chain, natChainPrefix) {
+						continue
+					}
+
+					for i, r := range rec.rulesForChain(chain) {
+						if uids.VMMode {
+							assert.False(t, ruleHasMetaKey(r, expr.MetaKeySKUID),
+								"%s: rule %d must match every UID", chain, i)
+						} else {
+							assert.True(t, ruleMatchesUID(r, uids.Terrarium),
+								"%s: rule %d must match the Terrarium UID", chain, i)
+						}
+
+						got[chain] = append(got[chain], cidrFilterRuleDesc(t, chain, i, r))
+					}
+				}
+
+				assert.Equal(t, tc.want, got, "rules of the %sN chains of the filter", chainPrefix)
+
+				// terrarium_output jumps to each chain. The filter
+				// drops the packets that no chain accepts.
+				var jumps []string
+
+				for _, r := range rec.rulesForChain("terrarium_output") {
+					if verdict, target := ruleVerdict(r); verdict == expr.VerdictJump &&
+						strings.HasPrefix(target, chainPrefix) {
+						jumps = append(jumps, target)
+					}
+				}
+
+				assert.ElementsMatch(t, slices.Collect(maps.Keys(tc.want)), jumps,
+					"jumps of terrarium_output to the %sN chains", chainPrefix)
 			})
 		}
 	}
@@ -3594,17 +3836,7 @@ func TestApplyRules_CatchAllFQDN_NATRedirect(t *testing.T) {
 // that matches the conntrack state, and with the set of every other
 // rule.
 func catchAllFilterRuleDesc(r *nftables.Rule) string {
-	proto := "any"
-
-	switch {
-	case !ruleHasMetaKey(r, expr.MetaKeyL4PROTO):
-	case ruleMatchesL4Proto(r, unix.IPPROTO_TCP):
-		proto = "TCP"
-	case ruleMatchesL4Proto(r, unix.IPPROTO_UDP):
-		proto = "UDP"
-	default:
-		proto = "other"
-	}
+	proto := ruleL4ProtoDesc(r)
 
 	if ruleHasCtState(r) {
 		return proto + " established"

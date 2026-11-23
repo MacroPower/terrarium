@@ -500,6 +500,11 @@ func addDenyPortRules(
 // return-to-caller works for OR evaluation. The emitter logs the
 // first packet of each new flow that an ACCEPT matches, with the
 // egress index of the rule.
+//
+// A rule without ports accepts every protocol to its CIDRs, which
+// includes ICMP. A rule with ports accepts only the protocol and the
+// port of each entry of its Ports. An entry with port 0 accepts
+// every port of its protocol.
 func addCIDRChains(
 	conn Conn, table *nftables.Table, parentChain *nftables.Chain,
 	cidrs []config.ResolvedCIDR, uids UIDs, emitter logEmitter,
@@ -1120,7 +1125,8 @@ func addLocalDstReturn(conn Conn, table *nftables.Table, chain *nftables.Chain) 
 // cidrNeedsTCPRedirect reports whether a resolved CIDR rule has TCP
 // ports eligible for NAT redirect. Rules with serverNames are handled
 // by per-port SNI redirect. L7 ports are handled by per-port HTTP
-// redirect. A portless rule (all-port) always needs redirect.
+// redirect. A portless rule (all-port) always needs redirect, and so
+// does a rule with port 0 for TCP.
 func cidrNeedsTCPRedirect(rule config.ResolvedCIDR) bool {
 	if len(rule.ServerNames) > 0 {
 		return false
@@ -1143,8 +1149,9 @@ func cidrNeedsTCPRedirect(rule config.ResolvedCIDR) bool {
 // ports, matching the given cidrNet and applying the terminal
 // expression (a verdict or a redirect). A rule without ports emits
 // one rule for all TCP. A rule with ports emits one rule for each
-// eligible TCP port. Each emitted rule starts with the prefix
-// expressions, such as the UID match of the NAT chains.
+// eligible TCP port, and the rule of port 0 matches all TCP. Each
+// emitted rule starts with the prefix expressions, such as the UID
+// match of the NAT chains.
 func emitCIDRTCPRules(
 	conn Conn, table *nftables.Table, chain *nftables.Chain,
 	rule config.ResolvedCIDR, prefix []expr.Any, cidrNet *net.IPNet,
@@ -1173,8 +1180,7 @@ func emitCIDRTCPRules(
 			Table: table, Chain: chain,
 			Exprs: flatExprs(
 				prefix,
-				matchL4Proto(unix.IPPROTO_TCP),
-				matchDstPortOrRange(port16(pp.Port), port16(pp.EndPort)),
+				matchPortProto(pp),
 				matchDstCIDR(cidrNet),
 				terminal,
 			),

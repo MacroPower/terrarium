@@ -1112,9 +1112,11 @@ func isBareWildcard(pattern string) bool {
 // and separates them by address family. Under Cilium semantics, CIDR
 // rules are direct L3 allow selectors that bypass the Envoy proxy. If
 // the parent rule has toPorts, the CIDR is port-scoped (L3 AND L4);
-// otherwise the CIDR allows any port. ResolveCIDRRules skips rules
-// with icmps, because they allow only ICMP to their CIDRs.
-// [Config.ResolveICMPRules] resolves them.
+// otherwise the CIDR allows any port. Port 0 scopes the CIDR to
+// every port of the protocol of its toPorts entry, with one
+// [ResolvedPortProto] that has Port 0 for each such protocol.
+// ResolveCIDRRules skips rules with icmps, because they allow only
+// ICMP to their CIDRs. [Config.ResolveICMPRules] resolves them.
 func (c *Config) ResolveCIDRRules(ctx context.Context) ([]ResolvedCIDR, []ResolvedCIDR) {
 	var ipv4, ipv6 []ResolvedCIDR
 
@@ -1269,18 +1271,23 @@ func collectServerNames(rule EgressRule) []string {
 }
 
 // resolvePortsFromRule extracts a sorted, deduplicated list of resolved
-// port-protocol pairs from a rule's toPorts. Returns nil when the rule
-// has no toPorts or when any PortRule has an empty Ports list (meaning
-// all ports).
+// port-protocol pairs from a rule's toPorts with
+// [resolvePortsFromPortRules]. It returns nil when the rule allows
+// every port of every protocol.
 func resolvePortsFromRule(ctx context.Context, rule EgressRule) []ResolvedPortProto {
 	return resolvePortsFromPortRules(ctx, rule.ToPorts)
 }
 
 // resolvePortsFromPortRules extracts a sorted, deduplicated list of
-// resolved port-protocol pairs from a list of [PortRule]s. Returns
-// nil when the list is empty or when any PortRule has an empty Ports
-// list (meaning all ports). Used by both allow and deny rule
-// resolution.
+// resolved port-protocol pairs from a list of [PortRule]s. It returns
+// nil when the list is empty or when a PortRule has an empty Ports
+// list. Both select every port of every protocol.
+//
+// Port 0 selects every port of the protocol of its entry and no
+// other protocol, as it does in Cilium. It resolves to a pair with
+// Port 0 for that protocol, beside the pairs of the other ports of
+// the list. Protocol ANY and an empty protocol resolve to one pair
+// for TCP and one pair for UDP.
 func resolvePortsFromPortRules(ctx context.Context, portRules []PortRule) []ResolvedPortProto {
 	if len(portRules) == 0 {
 		return nil
@@ -1302,12 +1309,15 @@ func resolvePortsFromPortRules(ctx context.Context, portRules []PortRule) []Reso
 				continue
 			}
 
-			if resolved == 0 {
-				// Wildcard port: equivalent to empty Ports list.
-				return nil
+			n := int(resolved)
+
+			// Port 0 has no range. Validation accepts an endPort
+			// beside it and ignores the endPort, as Cilium does.
+			endPort := p.EndPort
+			if n == 0 {
+				endPort = 0
 			}
 
-			n := int(resolved)
 			proto := normalizeProtocol(p.Protocol)
 			// Expand ANY protocol into separate TCP and UDP entries
 			// so port matching always has a concrete protocol.
@@ -1317,13 +1327,13 @@ func resolvePortsFromPortRules(ctx context.Context, portRules []PortRule) []Reso
 			}
 
 			for _, expandedProto := range protos {
-				k := expandedProto + "/" + strconv.Itoa(n) + "/" + strconv.Itoa(p.EndPort)
+				k := expandedProto + "/" + strconv.Itoa(n) + "/" + strconv.Itoa(endPort)
 				if !seen[k] {
 					seen[k] = true
 
 					ports = append(ports, ResolvedPortProto{
 						Port:     n,
-						EndPort:  p.EndPort,
+						EndPort:  endPort,
 						Protocol: expandedProto,
 					})
 				}
@@ -1439,9 +1449,20 @@ func (c *Config) ResolveDenyCIDRRules(ctx context.Context) ([]ResolvedCIDR, []Re
 }
 
 // resolvePortsFromDenyRule extracts resolved port-protocol pairs from
-// a deny rule's toPorts. Delegates to [resolvePortsFromPortRules].
+// a deny rule's toPorts with [resolvePortsFromPortRules]. It returns
+// nil for a rule that holds port 0, whatever the protocol of that
+// port is. Such a rule denies every port of every protocol.
 func resolvePortsFromDenyRule(ctx context.Context, rule EgressDenyRule) []ResolvedPortProto {
-	return resolvePortsFromPortRules(ctx, rule.ToPorts)
+	ports := resolvePortsFromPortRules(ctx, rule.ToPorts)
+
+	wildcard := slices.ContainsFunc(ports, func(pp ResolvedPortProto) bool {
+		return pp.Port == 0
+	})
+	if wildcard {
+		return nil
+	}
+
+	return ports
 }
 
 // ResolveICMPRules flattens all ICMPRule entries across egress allow

@@ -2073,11 +2073,127 @@ func TestResolveCIDRRules(t *testing.T) {
 				}, RuleIndex: 1},
 			},
 		},
-		"port 0 CIDR rule has no port restriction": {
+		"port 0 without a protocol allows every TCP and UDP port": {
 			cfg: &config.Config{
 				Egress: egressRules(config.EgressRule{
 					ToCIDRSet: []config.CIDRRule{{CIDR: "10.0.0.0/8"}},
 					ToPorts:   []config.PortRule{{Ports: []config.Port{{Port: "0"}}}},
+				}),
+			},
+			wantIPv4: []config.ResolvedCIDR{
+				{CIDR: "10.0.0.0/8", Ports: []config.ResolvedPortProto{
+					{Port: 0, Protocol: "TCP"},
+					{Port: 0, Protocol: "UDP"},
+				}},
+			},
+		},
+		"port 0 with ANY allows every TCP and UDP port": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToCIDR:  []string{"10.0.0.0/8", "fd00::/8"},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "ANY"}}}},
+				}),
+			},
+			wantIPv4: []config.ResolvedCIDR{
+				{CIDR: "10.0.0.0/8", Ports: []config.ResolvedPortProto{
+					{Port: 0, Protocol: "TCP"},
+					{Port: 0, Protocol: "UDP"},
+				}},
+			},
+			wantIPv6: []config.ResolvedCIDR{
+				{CIDR: "fd00::/8", Ports: []config.ResolvedPortProto{
+					{Port: 0, Protocol: "TCP"},
+					{Port: 0, Protocol: "UDP"},
+				}},
+			},
+		},
+		"port 0 with TCP allows only TCP": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToCIDR:  []string{"10.0.0.0/8"},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "TCP"}}}},
+				}),
+			},
+			wantIPv4: []config.ResolvedCIDR{
+				{CIDR: "10.0.0.0/8", Ports: []config.ResolvedPortProto{
+					{Port: 0, Protocol: "TCP"},
+				}},
+			},
+		},
+		"port 0 with UDP allows only UDP": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToCIDR:  []string{"10.0.0.0/8"},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "UDP"}}}},
+				}),
+			},
+			wantIPv4: []config.ResolvedCIDR{
+				{CIDR: "10.0.0.0/8", Ports: []config.ResolvedPortProto{
+					{Port: 0, Protocol: "UDP"},
+				}},
+			},
+		},
+		"port 0 keeps the ports beside it": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToCIDR: []string{"10.0.0.0/8"},
+					ToPorts: []config.PortRule{
+						{Ports: []config.Port{
+							{Port: "53", Protocol: "UDP"},
+							{Port: "0", Protocol: "TCP"},
+						}},
+						{Ports: []config.Port{{Port: "8000", EndPort: 8080, Protocol: "UDP"}}},
+					},
+				}),
+			},
+			validate: true,
+			wantIPv4: []config.ResolvedCIDR{
+				{CIDR: "10.0.0.0/8", Ports: []config.ResolvedPortProto{
+					{Port: 0, Protocol: "TCP"},
+					{Port: 53, Protocol: "UDP"},
+					{Port: 8000, EndPort: 8080, Protocol: "UDP"},
+				}},
+			},
+		},
+		"port 0 in two entries resolves one time for each protocol": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToCIDR: []string{"10.0.0.0/8"},
+					ToPorts: []config.PortRule{
+						{Ports: []config.Port{{Port: "0", Protocol: "TCP"}}},
+						{Ports: []config.Port{{Port: "0"}}},
+					},
+				}),
+			},
+			wantIPv4: []config.ResolvedCIDR{
+				{CIDR: "10.0.0.0/8", Ports: []config.ResolvedPortProto{
+					{Port: 0, Protocol: "TCP"},
+					{Port: 0, Protocol: "UDP"},
+				}},
+			},
+		},
+		"port 0 ignores its endPort": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToCIDR:  []string{"10.0.0.0/8"},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", EndPort: 443, Protocol: "TCP"}}}},
+				}),
+			},
+			validate: true,
+			wantIPv4: []config.ResolvedCIDR{
+				{CIDR: "10.0.0.0/8", Ports: []config.ResolvedPortProto{
+					{Port: 0, Protocol: "TCP"},
+				}},
+			},
+		},
+		"port 0 beside an entry without ports allows every protocol": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToCIDR: []string{"10.0.0.0/8"},
+					ToPorts: []config.PortRule{
+						{Ports: []config.Port{{Port: "0", Protocol: "TCP"}}},
+						{},
+					},
 				}),
 			},
 			wantIPv4: []config.ResolvedCIDR{
@@ -2510,6 +2626,20 @@ func TestResolveDenyCIDRRules(t *testing.T) {
 				},
 			},
 		},
+		"deny CIDR with port 0 has no ports": {
+			cfg: &config.Config{
+				EgressDeny: denyRules(config.EgressDenyRule{
+					ToCIDR: []string{"10.0.0.0/8"},
+					ToPorts: []config.PortRule{{Ports: []config.Port{
+						{Port: "443", Protocol: "TCP"},
+						{Port: "0", Protocol: "TCP"},
+					}}},
+				}),
+			},
+			wantV4: []config.ResolvedCIDR{
+				{CIDR: "10.0.0.0/8", RuleIndex: 0},
+			},
+		},
 	}
 
 	for name, tt := range tests {
@@ -2581,6 +2711,19 @@ func TestResolveDenyPortOnlyRules(t *testing.T) {
 			cfg: &config.Config{
 				EgressDeny: denyRules(config.EgressDenyRule{
 					ToPorts: []config.PortRule{{}},
+				}),
+			},
+			want: []config.ResolvedDenyPort{
+				{},
+			},
+		},
+		"port 0 means wildcard": {
+			cfg: &config.Config{
+				EgressDeny: denyRules(config.EgressDenyRule{
+					ToPorts: []config.PortRule{{Ports: []config.Port{
+						{Port: "6379", Protocol: "TCP"},
+						{Port: "0", Protocol: "TCP"},
+					}}},
 				}),
 			},
 			want: []config.ResolvedDenyPort{

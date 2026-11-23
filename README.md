@@ -824,6 +824,23 @@ the first bytes from the client. So in a protocol where the server sends first,
 such as SMTP or MySQL, Envoy connects to the server one second after the client
 connects to Envoy.
 
+A CIDR rule allows this traffic to the addresses of its CIDRs when none of its
+`toPorts` entries has `serverNames` or HTTP rules:
+
+| Ports of the CIDR rule                               | Allowed traffic                                      |
+| ---------------------------------------------------- | ---------------------------------------------------- |
+| No `toPorts` and no `icmps`                          | Every protocol, such as UDP and ICMP                 |
+| A `toPorts` entry without `ports`                    | Every protocol, such as UDP and ICMP                 |
+| Port `0` with the protocol TCP                       | TCP on every port                                    |
+| Port `0` with the protocol UDP                       | UDP on every port                                    |
+| Port `0` with the protocol ANY or without a protocol | TCP and UDP on every port                            |
+| A port other than `0`                                | The protocol of the port, on that port or port range |
+
+Rules whose `toPorts` entries match several rows allow the traffic of each of
+those rows. CIDR rules whose `toPorts` entries all hold ports do not allow ICMP.
+So ping to their CIDRs works only when another rule allows it, such as a rule
+with `icmps`. A CIDR rule with `icmps` allows only its ICMP types to its CIDRs.
+
 An FQDN rule without ports allows this traffic to the addresses of its domains
 when none of its `toPorts` entries has `serverNames`:
 

@@ -582,6 +582,39 @@ var vmTests = []vmTest{
 			networkDenied("https://target-allow:443/", "cidr-allow: HTTPS port 443 denied"),
 		},
 	},
+	// A toCIDR rule with port 0 and the protocol TCP allows only TCP to
+	// its CIDR. HTTP and HTTPS to target-allow pass on ports that no
+	// rule names, and ping to target-allow fails. The CIDR 0.0.0.0/0
+	// covers the address of the remote host. The case vm-icmp-cidr
+	// shows that a ping to the remote host passes when a rule allows
+	// it. The service runs on the remote host, because the firewall
+	// does not redirect TCP to an address of the VM to the CIDR
+	// catch-all listener of Envoy.
+	{
+		name: "vm-cidr-port-zero-tcp",
+		config: `egress:
+  - toCIDR:
+      - "0.0.0.0/0"
+    toPorts:
+      - ports:
+          - port: "0"
+            protocol: TCP
+`,
+		services: []serviceSpec{
+			remoteNginxService("target-allow", defaultNginxConf),
+		},
+		assertions: []assertion{
+			httpAllowed("http://target-allow:80/", "cidr-port-zero-tcp: HTTP to target-allow"),
+			httpsPassthrough(
+				"https://target-allow:443/",
+				"OK",
+				"cidr-port-zero-tcp: HTTPS passthrough to target-allow",
+			),
+		},
+		rootAssertions: []assertion{
+			pingDenied("target-allow", "cidr-port-zero-tcp: ping to target-allow denied"),
+		},
+	},
 	{
 		name: "vm-cidr-logging",
 		config: `stats:

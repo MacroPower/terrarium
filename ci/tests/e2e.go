@@ -69,6 +69,7 @@ var e2eTestFuncs = []struct {
 	{"fqdn-no-ports", (*Tests).TestEgressFqdnNoPorts},
 	{"fqdn-port-zero-tcp", (*Tests).TestEgressFqdnPortZeroTcp},
 	{"cidr-allow", (*Tests).TestEgressCidrAllow},
+	{"cidr-port-zero-tcp", (*Tests).TestEgressCidrPortZeroTcp},
 	{"cidr-logging", (*Tests).TestEgressCidrLogging},
 	{"l7-http-path", (*Tests).TestEgressL7HttpPath},
 	{"l7-http-method", (*Tests).TestEgressL7HttpMethod},
@@ -402,6 +403,49 @@ func (m *Tests) TestEgressCidrAllow(ctx context.Context) error {
 			httpAllowed("http://target-allow:80/", "cidr-allow: HTTP to target-allow"),
 			httpAllowed("http://target-deny:80/", "cidr-allow: HTTP to target-deny"),
 			networkDenied("https://target-allow:443/", "cidr-allow: HTTPS port 443 denied"),
+		),
+	).run(ctx)
+}
+
+// TestEgressCidrPortZeroTcp verifies that a toCIDR rule with port 0 and
+// the protocol TCP allows only TCP to its CIDR. HTTP and HTTPS to
+// target-allow pass on ports that no rule names, and ping to target-allow
+// fails. The second rule has no toPorts, so it allows every protocol to
+// target-b, and ping to target-b passes. The passed ping shows that the
+// policy, not the network of the test, stops the ping to target-allow. The
+// terrarium container resolves each placeholder to the address of its
+// target.
+//
+// The HTTP assertions run as UID 1000, because the firewall of a container
+// applies the policy only to that UID. The ping assertions run as root, and
+// terrarium exec switches each ping to UID 1000.
+//
+//	dagger call -m ci/tests test-egress-cidr-port-zero-tcp
+func (m *Tests) TestEgressCidrPortZeroTcp(ctx context.Context) error {
+	return newTestCase("cidr-port-zero-tcp", `egress:
+  - toCIDR:
+      - "__TARGET_ALLOW_IP__/32"
+    toPorts:
+      - ports:
+          - port: "0"
+            protocol: TCP
+  - toCIDR:
+      - "__TARGET_B_IP__/32"
+`,
+		targetService("target-allow", defaultNginxConf),
+		targetService("target-b", defaultNginxConf),
+		withConfigReplacements(map[string]string{
+			"__TARGET_ALLOW_IP__": "target-allow",
+			"__TARGET_B_IP__":     "target-b",
+		}),
+		withPackages("iputils-ping"),
+		withAssertions(
+			httpAllowed("http://target-allow:80/", "cidr-port-zero-tcp: HTTP to target-allow"),
+			httpsPassthrough("https://target-allow:443/", "OK", "cidr-port-zero-tcp: HTTPS passthrough to target-allow"),
+		),
+		withRootAssertions(
+			pingAllowed("target-b", "cidr-port-zero-tcp: ping to target-b"),
+			pingDenied("target-allow", "cidr-port-zero-tcp: ping to target-allow denied"),
 		),
 	).run(ctx)
 }

@@ -256,9 +256,15 @@ func matchDstCIDR(ipNet *net.IPNet) []expr.Any {
 	)
 }
 
-// matchPortProto matches a [config.ResolvedPortProto]
-// (L4 protocol + port or range).
+// matchPortProto matches the L4 protocol of a
+// [config.ResolvedPortProto] and its destination port or port range.
+// Port 0 stands for every port of the protocol, so the match of such
+// a pair does not read the destination port.
 func matchPortProto(pp config.ResolvedPortProto) []expr.Any {
+	if pp.Port == 0 {
+		return matchL4Proto(protoNum(pp.Protocol))
+	}
+
 	return flatExprs(
 		matchL4Proto(protoNum(pp.Protocol)),
 		matchDstPortOrRange(port16(pp.Port), port16(pp.EndPort)),
