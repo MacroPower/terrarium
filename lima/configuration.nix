@@ -421,16 +421,53 @@ in
   # -> `task lima:create`.
   boot.kernelParams = [ "lockdown=integrity" ];
 
-  # Fail activation if the terrarium.workload profile did not load --
-  # otherwise a silent AppArmor syntax regression would ship a VM
-  # without the confinement available.
-  system.activationScripts.verifyTerrariumProfile = {
-    text = ''
-      if ! ${pkgs.apparmor-utils}/bin/aa-status | ${pkgs.gnugrep}/bin/grep -q 'terrarium.workload'; then
-        echo "terrarium.workload AppArmor profile did not load" >&2
-        exit 1
-      fi
-    '';
-    deps = [ "apparmor" ];
+  # Fail a unit when the kernel does not enforce the terrarium.workload
+  # profile. `terrarium jail` refuses to start a workload without the
+  # profile, and the unit reports the missing profile before a workload
+  # needs it.
+  #
+  # The check is a systemd unit that starts after apparmor.service,
+  # because that service loads the profiles. An activation script runs
+  # too early. At boot it runs before systemd starts a unit, and during
+  # `nixos-rebuild switch` it runs before the switch reloads
+  # apparmor.service.
+  #
+  # The check reads the profile list of the kernel, not the state of
+  # apparmor.service. systemd skips that service without an error when
+  # AppArmor is off in the running kernel (ConditionSecurity=apparmor).
+  # AppArmor is off when the VM booted with a kernel command line that
+  # does not name it. `nixos-rebuild switch` does not change the
+  # command line of the running kernel.
+  #
+  # The pattern accepts the profile name with and without the
+  # `:root://` namespace prefix, because `terrarium jail` accepts both
+  # names.
+  #
+  # The unit does not set RemainAfterExit, so it is inactive after each
+  # run. `nixos-rebuild switch` starts each active target again after
+  # it reloads and restarts the changed units, and multi-user.target
+  # then starts the inactive unit. So the check runs at each boot and
+  # at each switch. After a boot, `systemctl --failed` lists the unit
+  # when the check failed. The switch exits with a non-zero status when
+  # the unit fails, and `task lima:rebuild` then fails.
+  systemd.services.terrarium-profile-check = {
+    description = "Check that the kernel enforces the terrarium.workload AppArmor profile";
+    after = [ "apparmor.service" ];
+    wants = [ "apparmor.service" ];
+    wantedBy = [ "multi-user.target" ];
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = pkgs.writeShellScript "terrarium-profile-check" ''
+        profiles=/sys/kernel/security/apparmor/profiles
+        if [ ! -e "$profiles" ]; then
+          echo "AppArmor is not enabled in the running kernel" >&2
+          exit 1
+        fi
+        if ! ${pkgs.gnugrep}/bin/grep -qxE '(:root://)?terrarium\.workload \(enforce\)' "$profiles"; then
+          echo "the kernel does not enforce the terrarium.workload AppArmor profile" >&2
+          exit 1
+        fi
+      '';
+    };
   };
 }

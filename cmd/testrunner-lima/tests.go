@@ -202,6 +202,12 @@ func initSubcommandRegistered(desc string) assertion {
 // [environment.etc] in configuration.nix.
 const profilePath = "/etc/terrarium/terrarium-workload.profile"
 
+// profileCheckUnit is the systemd unit of configuration.nix that fails
+// when the kernel does not enforce the terrarium.workload profile. The
+// unit is a oneshot service, so `systemctl start` waits for the check
+// and exits with a non-zero status when the check fails.
+const profileCheckUnit = "terrarium-profile-check.service"
+
 // denyAllConfig is the deny-all egress policy (an empty rule) shared by
 // the test cases that assert all egress is blocked.
 const denyAllConfig = `egress:
@@ -1884,6 +1890,53 @@ egressDeny:
 		},
 	},
 	{
+		name:   "vm-jail-profile-check",
+		config: ``,
+		verify: func(ctx context.Context, t *testing.T, d *driver) {
+			t.Helper()
+
+			// At boot, multi-user.target starts the unit, and the
+			// `nixos-rebuild switch` of `task lima:rebuild` starts that
+			// target again. No earlier case starts the unit, so its
+			// state holds the result of the last of those runs. Read
+			// the state before this case starts the unit by hand.
+			//
+			// For a unit that never ran, systemd reports Result=success.
+			// So the case also checks ExecMainStartTimestampMonotonic,
+			// which stays 0 until the unit runs. In a VM that ran the
+			// suite before, a start by hand from that suite also set
+			// the timestamp. So the case also checks that
+			// multi-user.target wants the unit.
+			out, err := d.shell(ctx, "systemctl", "show",
+				"--property=WantedBy,Result,ExecMainStartTimestampMonotonic", profileCheckUnit)
+			require.NoError(t, err, "jail-profile-check: reading the state of %s", profileCheckUnit)
+
+			props := map[string]string{}
+			for line := range strings.Lines(out) {
+				key, value, _ := strings.Cut(strings.TrimSpace(line), "=")
+				props[key] = value
+			}
+
+			if !slices.Contains(strings.Fields(props["WantedBy"]), "multi-user.target") {
+				t.Errorf("jail-profile-check: expected multi-user.target to want %s, got WantedBy=%s",
+					profileCheckUnit, props["WantedBy"])
+			}
+
+			started := props["ExecMainStartTimestampMonotonic"]
+			if props["Result"] != "success" || started == "" || started == "0" {
+				t.Errorf("jail-profile-check: expected the boot or switch run of %s to pass, "+
+					"got Result=%s ExecMainStartTimestampMonotonic=%s",
+					profileCheckUnit, props["Result"], started)
+			}
+
+			out, err = d.shell(ctx, "sudo", "systemctl", "start", profileCheckUnit)
+			if err != nil {
+				t.Errorf("jail-profile-check: expected %s to pass with the profile loaded:\n%s",
+					profileCheckUnit, out)
+			}
+		},
+	},
+	{
 		name:   "vm-jail-confinement",
 		config: ``,
 		setup: func(ctx context.Context, d *driver) error {
@@ -2125,20 +2178,32 @@ wait "$child"`
 				return fmt.Errorf("restarting apparmor: %w", err)
 			}
 
+			// The verify step leaves the profile check in the failed
+			// state. A start that passes proves that the profile is
+			// back, and it takes the unit out of that state.
+			_, err = d.shell(ctx, "sudo", "systemctl", "start", profileCheckUnit)
+			if err != nil {
+				return fmt.Errorf("checking the restored profile: %w", err)
+			}
+
 			return nil
 		},
 		verify: func(ctx context.Context, t *testing.T, d *driver) {
 			t.Helper()
 
 			out, err := d.shell(ctx, "sudo", "terrarium", "jail", "--", "/bin/true")
-			if err == nil {
-				t.Errorf("jail-missing-profile: expected nonzero exit, got success: %s", out)
 
-				return
+			switch {
+			case err == nil:
+				t.Errorf("jail-missing-profile: expected nonzero exit, got success: %s", out)
+			case !strings.Contains(out, "profile not loaded"):
+				t.Errorf("jail-missing-profile: expected 'profile not loaded' in stderr, got:\n%s", out)
 			}
 
-			if !strings.Contains(out, "profile not loaded") {
-				t.Errorf("jail-missing-profile: expected 'profile not loaded' in stderr, got:\n%s", out)
+			out, err = d.shell(ctx, "sudo", "systemctl", "start", profileCheckUnit)
+			if err == nil {
+				t.Errorf("jail-missing-profile: expected %s to fail without the profile, got success: %s",
+					profileCheckUnit, out)
 			}
 		},
 	},
