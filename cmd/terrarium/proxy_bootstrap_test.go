@@ -78,6 +78,12 @@ func containerOnlyExtensionTypes() []string {
 // policy also has the access loggers of an enabled stats block and the
 // resolver of the --resolver flag.
 //
+// Another policy has an HTTP rule whose regular expressions each have
+// an RE2 program of the largest size that validation accepts. Envoy
+// loads that bootstrap only when the bootstrap raises the program size
+// limit of Envoy. It also needs an RE2 that computes the sizes that
+// validation computes.
+//
 // The bootstraps of the other policies leave out the resolver, the way
 // that a proxy without the --resolver flag does. Their DNS caches name
 // no resolver extension, so Envoy instantiates the default resolver of
@@ -142,6 +148,22 @@ func proxyCoverageBootstraps(t *testing.T) map[string]string {
 			"      - ports:\n" +
 			"          - port: \"80\"\n" +
 			l7Rules},
+		// Validation computes a program of config.MaxRegexProgramSize
+		// instructions for the regular expression that the bootstrap
+		// holds for each field of this rule. The path holds nested
+		// loops, which RE2 copies when it flattens the program. Envoy
+		// rejects the bootstrap when its RE2 computes a larger size.
+		"regex at the size limit": {policy: "egress:\n" +
+			"  - toFQDNs:\n" +
+			"      - matchName: large.example\n" +
+			"    toPorts:\n" +
+			"      - ports:\n" +
+			"          - port: \"80\"\n" +
+			"        rules:\n" +
+			"          http:\n" +
+			"            - method: '" + strings.Repeat("a{1000}", 9) + "a{998}'\n" +
+			"              path: '(?:(?s:(?:|\\PS)*)*){263}aa'\n" +
+			"              host: '" + strings.Repeat("a{1000}", 9) + "a{992}'\n"},
 	}
 
 	// Envoy reads the certificate files that a bootstrap names, so the

@@ -1,7 +1,8 @@
 name: envoy
 
 # Checks the Envoy builds that envoybin/manifest.go pins. Each verify job
-# checks the build of one platform with a provenance step and a load step.
+# checks the build of one platform with a provenance step, a load step, a
+# compare step, and a release step.
 #
 # The provenance step fails when a hash, a signature, an attestation, or the
 # version commit of the build does not match. It also fails when the build of
@@ -18,13 +19,34 @@ name: envoy
 # change, the jobs skip the provenance step, because the pin still names the
 # builds that passed it.
 #
+# The compare step compares internal/re2 with the build. The config
+# validation accepts a regular expression only when internal/re2 parses it and
+# its program fits the limit that the bootstraps set in Envoy. The step fails
+# when the build reports another size for a pattern that internal/re2 accepts.
+# It also fails when the build accepts a pattern that internal/re2 does not
+# parse, or reports another message for it. The step fails too when the build
+# compiles a pattern past the memory budget that internal/re2 assumes. The
+# verify jobs therefore also run for a change to internal/re2.
+#
+# The compare step runs only the build of envoybin/manifest.go and only a
+# fixed set of patterns, so it passes a change to RE2 that alters only other
+# patterns. The release step therefore checks the release of RE2 that the
+# Envoy version of each pin builds with. envoybin/manifest.go pins the Envoy
+# build of proxy mode, and ci/main.go pins the Envoy image of container mode.
+# The step reads the re2 entry of MODULE.bazel in the source of each version
+# on GitHub. It fails when an entry names another release than the one that
+# internal/re2 ports. An outage of GitHub also fails it. The step therefore
+# runs only for a change to a pin, to the release that internal/re2 ports, to
+# the test of that release, or to this workflow. The verify jobs therefore
+# also run for a change to ci/main.go.
+#
 # The workflow runs for every pull request, and the envoy-pin job reports its
 # result under one fixed name. Two rules keep a pin that fails a check out of
 # the main branch:
 #
-# - Renovate merges its bump of the pin itself, and only after every check of
-#   the pull request passed. The package rule of the pin in
-#   .github/renovate.json5 sets platformAutomerge to false for that purpose.
+# - Renovate merges its bump of each pin itself, and only after every check of
+#   the pull request passed. The package rules of the pins in
+#   .github/renovate.json5 set platformAutomerge to false for that purpose.
 # - GitHub refuses the merge of every pull request with a failed envoy-pin
 #   check when the required status checks of the main branch include
 #   envoy-pin. The required status checks are a setting of the repository on
@@ -58,6 +80,7 @@ jobs:
     outputs:
       verify: ${{ steps.diff.outputs.verify }}
       provenance: ${{ steps.diff.outputs.provenance }}
+      release: ${{ steps.diff.outputs.release }}
     steps:
       # A push can hold any number of commits, so the commit before the push
       # can sit at any depth of the history.
@@ -67,15 +90,20 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # The step compares the change with two groups of paths. The first
-      # group holds the pin, the tool that checks it, the Go workspace, and
-      # this workflow. The second group holds the code that generates the
-      # proxy bootstraps and the dependencies of that code.
+      # The step compares the change with three groups of paths. The first
+      # group holds the pin of envoybin, the tool that checks it, the Go
+      # workspace, and this workflow. The second group holds the pins of
+      # envoybin and of ci/main.go, the release of RE2 that internal/re2
+      # ports, and its test. It also holds this workflow. The third group
+      # holds the code that generates the proxy bootstraps, the dependencies
+      # of that code, and internal/re2.
       #
       # The provenance output is "true" when the change touches a path of
       # the first group. The verify jobs then run the provenance step. The
-      # verify output is "true" when the change touches a path of the first
-      # group or of the second group. The verify jobs then run.
+      # release output is "true" when the change touches a path of the
+      # second group. The verify jobs then run the release step. The verify
+      # output is "true" when the change touches a path of any of the three
+      # groups. The verify jobs then run.
       #
       # For a pull request, the checkout is the merge commit, and its first
       # parent is the base branch. For a push, the base is the commit before
@@ -96,6 +124,7 @@ jobs:
 
           verify=true
           provenance=true
+          release=true
           if [ -n "$base" ] && git rev-parse --verify --quiet "$base^{commit}" >/dev/null; then
             if git diff --quiet "$base" HEAD -- \
               envoybin \
@@ -104,21 +133,33 @@ jobs:
               go.work.sum \
               .github/workflows/envoy.yaml; then
               provenance=false
+            fi
 
-              if git diff --quiet "$base" HEAD -- \
+            if git diff --quiet "$base" HEAD -- \
+              envoybin \
+              ci/main.go \
+              internal/re2/release.go \
+              internal/re2/release_test.go \
+              .github/workflows/envoy.yaml; then
+              release=false
+            fi
+
+            if [ "$provenance" = false ] && [ "$release" = false ] &&
+              git diff --quiet "$base" HEAD -- \
                 cmd/terrarium \
                 envoy \
                 config \
+                internal/re2 \
                 certs \
                 go.mod \
                 go.sum; then
-                verify=false
-              fi
+              verify=false
             fi
           fi
 
           echo "verify=$verify" >>"$GITHUB_OUTPUT"
           echo "provenance=$provenance" >>"$GITHUB_OUTPUT"
+          echo "release=$release" >>"$GITHUB_OUTPUT"
 
   verify:
     name: verify (${{ matrix.platform }})
@@ -219,6 +260,32 @@ jobs:
         run: go test -count=1 -run '^TestPinnedEnvoyLoadsProxyBootstraps$' ./cmd/terrarium
         env:
           TERRARIUM_TEST_ENVOY_DIR: ${{ runner.temp }}/envoy
+
+      # The test compares the RE2 program size that internal/re2 computes for
+      # random and fixed patterns with the size that the pinned build reports.
+      # It also checks that the build rejects each of these patterns that
+      # internal/re2 does not parse, with the same message. Then it checks that
+      # the build rejects the patterns that RE2 does not compile within its
+      # memory budget. The test runs the build that the load step installed
+      # into the directory of the variable.
+      - name: Compare the RE2 program sizes with the pinned Envoy build
+        run: go test -count=1 -run '^TestProgramSizeMatchesEnvoy$' ./internal/re2
+        env:
+          TERRARIUM_TEST_ENVOY_DIR: ${{ runner.temp }}/envoy
+
+      # The test reads the re2 entry of MODULE.bazel in the source of the Envoy
+      # version of each pin. It fails when an entry names another release of
+      # RE2 than the one that internal/re2 ports. The variable names the URL
+      # under which the path of each release tag holds the source of that
+      # release.
+      #
+      # The step runs unless the release output is "false", so a missing
+      # output runs it.
+      - name: Check the RE2 release of the pinned Envoy versions
+        if: ${{ needs.changes.outputs.release != 'false' }}
+        run: go test -count=1 -run '^TestEnvoyPinsUseRE2Release$' ./internal/re2
+        env:
+          TERRARIUM_TEST_ENVOY_SOURCE: https://raw.githubusercontent.com/envoyproxy/envoy
 
   # This job is the check to require for a merge. It runs for every change,
   # and it passes only when every verify job passed or the change does not

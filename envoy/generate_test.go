@@ -8,8 +8,38 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"go.jacobcolvin.com/terrarium/config"
 	"go.jacobcolvin.com/terrarium/envoy"
 )
+
+// TestBuildLayeredRuntime checks that the runtime configuration of a
+// bootstrap sets the RE2 program size limit of Envoy to
+// [config.MaxRegexProgramSize]. Envoy reads the limit from a runtime
+// key that holds dots, so the key must not become nested maps.
+func TestBuildLayeredRuntime(t *testing.T) {
+	t.Parallel()
+
+	out, err := yaml.Marshal(envoy.Bootstrap{LayeredRuntime: envoy.BuildLayeredRuntime()})
+	require.NoError(t, err)
+
+	var got struct {
+		LayeredRuntime struct {
+			Layers []struct {
+				StaticLayer map[string]int `yaml:"static_layer"`
+				Name        string         `yaml:"name"`
+			} `yaml:"layers"`
+		} `yaml:"layered_runtime"`
+	}
+
+	require.NoError(t, yaml.Unmarshal(out, &got))
+	require.Len(t, got.LayeredRuntime.Layers, 1)
+
+	layer := got.LayeredRuntime.Layers[0]
+	assert.Equal(t, "static", layer.Name)
+	assert.Equal(t, map[string]int{
+		"re2.max_program_size.error_level": config.MaxRegexProgramSize,
+	}, layer.StaticLayer)
+}
 
 func TestBuildGrpcAccessLog_HTTP(t *testing.T) {
 	t.Parallel()

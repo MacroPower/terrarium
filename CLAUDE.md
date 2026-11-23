@@ -55,22 +55,29 @@ the version and the hashes change in one commit. Renovate runs `update` when it
 bumps the pin.
 
 The verify jobs of the `envoy` workflow check the pinned builds, on one runner
-for each platform of the manifest. Each job has a provenance step and a load
-step. The provenance step runs `verify`, which reads documents of the publishers
-and of the GitHub API. An outage of one of those services therefore fails the
-step. The load step runs `TestPinnedEnvoyLoadsProxyBootstraps` in
-`cmd/terrarium`.
+for each platform of the manifest. Each job has these steps:
 
-The paths that a change touches select the steps that run, as the following
-table shows.
+- The provenance step runs `verify`, which reads documents of the publishers
+  and of the GitHub API.
+- The load step runs `TestPinnedEnvoyLoadsProxyBootstraps` in `cmd/terrarium`.
+- The compare step runs `TestProgramSizeMatchesEnvoy` in `internal/re2`.
+- The release step runs `TestEnvoyPinsUseRE2Release` in `internal/re2`, which
+  reads the source of Envoy on GitHub.
 
-| Paths that the change touches                                                                                   | Steps of each verify job              |
-| --------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
-| `envoybin`, `cmd/envoymanifest`, `go.work`, `go.work.sum`, or `.github/workflows/envoy.yaml`                    | The provenance step and the load step |
-| Only the code that generates the bootstraps: `cmd/terrarium`, `envoy`, `config`, `certs`, `go.mod`, or `go.sum` | Only the load step                    |
-| None of those paths                                                                                             | No verify job runs                    |
+An outage of a service that the provenance step or the release step reads fails
+that step. The paths that a change touches therefore select the steps that run,
+as the following table shows. A change that touches the paths of more than one
+row runs the steps of each of those rows.
 
-The `changes` job of the workflow holds both lists of paths, and
+| Paths that the change touches                                                                                                              | Steps of each verify job              |
+| ------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------- |
+| `envoybin` or `.github/workflows/envoy.yaml`                                                                                               | Every step                            |
+| `cmd/envoymanifest`, `go.work`, or `go.work.sum`                                                                                           | Every step except the release step    |
+| `ci/main.go`, `internal/re2/release.go`, or `internal/re2/release_test.go`                                                                 | Every step except the provenance step |
+| The code that generates the bootstraps or the RE2 port: `cmd/terrarium`, `envoy`, `config`, `internal/re2`, `certs`, `go.mod`, or `go.sum` | The load step and the compare step    |
+| None of those paths                                                                                                                        | No verify job runs                    |
+
+The `changes` job of the workflow holds the lists of paths, and
 `TestWorkflowFindsChanges` in `envoybin` runs the script of that job. Change the
 lists and the test together.
 
@@ -86,12 +93,42 @@ cache.
 `--mode validate` on proxy bootstraps that together name every Envoy extension
 type and every format command of a proxy bootstrap. One bootstrap names the
 resolver of the `--resolver` flag. The others leave the resolver out, so Envoy
-also loads the default DNS resolver of its platform. The test skips unless
-`TERRARIUM_TEST_ENVOY_DIR` names a directory for the managed build, and it
-downloads the build when the directory does not hold it.
+also loads the default DNS resolver of its platform. Another bootstrap holds
+regular expressions whose RE2 programs have the largest size that validation
+accepts. The test skips unless `TERRARIUM_TEST_ENVOY_DIR` names a directory for
+the managed build, and it downloads the build when the directory does not hold
+it.
+
+`TestProgramSizeMatchesEnvoy` reads the same variable. The test compares
+`internal/re2` with the pinned build for a fixed set of patterns and for random
+patterns from a fixed seed. It fails when the build reports another RE2 program
+size for a pattern that `internal/re2` accepts. It also fails when the build
+accepts a pattern that `internal/re2` does not parse, or reports another RE2
+message for it. The test also checks that the build rejects the patterns that
+RE2 does not compile within its memory budget. Without the variable, the test
+compares with the `envoy` on PATH, and it skips when PATH does not hold `envoy`.
+
+`TestProgramSizeMatchesEnvoy` passes a change to RE2 that alters only other
+patterns, and it runs only the build of `envoybin`. So the release step runs
+`TestEnvoyPinsUseRE2Release`, which reads the `re2` entry of `MODULE.bazel` in
+the source of the Envoy version of each pin:
+
+- `Version` in `envoybin/manifest.go` pins the Envoy build that proxy mode runs.
+- `envoyVersion` in `ci/main.go` pins the Envoy image that container mode runs.
+
+The test fails when an entry names another release of RE2 than `re2.Release`.
+It skips unless `TERRARIUM_TEST_ENVOY_SOURCE` names the URL of the Envoy source,
+which the workflow sets to `https://raw.githubusercontent.com/envoyproxy/envoy`.
+
+Renovate merges the bump of each pin only after every check of the pull request
+passed. When `TestEnvoyPinsUseRE2Release` fails for a bump, port the changes of
+RE2 between the two releases to `internal/re2`. Then set `re2.Release` to the
+new release in the pull request of the bump.
 
 ```bash
 TERRARIUM_TEST_ENVOY_DIR="$(mktemp -d)" go test -count=1 -run '^TestPinnedEnvoyLoadsProxyBootstraps$' ./cmd/terrarium
+TERRARIUM_TEST_ENVOY_DIR="$(mktemp -d)" go test -count=1 -run '^TestProgramSizeMatchesEnvoy$' ./internal/re2
+TERRARIUM_TEST_ENVOY_SOURCE=https://raw.githubusercontent.com/envoyproxy/envoy go test -count=1 -run '^TestEnvoyPinsUseRE2Release$' ./internal/re2
 ```
 
 `task test` runs `TestProxyCoverageBootstraps`, which loads the same bootstraps
@@ -214,6 +251,7 @@ The data flow is: YAML config -> `config` (parse, validate, normalize, resolve) 
 - **cmd/vendorhash**: Maintains the `vendorHash` of the Lima flake in `lima/flake.nix`. `check` creates the vendor tree of the root module with `go mod vendor` and computes the hash that Nix computes for the tree. It fails when the flake holds another hash. `update` writes that hash into the flake. The tool computes the hash in Go, so it does not need Nix.
 - **cmd/modsum**: Maintains `go.sum` in the Dagger modules in `ci` and `ci/tests`, where `go mod tidy` cannot run. `check` reads `go.mod` and `go.sum` and fails when `go.sum` does not hold the two hashes of a required module version, or holds the hash of another version of a required module. `update` removes the hashes of those other versions and adds the missing hashes with `go mod download`.
 - **config**: Policy engine. Parses Cilium-compatible YAML, validates, normalizes (lowercase FQDNs, uppercase protocols), and resolves into firewall/envoy-ready structures. Extensive typed errors with per-rule context.
+- **internal/re2**: Ports the parser, the simplifier, the compiler, and the flattening of the RE2 release that `re2.Release` names, which the pinned Envoy uses, for the Latin-1 mode of Envoy. `config` uses it to reject each pattern of an HTTP rule that RE2 does not parse or does not compile within its memory budget. That budget counts the no-op instructions that RE2 removes before it reports the size. `config` also rejects each pattern whose program holds more instructions than `config.MaxRegexProgramSize`, the limit that the bootstrap sets in Envoy. The `envoy` workflow runs `TestProgramSizeMatchesEnvoy`, which compares the sizes and the syntax errors of fixed and random patterns with the pinned build. It also runs `TestEnvoyPinsUseRE2Release`, which fails when the Envoy version of a pin builds with another RE2 release than `re2.Release`.
 - **firewall**: nftables rule generation via google/nftables netlink backend. Per-rule chain isolation for OR semantics across egress rules. FQDN IP sets with TTLs.
 - **envoy**: Models a subset of the Envoy v3 API and builds the listeners and the clusters of the bootstrap config. On TLS listeners, a filter chain matcher selects the filter chain of each connection by its SNI, and the default filter chain rejects each connection that the matcher gives no chain. HTTP connection managers match each request against the virtual hosts by its Host header and against the routes by its path, method, and headers. On TLS listeners, an HTTP RBAC filter checks the `:authority` header on the MITM chain of each wildcard rule. On plain HTTP listeners, the filter runs only when a rule without L7 restrictions has a wildcard domain and no rule allows every domain of the port. Its policy matches each such wildcard domain at the label depth of its pattern and holds one regular expression for each other domain of the connection manager.
 - **envoybin**: Installs the pinned Envoy binary for the host into the XDG data directory and checks its SHA-256 against a compiled-in manifest. Backs `terrarium envoy install` and the Envoy that `terrarium proxy` runs by default.

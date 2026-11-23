@@ -50,7 +50,8 @@ egress:
           http:
             # The method, the path, and the host are regular expressions of
             # at most 1000 bytes. Terrarium rejects a pattern that does not
-            # compile.
+            # compile, and a pattern whose RE2 program holds more than 10000
+            # instructions.
             - method: "GET|POST"
               path: "/v1/.*"
               host: "api\\.example\\.com"
@@ -304,11 +305,46 @@ bytes, and Cilium does not limit their length. Envoy compiles each pattern into
 an RE2 matcher of its route config, so the limit bounds the work that one
 pattern causes there.
 
+Terrarium also rejects each of these patterns whose RE2 program holds more than
+10000 instructions, and Cilium does not check the size of the program. Envoy
+does not start with a regular expression whose program is larger than its
+limit. Its message names the regular expression of the bootstrap and not the
+rule of the policy. The Envoy default of that limit is 100 instructions, which
+a literal `path` of 97 characters exceeds. Terrarium raises the limit of Envoy
+to 10000 instructions. For a pattern that does not fit, it reports the rule,
+the field, the size, and the limit.
+
+Terrarium computes the size of a program the way RE2 computes it in Envoy. It
+accepts each pattern whose program in Envoy fits, unless the computation takes
+more than 20 million steps, a limit that RE2 does not have. The size depends on
+more than the length of the pattern.
+
+- Envoy reads each byte of a pattern as one character, so a character outside
+  ASCII counts one time for each of its bytes.
+- RE2 compiles a repetition with a count into one copy of its operand for each
+  repetition, so `[a-z]{1000}` takes about 1000 instructions.
+- RE2 copies the instructions of a loop into each outer loop that can reach
+  them without a character. A loop that can match the empty string inside
+  another loop therefore counts more than one time.
+  `(?:(?s:(?:|\PS)*)*){300}` is 24 bytes long, and its program holds 11404
+  instructions.
+
+Terrarium also rejects each pattern that RE2 does not compile within its memory
+budget, and Envoy does not start with such a pattern. The budget holds 698996
+instructions, and it counts each instruction that RE2 compiles. The size of the
+program leaves out the no-op and unreachable instructions that RE2 removes after
+it compiles the pattern. No-op and unreachable instructions therefore count
+toward the budget but not toward the size. For a pattern past the budget, Terrarium reports
+the rule and the field without a size.
+
 Terrarium rejects a `path`, a `method`, or a `host` that is not a valid regular
 expression. Cilium compiles only the `path` and the `method` when it validates
 an HTTP rule. Envoy does not load a route config with a pattern that does not
 compile, and its message does not name the rule of the policy. Terrarium
-therefore reports the rule before it generates the config.
+therefore reports the rule before it generates the config. Terrarium also
+rejects each of these patterns that RE2 does not parse in Latin-1 mode, in which
+Envoy compiles it. That mode rejects an escape of a character greater than
+`0xFF`, such as `\x{100}`.
 
 Terrarium reads each `headers` entry as Cilium does. Each entry without a space
 is a header name, and the HTTP rule checks only that the request holds the

@@ -88,6 +88,59 @@ func startContainerEnvoy(
 	return cmd, proc, err
 }
 
+// TestContainerBootstrapHTTPRuleLargePatterns checks that Envoy accepts
+// the container bootstrap of HTTP rules whose path compiles to a large
+// RE2 program. Envoy does not load a regular expression whose program
+// holds more than 100 instructions unless the bootstrap raises that
+// limit. The bootstrap raises it to [config.MaxRegexProgramSize], and
+// the config validation accepts each pattern whose program fits in
+// that size.
+func TestContainerBootstrapHTTPRuleLargePatterns(t *testing.T) {
+	t.Parallel()
+	requireEnvoy(t)
+
+	// The bootstrap of an HTTP rule names the CA bundle that verifies
+	// the upstream certificates, and Envoy reads that file.
+	caPath, _ := e2eCerts(t, "api.example.com")
+
+	patterns := map[string]string{
+		"a repetition of 101": "/a{101}",
+		// The config validation computes 10000 instructions for this
+		// pattern.
+		"a program of the maximum size": strings.Repeat("a{1000}", 9) + "a{996}",
+	}
+
+	for name, pattern := range patterns {
+		t.Run("path with "+name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+
+			cfg, err := config.ParseConfig(ctx, []byte("egress:\n"+
+				"  - toFQDNs:\n"+
+				"      - matchName: api.example.com\n"+
+				"    toPorts:\n"+
+				"      - ports:\n"+
+				"          - port: \"80\"\n"+
+				"        rules:\n"+
+				"          http:\n"+
+				"            - path: \""+pattern+"\"\n"))
+			require.NoError(t, err)
+
+			bootstrap, err := GenerateEnvoyFromConfig(ctx, cfg, "", caPath, false)
+			require.NoError(t, err)
+
+			bootstrapPath := filepath.Join(t.TempDir(), "envoy.yaml")
+			require.NoError(t, os.WriteFile(bootstrapPath, []byte(bootstrap), 0o644))
+
+			// Envoy validates the bootstrap and exits, so it does not
+			// open a listener.
+			out, err := exec.CommandContext(ctx, "envoy", "--mode", "validate", "-c", bootstrapPath).CombinedOutput()
+			require.NoError(t, err, string(out))
+		})
+	}
+}
+
 // unixSocketNames returns the name of each Unix domain socket of the
 // process pid that has a name, as /proc/net/unix prints it. That file
 // prints the path of a socket that a process bound to a path. It

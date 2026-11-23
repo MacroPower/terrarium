@@ -699,11 +699,11 @@ type ResolvedHTTPRule struct {
 //
 // Without the anchors, RE2 compiles a smaller program for alternatives
 // that start with the same text, such as
-// "api\.example\.com|^api\.example\.org". Envoy does not load a regex
-// whose RE2 program is larger than 100. An anchor in a group keeps RE2
+// "api\.example\.com|^api\.example\.org". An anchor in a group keeps RE2
 // from sharing the text, so the program for
 // "api\.example\.com|(?:^api\.example\.org)" is larger than the program
-// for "api\.example\.com|^api\.example\.org".
+// for "api\.example\.com|^api\.example\.org". Each instruction of the
+// program counts toward [MaxRegexProgramSize].
 //
 // A repetition operator after the anchors at the start of an
 // alternative, as in "^*a", "\A+a", or "^(?m)?a", repeats the last of
@@ -715,7 +715,8 @@ type ResolvedHTTPRule struct {
 // takes the place of the "^" before the group. For the Host pattern
 // "^^*a", the expression is "(?:^*a)(:[0-9]+)?$". A second "^" before
 // the group adds an instruction to the RE2 program of some patterns,
-// such as "^{2}a". The "^" before the group stays when the first
+// such as "^{2}a", and that instruction counts toward
+// [MaxRegexProgramSize]. The "^" before the group stays when the first
 // alternative drops a "\A" before the "^" that it keeps. For the Host
 // pattern "\A^*a", the expression is "^(?:^*a)(:[0-9]+)?$", whose RE2
 // program is smaller than the program of "(?:^*a)(:[0-9]+)?$".
@@ -1042,6 +1043,22 @@ func classCharLen(item string) int {
 	_, size := utf8.DecodeRuneInString(item[1:])
 
 	return len(`\`) + size
+}
+
+// MethodRegex returns the regular expression that the Envoy route of
+// the rule matches against the :method header. It returns an empty
+// string when the rule has no Method.
+//
+// The expression is the Method pattern between "^" and "$". Envoy
+// matches the whole header against the expression of a route, with or
+// without the anchors. The anchors show that intent to a reader of the
+// bootstrap.
+func (r ResolvedHTTPRule) MethodRegex() string {
+	if r.Method == "" {
+		return ""
+	}
+
+	return "^" + r.Method + "$"
 }
 
 // ResolvedRule bridges between the Cilium-shaped config and Envoy-shaped

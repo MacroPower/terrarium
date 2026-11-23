@@ -3,6 +3,8 @@ package envoy
 import (
 	"net/netip"
 	"strconv"
+
+	"go.jacobcolvin.com/terrarium/config"
 )
 
 // Envoy bootstrap config types. These model the subset of the Envoy v3
@@ -10,9 +12,49 @@ import (
 
 // Bootstrap is the top-level Envoy bootstrap configuration.
 type Bootstrap struct {
+	LayeredRuntime      LayeredRuntime  `yaml:"layered_runtime"`
 	OverloadManager     OverloadManager `yaml:"overload_manager"`
 	BootstrapExtensions []NamedTyped    `yaml:"bootstrap_extensions,omitempty"`
 	StaticResources     StaticResources `yaml:"static_resources"`
+}
+
+// LayeredRuntime holds the layers of the runtime configuration of
+// Envoy. Create instances with [BuildLayeredRuntime].
+type LayeredRuntime struct {
+	Layers []RuntimeLayer `yaml:"layers"`
+}
+
+// RuntimeLayer is one layer of a [LayeredRuntime]. It sets the runtime
+// values of StaticLayer when Envoy loads the bootstrap.
+type RuntimeLayer struct {
+	Name        string        `yaml:"name"`
+	StaticLayer StaticRuntime `yaml:"static_layer"`
+}
+
+// StaticRuntime holds the runtime values that a bootstrap sets.
+//
+// RE2MaxProgramSizeErrorLevel is the largest RE2 program size of one
+// regular expression. Envoy does not load a bootstrap that holds a
+// regular expression with a larger program.
+type StaticRuntime struct {
+	RE2MaxProgramSizeErrorLevel int `yaml:"re2.max_program_size.error_level"`
+}
+
+// BuildLayeredRuntime returns the runtime configuration of a
+// bootstrap. It raises the RE2 program size that Envoy accepts from
+// the Envoy default of 100 to [config.MaxRegexProgramSize]. Validation
+// allows that size for each pattern of an HTTP rule. A regular
+// expression that the generator builds from a long wildcard domain
+// also exceeds the Envoy default, and it fits in the raised limit.
+func BuildLayeredRuntime() LayeredRuntime {
+	return LayeredRuntime{
+		Layers: []RuntimeLayer{{
+			Name: "static",
+			StaticLayer: StaticRuntime{
+				RE2MaxProgramSizeErrorLevel: config.MaxRegexProgramSize,
+			},
+		}},
+	}
 }
 
 // InternalListenerBootstrapExtension returns the bootstrap extension

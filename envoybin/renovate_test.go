@@ -36,6 +36,15 @@ const (
 	// manifestSource is the path of the Go source file that defines
 	// [envoybin.DefaultManifest], relative to the root of the repository.
 	manifestSource = "envoybin/manifest.go"
+
+	// ciEnvoySource is the path of the Go source file of the ci module
+	// that pins the Envoy image of container mode, relative to the root
+	// of the repository.
+	ciEnvoySource = "ci/main.go"
+
+	// envoyAnnotation is the comment that makes the custom manager of
+	// Renovate read an Envoy pin.
+	envoyAnnotation = "// renovate: datasource=github-releases depName=envoyproxy/envoy"
 )
 
 // TestRenovateRunsUpdate checks that Renovate runs the update command
@@ -86,12 +95,29 @@ func TestRenovateRunsUpdate(t *testing.T) {
 	assert.Len(t, permits, 1, "want one pattern of %q that permits %q", allowed, updateCommand)
 }
 
-// TestRenovateMergesPinItself checks that Renovate merges a bump of the
-// pin itself, without the auto-merge of GitHub. Renovate merges a pull
-// request only after every check of the pull request passed, so its merge
-// waits for the envoy workflow. GitHub merges a pull request with
+// pinRule returns the package rule of the Renovate configuration that
+// starts with a matcher of the file at path, from that matcher to the
+// brace that closes the rule. The path is relative to the root of the
+// repository.
+func pinRule(t *testing.T, config, path string) string {
+	t.Helper()
+
+	rule := regexp.MustCompile(
+		`(?ms)^    \{\n      matchFileNames: \["` + regexp.QuoteMeta(path) + `"\],\n(.*?)^    \},$`,
+	).FindStringSubmatch(config)
+	require.NotNil(t, rule, "the Renovate configuration has no package rule for %s", path)
+
+	return rule[1]
+}
+
+// TestRenovateMergesPinItself checks that Renovate merges a bump of each
+// Envoy pin itself, without the auto-merge of GitHub. Renovate merges a
+// pull request only after every check of the pull request passed, so its
+// merge waits for the envoy workflow. GitHub merges a pull request with
 // auto-merge when the required status checks of the base branch pass. It
-// does not wait for a check that the branch does not require.
+// does not wait for a check that the branch does not require. The envoy
+// workflow checks the pin of the manifest and the pin of the Envoy image
+// that container mode runs.
 func TestRenovateMergesPinItself(t *testing.T) {
 	t.Parallel()
 
@@ -100,18 +126,22 @@ func TestRenovateMergesPinItself(t *testing.T) {
 
 	config := string(data)
 
-	// The package rule of the pin, from its first matcher to the brace
-	// that closes the rule.
-	rule := regexp.MustCompile(
-		`(?ms)^    \{\n      matchFileNames: \["` + regexp.QuoteMeta(manifestSource) + `"\],\n(.*?)^    \},$`,
-	).FindStringSubmatch(config)
-	require.NotNil(t, rule, "the Renovate configuration has no package rule for %s", manifestSource)
+	for _, path := range []string{manifestSource, ciEnvoySource} {
+		src, err := os.ReadFile(filepath.Join("..", filepath.FromSlash(path)))
+		require.NoError(t, err)
 
-	assert.Contains(t, rule[1], `commands: ["`+updateCommand+`"]`)
-	assert.Regexp(t, `(?m)^      platformAutomerge: false,$`, rule[1])
+		assert.Contains(t, string(src), envoyAnnotation, path)
 
-	// A rule that sets platformAutomerge to true after the rule of the
-	// pin gives the merge of the pin back to GitHub.
+		rule := pinRule(t, config, path)
+
+		assert.Regexp(t, `(?m)^      matchDepNames: \["envoyproxy/envoy"\],$`, rule, path)
+		assert.Regexp(t, `(?m)^      platformAutomerge: false,$`, rule, path)
+	}
+
+	assert.Contains(t, pinRule(t, config, manifestSource), `commands: ["`+updateCommand+`"]`)
+
+	// A rule that sets platformAutomerge to true after the rules of the
+	// pins gives the merge of a pin back to GitHub.
 	assert.NotRegexp(t, `(?m)^\s*"?platformAutomerge"?: true\b`, config)
 
 	// With ignoreTests, Renovate merges a pull request without the

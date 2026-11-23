@@ -53,6 +53,13 @@ var (
 	// a valid regular expression.
 	ErrHostInvalidRegex = errors.New("host must be a valid regex")
 
+	// ErrRegexTooLarge is returned when the path, the method, or the
+	// host in an [HTTPRule] is a regular expression whose RE2 program
+	// holds more than [MaxRegexProgramSize] instructions. Validation
+	// also returns it when RE2 does not compile the program within its
+	// memory budget.
+	ErrRegexTooLarge = errors.New("regex must not exceed the program size limit")
+
 	// ErrHeaderMatchNameEmpty is returned when a [HeaderMatch] has an
 	// empty Name field.
 	ErrHeaderMatchNameEmpty = errors.New("headerMatch name must not be empty")

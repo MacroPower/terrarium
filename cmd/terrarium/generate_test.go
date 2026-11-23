@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -348,6 +350,69 @@ func TestGenerateKeepsCA(t *testing.T) {
 
 	secondLeaf := requireLeafOfCA(t, caCert, usr.CertsDir)
 	assert.NotEqual(t, string(firstLeaf), string(secondLeaf), "the second call must create a new leaf")
+}
+
+// TestGeneratedBootstrapsSetRE2ProgramSize checks that the bootstraps
+// of container mode and of proxy mode raise the RE2 program size limit
+// of Envoy to [config.MaxRegexProgramSize]. Validation accepts each
+// pattern of an HTTP rule whose RE2 program fits in that size. Without
+// the raised limit, Envoy does not load a regular expression whose
+// program holds more than 100 instructions. The test reads the
+// generated YAML, so it does not need Envoy.
+func TestGeneratedBootstrapsSetRE2ProgramSize(t *testing.T) {
+	t.Parallel()
+
+	// The program of the path holds more than 100 instructions.
+	cfg, err := config.ParseConfig(t.Context(), []byte("egress:\n"+
+		"  - toFQDNs:\n"+
+		"      - matchName: api.example.com\n"+
+		"    toPorts:\n"+
+		"      - ports:\n"+
+		"          - port: \"80\"\n"+
+		"        rules:\n"+
+		"          http:\n"+
+		"            - path: \"/a{101}\"\n"))
+	require.NoError(t, err)
+
+	// The generator names the CA bundle of an HTTP rule in the bootstrap,
+	// and only Envoy reads the file.
+	const caBundlePath = "/etc/ssl/bundle.pem"
+
+	generators := map[string]func(ctx context.Context) (string, error){
+		"container mode": func(ctx context.Context) (string, error) {
+			return GenerateEnvoyFromConfig(ctx, cfg, "", caBundlePath, false)
+		},
+		"container mode in a VM": func(ctx context.Context) (string, error) {
+			return GenerateEnvoyFromConfig(ctx, cfg, "", caBundlePath, true)
+		},
+		"proxy mode": func(ctx context.Context) (string, error) {
+			return GenerateProxyEnvoyFromConfig(ctx, cfg, "", caBundlePath, "127.0.0.1", 8080, nil, "")
+		},
+	}
+
+	for name, generate := range generators {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			bootstrap, err := generate(t.Context())
+			require.NoError(t, err)
+
+			// Envoy reads the limit from a runtime key that holds dots.
+			var got struct {
+				LayeredRuntime struct {
+					Layers []struct {
+						StaticLayer map[string]int `yaml:"static_layer"`
+					} `yaml:"layers"`
+				} `yaml:"layered_runtime"`
+			}
+
+			require.NoError(t, yaml.Unmarshal([]byte(bootstrap), &got))
+			require.Len(t, got.LayeredRuntime.Layers, 1)
+			assert.Equal(t, map[string]int{
+				"re2.max_program_size.error_level": config.MaxRegexProgramSize,
+			}, got.LayeredRuntime.Layers[0].StaticLayer)
+		})
+	}
 }
 
 func TestGenerateDeterministicOutput(t *testing.T) {

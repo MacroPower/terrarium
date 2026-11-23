@@ -173,7 +173,7 @@ func httpRuleMatch(hr config.ResolvedHTTPRule) routeMatch {
 	}
 
 	if hr.Method != "" {
-		match.Headers = buildMethodHeaderMatcher([]string{hr.Method})
+		match.Headers = append(match.Headers, buildMethodHeaderMatcher(hr.MethodRegex()))
 	}
 
 	if hr.Host != "" {
@@ -240,43 +240,25 @@ func grpcRouteVariant(r route) route {
 	}
 }
 
-// buildMethodHeaderMatcher builds an Envoy header matcher that
-// restricts the :method pseudo-header to the given HTTP methods using
-// a safe_regex StringMatcher.
+// buildMethodHeaderMatcher creates an Envoy header matcher for the
+// :method pseudo-header from the method regex of an HTTP rule, see
+// [config.ResolvedHTTPRule.MethodRegex].
 //
-// The generated regex uses explicit ^ and $ anchors (e.g. "^GET$" or
-// "^(GET|POST)$"). These anchors are technically redundant: Envoy's
-// StringMatcher with safe_regex uses re2::RE2::FullMatch, which
-// inherently matches the entire input string without requiring
-// anchors. See Envoy source/common/common/matchers.cc
-// (CompiledGoogleReMatcher::match calls RE2::FullMatch). A regex of
-// just "GET" under FullMatch semantics would NOT match "GETTER" or
-// "GE" -- the entire string must match.
+// The regex starts with "^" and ends with "$". Envoy does not need
+// these anchors, because the safe_regex of a StringMatcher uses
+// RE2::FullMatch, which matches the whole value. See
+// CompiledGoogleReMatcher::match in source/common/common/matchers.cc
+// of Envoy. The regex "GET" does not match "GETTER" or "GE" there.
 //
-// Cilium passes method regexes to Envoy without anchors (e.g. just
-// "GET" not "^GET$"), relying on the FullMatch semantics described
-// above. Both approaches produce identical behavior: "GE" does NOT
-// match "GET" in either system.
-//
-// We keep the anchors because they are harmless (RE2 optimizes them
-// away under FullMatch) and they make the full-match intent explicit
-// when reading the generated Envoy config. This was audited and
-// confirmed to produce identical matching behavior to Cilium's
-// unanchored method regexes.
-func buildMethodHeaderMatcher(methods []string) []headerMatcher {
-	if len(methods) == 0 {
-		return nil
+// Cilium passes each method regex to Envoy without anchors and relies
+// on the same FullMatch semantics, so both forms match the same
+// methods. The anchors stay because they show the full match to a
+// reader of the generated Envoy config.
+func buildMethodHeaderMatcher(regex string) headerMatcher {
+	return headerMatcher{
+		Name:        ":method",
+		StringMatch: &stringMatch{SafeRegex: &safeRegex{Regex: quotedString(regex)}},
 	}
-
-	hm := headerMatcher{Name: ":method"}
-	if len(methods) == 1 {
-		hm.StringMatch = &stringMatch{SafeRegex: &safeRegex{Regex: quotedString("^" + methods[0] + "$")}}
-	} else {
-		regex := "^(" + strings.Join(methods, "|") + ")$"
-		hm.StringMatch = &stringMatch{SafeRegex: &safeRegex{Regex: quotedString(regex)}}
-	}
-
-	return []headerMatcher{hm}
 }
 
 // buildHostHeaderMatcher creates an Envoy header matcher for the

@@ -50,6 +50,16 @@
         },
       },
     },
+    // The ci module pins the Envoy image that container mode runs. The envoy
+    // workflow fails when the new Envoy version builds with another release
+    // of RE2 than the one that internal/re2 ports. Renovate merges the bump
+    // itself, for the reason that the rule of the pin in envoybin/manifest.go
+    // gives, so the merge waits for the envoy-pin check.
+    {
+      matchFileNames: ["ci/main.go"],
+      matchDepNames: ["envoyproxy/envoy"],
+      platformAutomerge: false,
+    },
     // The Lima flake in lima/flake.nix holds the hash of the vendor tree of
     // the root Go module as vendorHash. Every change to a dependency in the
     // root go.mod changes the vendor tree, and the lint task fails when the

@@ -3268,13 +3268,28 @@ func TestParseConfigInvalidHeaders(t *testing.T) {
 // TestValidateHTTPRulePatterns checks the path, the method, and the
 // host of an HTTP rule. Each of them is a regular expression that must
 // compile and that must not be longer than 1000 bytes. Envoy does not
-// load a route whose regular expression does not compile. The HTTP
-// rule of each case sits in the second egress rule, so each message
-// names rule 1.
+// load a route whose regular expression does not compile in RE2. The
+// RE2 program of each of them must also fit in
+// [config.MaxRegexProgramSize], because Envoy does not load a route
+// whose program is larger. Envoy 1.40.2 reports the sizes that the
+// messages give. The HTTP rule of each case sits in the second egress
+// rule, so each message names rule 1.
 func TestValidateHTTPRulePatterns(t *testing.T) {
 	t.Parallel()
 
 	longest := strings.Repeat("a", 1000)
+
+	// The program of this pattern holds 9000 instructions that match a
+	// character. Each case adds a repetition to it. The program of the
+	// regular expression in the bootstrap then has the size of the
+	// limit or one instruction more.
+	large := strings.Repeat("a{1000}", 9)
+
+	// The compiler of RE2 allocates 698992 instructions for this path.
+	// The count includes the four instructions that the program of each
+	// path holds besides those of the path: one that fails, one that
+	// matches, and two of the loop that skips the text before a match.
+	nearBudget := strings.Repeat(`\PS{1000}`, 22) + `\PS{548}`
 
 	tests := map[string]struct {
 		err error
@@ -3359,6 +3374,137 @@ func TestValidateHTTPRulePatterns(t *testing.T) {
 		},
 		"host with anchors accepted": {
 			rule: config.HTTPRule{Host: `^api\.example\.com$`},
+		},
+		// The program of each of these patterns is larger than the
+		// Envoy default of 100 instructions.
+		"path of 150 literal characters accepted": {
+			rule: config.HTTPRule{Path: "/" + strings.Repeat("a", 150)},
+		},
+		"host with a repetition of 1000 accepted": {
+			rule: config.HTTPRule{Host: "a{1000}"},
+		},
+		"method with nested repetitions accepted": {
+			rule: config.HTTPRule{Method: "(((a{10}){10}){10})"},
+		},
+		// The bootstrap holds the path as it is. RE2 adds four
+		// instructions to its program: one that fails, one that
+		// matches, and two of the loop that skips the text before a
+		// match.
+		"path with a program of the maximum size accepted": {
+			rule: config.HTTPRule{Path: large + "a{996}"},
+		},
+		"path with a program larger than the limit rejected": {
+			rule: config.HTTPRule{Path: large + "a{997}"},
+			err:  config.ErrRegexTooLarge,
+			want: "rule 1 path (10001 > 10000)",
+		},
+		// The bootstrap holds the method between "^" and "$". RE2 drops
+		// both anchors, and a program that starts with "^" does not hold
+		// the loop that skips the text before a match.
+		"method with a program of the maximum size accepted": {
+			rule: config.HTTPRule{Method: large + "a{998}"},
+		},
+		"method with a program larger than the limit rejected": {
+			rule: config.HTTPRule{Method: large + "a{999}"},
+			err:  config.ErrRegexTooLarge,
+			want: "rule 1 method (10001 > 10000)",
+		},
+		// The bootstrap holds the host between "^(?:" and ")(:[0-9]+)?$",
+		// which take eight instructions together with the instructions
+		// that fail and match.
+		"host with a program of the maximum size accepted": {
+			rule: config.HTTPRule{Host: large + "a{992}"},
+		},
+		"host with a program larger than the limit rejected": {
+			rule: config.HTTPRule{Host: large + "a{993}"},
+			err:  config.ErrRegexTooLarge,
+			want: "rule 1 host (10001 > 10000)",
+		},
+		// The bootstrap holds the host without the anchors of the
+		// pattern, so the anchors do not count twice.
+		"host with anchors and a program of the maximum size accepted": {
+			rule: config.HTTPRule{Host: "^" + large + "a{992}$"},
+		},
+		// RE2 copies the class of each inner loop into the lists of the
+		// outer loops when it flattens the program. The pattern is 24
+		// bytes long.
+		"path with nested loops that match the empty string rejected": {
+			rule: config.HTTPRule{Path: `(?:(?s:(?:|\PS)*)*){300}`},
+			err:  config.ErrRegexTooLarge,
+			want: "rule 1 path (11404 > 10000)",
+		},
+		"path of nested loops with a program of the maximum size accepted": {
+			rule: config.HTTPRule{Path: `(?:(?s:(?:|\PS)*)*){263}aa`},
+		},
+		"path of nested loops with a program larger than the limit rejected": {
+			rule: config.HTTPRule{Path: `(?:(?s:(?:|\PS)*)*){263}aaa`},
+			err:  config.ErrRegexTooLarge,
+			want: "rule 1 path (10001 > 10000)",
+		},
+		// RE2 compiles each empty group to a no-op instruction. The
+		// compiler allocates more than 200000 instructions for each of
+		// these patterns, and RE2 removes the no-op instructions before
+		// it reports the size. The programs hold 4 and 1004 instructions.
+		"path of empty groups in a repetition accepted": {
+			rule: config.HTTPRule{Path: "(?:" + strings.Repeat("(?:)", 201) + "){1000}"},
+		},
+		"path of a literal and empty groups in a repetition accepted": {
+			rule: config.HTTPRule{Path: "(?:x" + strings.Repeat("(?:)", 199) + "){1000}"},
+		},
+		// The memory budget of RE2 holds 698996 instructions, and RE2
+		// does not compile a pattern that needs more. The compiler
+		// allocates that many instructions for the first of these
+		// patterns. The class at the end of each pattern does not match a
+		// byte in Latin-1 mode, so the program never matches and keeps
+		// one instruction.
+		"path with unreachable instructions at the memory budget of RE2 accepted": {
+			rule: config.HTTPRule{Path: nearBudget + "aaaa" + `[^\x00-\xff]`},
+		},
+		"path with unreachable instructions past the memory budget of RE2 rejected": {
+			rule: config.HTTPRule{Path: nearBudget + "aaaaa" + `[^\x00-\xff]`},
+			err:  config.ErrRegexTooLarge,
+			want: "rule 1 path: program too large for the memory budget of RE2",
+		},
+		// RE2 needs about 3.4 million instructions for this pattern.
+		"path with a program past the memory budget of RE2 rejected": {
+			rule: config.HTTPRule{Path: strings.Repeat(`\PS{1000}`, 111)},
+			err:  config.ErrRegexTooLarge,
+			want: "rule 1 path: program too large for the memory budget of RE2",
+		},
+		// In Latin-1 mode, RE2 does not accept an escape of a character
+		// greater than 0xFF.
+		"path with an escape of a character greater than 0xFF rejected": {
+			rule: config.HTTPRule{Path: `/\x{100}`},
+			err:  config.ErrPathInvalidRegex,
+			want: `rule 1 path "/\\x{100}": RE2 does not parse the regex: invalid escape sequence: \x{100`,
+		},
+		"method with an escape of a character greater than 0xFF rejected": {
+			rule: config.HTTPRule{Method: `\x{100}`},
+			err:  config.ErrMethodInvalidRegex,
+			want: `rule 1 method "\\x{100}": RE2 does not parse the regex: invalid escape sequence: \x{100`,
+		},
+		"host with a class of characters greater than 0xFF rejected": {
+			rule: config.HTTPRule{Host: `[\x{100}-\x{200}]`},
+			err:  config.ErrHostInvalidRegex,
+			want: `rule 1 host "[\\x{100}-\\x{200}]": RE2 does not parse the regex: invalid escape sequence: \x{100`,
+		},
+		"path with an escape of 0xFF accepted": {
+			rule: config.HTTPRule{Path: `/\x{FF}`},
+		},
+		// Envoy reads each byte of a pattern as one character, so this
+		// class holds the two bytes of its character. As one character,
+		// the class gives a program of 5004 instructions.
+		"path with a class of a character of two bytes rejected": {
+			rule: config.HTTPRule{Path: strings.Repeat("[\u00e9]{1000}", 5)},
+			err:  config.ErrRegexTooLarge,
+			want: "rule 1 path (10004 > 10000)",
+		},
+		// The class of the characters that are not symbols holds 16
+		// ranges of Latin-1 characters in three bytes. A pattern without
+		// a repetition with a count does not hold more instructions for
+		// each of its bytes.
+		"path of the longest sequence of the class with the most ranges accepted": {
+			rule: config.HTTPRule{Path: strings.Repeat(`\PS`, 333)},
 		},
 		"path, method, and host accepted": {
 			rule: config.HTTPRule{Path: "/v1/.*", Method: "GET|HEAD", Host: `api\.example\.com`},

@@ -671,6 +671,7 @@ func GenerateProxyEnvoyFromConfig(
 	envoySettings := cfg.EnvoyDefaults()
 
 	bs := envoy.Bootstrap{
+		LayeredRuntime: envoy.BuildLayeredRuntime(),
 		OverloadManager: envoy.OverloadManager{
 			ResourceMonitors: []envoy.NamedTyped{{
 				Name: "envoy.resource_monitors.global_downstream_max_connections",

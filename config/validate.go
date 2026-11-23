@@ -2,6 +2,7 @@ package config
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"path/filepath"
@@ -9,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"go.jacobcolvin.com/terrarium/internal/re2"
 )
 
 const maxFQDNLength = 255
@@ -28,10 +31,10 @@ const plainHTTPPort = 80
 const maxFQDNEndPortRange = 100
 
 // maxRegexLen is the maximum length in bytes of the path pattern, of
-// the method pattern, and of the host pattern of an HTTP rule. Envoy
-// compiles each pattern with RE2 and does not load a pattern whose
-// RE2 program is larger than 100. A long pattern can pass the Go
-// validation and fail in RE2.
+// the method pattern, and of the host pattern of an HTTP rule. The
+// length does not limit the RE2 program that Envoy compiles from a
+// pattern, because a repetition such as "a{1000}" is short.
+// [MaxRegexProgramSize] limits that program.
 const maxRegexLen = 1000
 
 // maxHeaderLen is the maximum length in bytes of a header name and of
@@ -1064,7 +1067,9 @@ func headerValueWhitespace(c byte) string {
 // such an entry must not be empty. The function also checks the
 // Mismatch actions of the headerMatches. Each path pattern, each
 // method pattern, and each host pattern must be a valid regular
-// expression of at most [maxRegexLen] bytes, see [validateHTTPPattern].
+// expression of at most [maxRegexLen] bytes. The RE2 program of each
+// pattern must fit in [MaxRegexProgramSize], see
+// [validateHTTPPattern].
 func validateHTTPRules(pr PortRule, ruleIdx int) error {
 	if pr.Rules == nil {
 		return nil
@@ -1160,17 +1165,21 @@ func validateHTTPRules(pr PortRule, ruleIdx int) error {
 			)
 		}
 
-		err := validateHTTPPattern(h.Path, "path", ErrPathInvalidRegex, ruleIdx)
+		// The bootstrap holds the path as it is, and it holds the
+		// method and the host inside the expressions of these methods.
+		generated := ResolvedHTTPRule{Method: h.Method, Host: h.Host}
+
+		err := validateHTTPPattern(h.Path, h.Path, "path", ErrPathInvalidRegex, ruleIdx)
 		if err != nil {
 			return err
 		}
 
-		err = validateHTTPPattern(h.Method, "method", ErrMethodInvalidRegex, ruleIdx)
+		err = validateHTTPPattern(h.Method, generated.MethodRegex(), "method", ErrMethodInvalidRegex, ruleIdx)
 		if err != nil {
 			return err
 		}
 
-		err = validateHTTPPattern(h.Host, "host", ErrHostInvalidRegex, ruleIdx)
+		err = validateHTTPPattern(h.Host, generated.HostRegex(), "host", ErrHostInvalidRegex, ruleIdx)
 		if err != nil {
 			return err
 		}
@@ -1183,9 +1192,22 @@ func validateHTTPRules(pr PortRule, ruleIdx int) error {
 // which is its path, its method, or its host. The pattern must compile
 // with [regexp.Compile], and it must not be longer than [maxRegexLen]
 // bytes. An empty pattern stands for a field that the rule does not
-// set. The error wraps invalid, and its message names the rule and the
-// field.
-func validateHTTPPattern(pattern, field string, invalid error, ruleIdx int) error {
+// set.
+//
+// The generated argument is the regular expression that the bootstrap
+// holds for the pattern. RE2 must parse it in the Latin-1 mode of
+// Envoy, and its RE2 program must fit in [MaxRegexProgramSize], see
+// [re2.ProgramSize].
+//
+// The error of a pattern that does not compile or that is too long
+// wraps invalid, and so does the error of a pattern that RE2 does not
+// parse. Its message names the rule and the field. The error of a
+// larger program wraps [ErrRegexTooLarge], and its message names the
+// rule, the field, the size, and the limit. The error of a program that
+// [re2.ProgramSize] rejects with [re2.ErrTooLarge] also wraps
+// ErrRegexTooLarge. Its message names the rule, the field, and the
+// reason of re2.ProgramSize instead of the size.
+func validateHTTPPattern(pattern, generated, field string, invalid error, ruleIdx int) error {
 	if pattern == "" {
 		return nil
 	}
@@ -1200,6 +1222,22 @@ func validateHTTPPattern(pattern, field string, invalid error, ruleIdx int) erro
 	_, err := regexp.Compile(pattern)
 	if err != nil {
 		return fmt.Errorf("%w: rule %d %s %q", invalid, ruleIdx, field, pattern)
+	}
+
+	size, err := re2.ProgramSize(generated)
+	if errors.Is(err, re2.ErrTooLarge) {
+		return fmt.Errorf("%w: rule %d %s: %w", ErrRegexTooLarge, ruleIdx, field, err)
+	}
+
+	if err != nil {
+		return fmt.Errorf("%w: rule %d %s %q: %w", invalid, ruleIdx, field, pattern, err)
+	}
+
+	if size > MaxRegexProgramSize {
+		return fmt.Errorf(
+			"%w: rule %d %s (%d > %d)",
+			ErrRegexTooLarge, ruleIdx, field, size, MaxRegexProgramSize,
+		)
 	}
 
 	return nil

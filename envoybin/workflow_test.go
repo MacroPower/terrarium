@@ -36,6 +36,8 @@ const (
 	stepCache   = "Cache the pinned Envoy build"
 	stepVerify  = "Verify the pinned Envoy build"
 	stepLoad    = "Load the proxy bootstraps with the pinned Envoy build"
+	stepCompare = "Compare the RE2 program sizes with the pinned Envoy build"
+	stepRelease = "Check the RE2 release of the pinned Envoy versions"
 	stepResult  = "Check the results of the other jobs"
 )
 
@@ -52,6 +54,12 @@ const (
 	provenanceSkipped = "${{ needs.changes.outputs.provenance == 'false' }}"
 )
 
+// releaseRuns is the condition of the release step of the envoy workflow.
+// It compares the release output of the changes job with "false", which is
+// the only value that turns the step off. A verify job therefore runs the
+// step when the changes job did not set the output.
+const releaseRuns = "${{ needs.changes.outputs.release != 'false' }}"
+
 // pinnedEnvoyDir is the directory of the runner that holds the pinned
 // build of a verify job. A directory of the runner keeps the build out of
 // the checkout.
@@ -65,6 +73,25 @@ const (
 	loadTestPath = "../cmd/terrarium/proxy_bootstrap_test.go"
 	loadTestName = "TestPinnedEnvoyLoadsProxyBootstraps"
 	loadTestEnv  = "TERRARIUM_TEST_ENVOY_DIR"
+)
+
+// The test that the compare step of the envoy workflow runs. The test is
+// in the internal/re2 package, and compareTestPath is the path of its
+// file. The path is relative to the directory of this package. The test
+// reads the variable of the load test.
+const (
+	compareTestPath = "../internal/re2/envoy_test.go"
+	compareTestName = "TestProgramSizeMatchesEnvoy"
+)
+
+// The test that the release step of the envoy workflow runs, its file,
+// and the environment variable that names the URL of the Envoy source
+// for the test. The path is relative to the directory of this package.
+const (
+	releaseTestPath   = "../internal/re2/release_test.go"
+	releaseTestName   = "TestEnvoyPinsUseRE2Release"
+	releaseTestEnv    = "TERRARIUM_TEST_ENVOY_SOURCE"
+	releaseTestSource = "https://raw.githubusercontent.com/envoyproxy/envoy"
 )
 
 // workflow holds the fields of a GitHub Actions workflow that the tests
@@ -235,6 +262,7 @@ func TestWorkflowReportsOneResult(t *testing.T) {
 	assert.Equal(t, map[string]string{
 		"verify":     "${{ steps.diff.outputs.verify }}",
 		"provenance": "${{ steps.diff.outputs.provenance }}",
+		"release":    "${{ steps.diff.outputs.release }}",
 	}, changes.Outputs)
 
 	// The diff step reads the commit before a push, so the checkout must
@@ -345,6 +373,70 @@ func TestWorkflowLoadsProxyBootstraps(t *testing.T) {
 	assert.Contains(t, string(src), "\nconst pinnedEnvoyDirEnv = \""+loadTestEnv+"\"\n")
 }
 
+// TestWorkflowComparesProgramSizes checks that each verify job of the
+// envoy workflow runs the test that compares the RE2 program sizes of
+// the internal/re2 package with the pinned Envoy build. That test uses
+// the envoy on PATH without its variable, and it skips when PATH does
+// not hold envoy. This test compares the names of the step with the
+// names in the file of the test. A step with a stale name then fails it.
+func TestWorkflowComparesProgramSizes(t *testing.T) {
+	t.Parallel()
+
+	verify := readEnvoyWorkflow(t).Jobs[jobVerify]
+
+	step := verify.step(t, stepCompare)
+
+	assert.Equal(t, "go test -count=1 -run '^"+compareTestName+"$' ./internal/re2", step.Run)
+
+	// The test installs the build into the directory of the load step, so
+	// it finds the build that the load step installed.
+	assert.Equal(t, map[string]string{loadTestEnv: pinnedEnvoyDir}, step.Env)
+
+	// The step must run a build only after the provenance checks of that
+	// build passed, and after the load step installed it.
+	names := make([]string, 0, len(verify.Steps))
+
+	for _, s := range verify.Steps {
+		names = append(names, s.Name)
+	}
+
+	assert.Less(t, slices.Index(names, stepVerify), slices.Index(names, stepCompare))
+	assert.Less(t, slices.Index(names, stepLoad), slices.Index(names, stepCompare))
+
+	src, err := os.ReadFile(filepath.FromSlash(compareTestPath))
+	require.NoError(t, err)
+
+	assert.Contains(t, string(src), "\nfunc "+compareTestName+"(t *testing.T) {\n")
+	assert.Contains(t, string(src), "\nconst pinnedEnvoyDirEnv = \""+loadTestEnv+"\"\n")
+}
+
+// TestWorkflowChecksRE2Release checks that the verify jobs of the envoy
+// workflow run the test of the RE2 release. That test compares the release
+// of RE2 that each Envoy pin builds with and the release that the
+// internal/re2 package ports. It skips without its variable, and the go
+// command passes when a pattern does not match any test. A step with a
+// stale name therefore passes and checks nothing. This test compares the
+// names of the step with the names in the file of the test.
+//
+// The test of the RE2 release reads the source of Envoy on GitHub, so an
+// outage of GitHub fails it. The step must therefore run only when the
+// release output of the changes job allows it.
+func TestWorkflowChecksRE2Release(t *testing.T) {
+	t.Parallel()
+
+	step := readEnvoyWorkflow(t).Jobs[jobVerify].step(t, stepRelease)
+
+	assert.Equal(t, "go test -count=1 -run '^"+releaseTestName+"$' ./internal/re2", step.Run)
+	assert.Equal(t, map[string]string{releaseTestEnv: releaseTestSource}, step.Env)
+	assert.Equal(t, releaseRuns, step.If)
+
+	src, err := os.ReadFile(filepath.FromSlash(releaseTestPath))
+	require.NoError(t, err)
+
+	assert.Contains(t, string(src), "\nfunc "+releaseTestName+"(t *testing.T) {\n")
+	assert.Contains(t, string(src), "\nconst envoySourceEnv = \""+releaseTestEnv+"\"\n")
+}
+
 // TestWorkflowChecksProvenanceForPinChanges checks the steps of a verify
 // job that read the provenance output of the changes job. The provenance
 // step reads documents of the publishers and of the GitHub API, so an
@@ -388,10 +480,10 @@ func TestWorkflowChecksProvenanceForPinChanges(t *testing.T) {
 	assert.NotContains(t, cache.With, "restore-keys")
 	assert.FileExists(t, "manifest.go")
 
-	// The provenance step is the only step with a condition, so every
-	// verify job runs the load step.
+	// The provenance step and the release step are the only steps with a
+	// condition, so every verify job runs the load step.
 	for _, s := range verify.Steps {
-		if s.Name != stepVerify {
+		if s.Name != stepVerify && s.Name != stepRelease {
 			assert.Empty(t, s.If, "step %q", s.Name)
 		}
 	}
@@ -412,12 +504,16 @@ func TestWorkflowChecksProvenanceForPinChanges(t *testing.T) {
 
 // TestWorkflowFindsChanges runs the diff step of the envoy workflow in a
 // repository that holds one change. The verify output of the step decides
-// whether the verify jobs run, and the provenance output decides whether
-// they run the provenance step. A change to the pin or to the code that
-// checks it must run every step. A change to the code that generates the
-// proxy bootstraps must start the verify jobs, because they load the
-// bootstraps with the pinned builds. Such a change must skip the
-// provenance step, which fails during an outage of a publisher.
+// whether the verify jobs run. The provenance output decides whether they
+// run the provenance step, and the release output decides whether they run
+// the release step. A change to the pin of envoybin or to the workflow must
+// run every step. A change to the code that checks the pin must run the
+// provenance step. A change to a pin or to the release that internal/re2
+// ports must run the release step. A change to the code that generates the
+// proxy bootstraps or to internal/re2 must start the verify jobs, because
+// they load the bootstraps and compare internal/re2 with the pinned builds.
+// Such a change must skip the provenance step and the release step, which
+// fail during an outage of a service that they read.
 func TestWorkflowFindsChanges(t *testing.T) {
 	t.Parallel()
 
@@ -434,11 +530,16 @@ func TestWorkflowFindsChanges(t *testing.T) {
 	// The outputs that the step writes for each kind of change.
 	const (
 		// wantAll starts the verify jobs with every step.
-		wantAll = "verify=true\nprovenance=true\n"
-		// wantLoad starts the verify jobs without the provenance step.
-		wantLoad = "verify=true\nprovenance=false\n"
+		wantAll = "verify=true\nprovenance=true\nrelease=true\n"
+		// wantProvenance starts the verify jobs without the release step.
+		wantProvenance = "verify=true\nprovenance=true\nrelease=false\n"
+		// wantRelease starts the verify jobs without the provenance step.
+		wantRelease = "verify=true\nprovenance=false\nrelease=true\n"
+		// wantLoad starts the verify jobs without the provenance step and
+		// without the release step.
+		wantLoad = "verify=true\nprovenance=false\nrelease=false\n"
 		// wantNone does not start the verify jobs.
-		wantNone = "verify=false\nprovenance=false\n"
+		wantNone = "verify=false\nprovenance=false\nrelease=false\n"
 	)
 
 	type changeTest struct {
@@ -474,17 +575,17 @@ func TestWorkflowFindsChanges(t *testing.T) {
 		"pull request changes the manifest tool": {
 			event:   eventPullRequest,
 			commits: [][]string{{"cmd/envoymanifest/verify.go"}},
-			want:    wantAll,
+			want:    wantProvenance,
 		},
 		"pull request changes the Go version": {
 			event:   eventPullRequest,
 			commits: [][]string{{"go.work"}},
-			want:    wantAll,
+			want:    wantProvenance,
 		},
 		"pull request changes the workspace sums": {
 			event:   eventPullRequest,
 			commits: [][]string{{"go.work.sum"}},
-			want:    wantAll,
+			want:    wantProvenance,
 		},
 		"pull request changes the workflow": {
 			event:   eventPullRequest,
@@ -515,6 +616,36 @@ func TestWorkflowFindsChanges(t *testing.T) {
 			event:   eventPullRequest,
 			commits: [][]string{{"cmd/terrarium/proxy_bootstrap_test.go"}},
 			want:    wantLoad,
+		},
+		"pull request changes the RE2 port": {
+			event:   eventPullRequest,
+			commits: [][]string{{"internal/re2/compile.go"}},
+			want:    wantLoad,
+		},
+		"pull request changes the RE2 release of the port": {
+			event:   eventPullRequest,
+			commits: [][]string{{"internal/re2/release.go"}},
+			want:    wantRelease,
+		},
+		"pull request changes the test of the RE2 release": {
+			event:   eventPullRequest,
+			commits: [][]string{{"internal/re2/release_test.go"}},
+			want:    wantRelease,
+		},
+		"pull request changes the Envoy image of container mode": {
+			event:   eventPullRequest,
+			commits: [][]string{{"ci/main.go"}},
+			want:    wantRelease,
+		},
+		"pull request changes the manifest tool and the Envoy image of container mode": {
+			event:   eventPullRequest,
+			commits: [][]string{{"cmd/envoymanifest/verify.go"}, {"ci/main.go"}},
+			want:    wantAll,
+		},
+		"pull request changes the CI module beside the Envoy image": {
+			event:   eventPullRequest,
+			commits: [][]string{{"ci/go.mod"}},
+			want:    wantNone,
 		},
 		"pull request changes the module requirements": {
 			event:   eventPullRequest,

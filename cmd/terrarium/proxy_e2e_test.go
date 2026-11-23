@@ -36,6 +36,7 @@ import (
 	"go.jacobcolvin.com/terrarium/dnstest"
 	"go.jacobcolvin.com/terrarium/envoy"
 	"go.jacobcolvin.com/terrarium/eventstore"
+	"go.jacobcolvin.com/terrarium/internal/re2"
 )
 
 // requireEnvoy skips the test when no envoy binary is on PATH.
@@ -4742,12 +4743,15 @@ func TestProxyBootstrapHTTPRuleControlCharacters(t *testing.T) {
 // open.
 //
 // Envoy does not load a route that leaves out the anchor before a
-// repetition operator, because the operator then has no operand. It
-// does not load a regex whose RE2 program is larger than 100. The RE2
-// program of the host at the size limit is 100, and a second "^" before
-// the group makes it 101. The RE2 program of the alternatives that
-// share a prefix is 63, and a "^" or a "\A" before the second
-// alternative makes it 104.
+// repetition operator, because the operator then has no operand.
+//
+// Validation rejects a host whose RE2 program holds more than
+// [config.MaxRegexProgramSize] instructions, and Envoy rejects such a
+// program too. The RE2 program of the host at the size limit holds that
+// many instructions, and a second "^" before the group adds one more.
+// RE2 shares the long prefix of two alternatives only when no anchor
+// comes before the second alternative. Without that sharing, the program
+// of the alternatives that share a long prefix is larger than the limit.
 func TestProxyBootstrapHTTPRuleHosts(t *testing.T) {
 	t.Parallel()
 	requireEnvoy(t)
@@ -4756,12 +4760,21 @@ func TestProxyBootstrapHTTPRuleHosts(t *testing.T) {
 	// the upstream certificates, and Envoy reads that file.
 	caPath, _ := e2eCerts(t, "test.example")
 
+	atLimit := `^[a-z]+` + strings.Repeat("x{1000}", 9) + `x{978}\.example\.com$`
+
+	size, err := re2.ProgramSize(config.ResolvedHTTPRule{Host: atLimit}.HostRegex())
+	require.NoError(t, err)
+	require.Equal(t, config.MaxRegexProgramSize, size)
+
+	// The prefix of each alternative compiles to 5000 instructions.
+	longPrefix := strings.Repeat("x{1000}", 5)
+
 	hosts := map[string]string{
 		"anchors at both ends":                      `^test\.example$`,
 		"repeated anchor":                           `^*test\.example`,
 		"repeated second anchor":                    `^^+test\.example`,
 		"optional anchor before a flag":             `^(?m)?test\.example`,
-		"anchor before a class at the size limit":   `^[a-z]+` + strings.Repeat("x", 78) + `\.example\.com$`,
+		"anchor before a class at the size limit":   atLimit,
 		"only an anchor":                            `$`,
 		"escaped dollar sign":                       `a\$`,
 		"escaped dollar sign and an anchor":         `a\$$`,
@@ -4784,8 +4797,10 @@ func TestProxyBootstrapHTTPRuleHosts(t *testing.T) {
 			`^payments-api-service\.staging\.internal\.example\.com`,
 		"alternatives that share a prefix after a begin text anchor": `payments-api-service\.prod\.internal\.example\.com|` +
 			`\Apayments-api-service\.staging\.internal\.example\.com`,
-		"repeated begin text anchor":                `\A*test\.example`,
-		"repeated anchor after a begin text anchor": `\A^*test\.example`,
+		"alternatives that share a long prefix":                           longPrefix + `a\.example\.com|^` + longPrefix + `b\.example\.com`,
+		"alternatives that share a long prefix after a begin text anchor": longPrefix + `a\.example\.com|\A` + longPrefix + `b\.example\.com`,
+		"repeated begin text anchor":                                      `\A*test\.example`,
+		"repeated anchor after a begin text anchor":                       `\A^*test\.example`,
 	}
 
 	for name, host := range hosts {
@@ -4804,6 +4819,159 @@ func TestProxyBootstrapHTTPRuleHosts(t *testing.T) {
 				"            - host: '"+host+"'\n")
 
 			requireEnvoyLoadsProxyBootstrap(t, cfg, caPath)
+		})
+	}
+}
+
+// TestProxyBootstrapHTTPRuleLargePatterns checks that Envoy accepts the
+// proxy bootstrap of HTTP rules whose method, path, or host compiles to
+// a large RE2 program. Envoy does not load a regular expression whose
+// program holds more than 100 instructions unless the bootstrap raises
+// that limit. The bootstrap raises it to [config.MaxRegexProgramSize],
+// and the config validation accepts each pattern whose program fits in
+// that size.
+func TestProxyBootstrapHTTPRuleLargePatterns(t *testing.T) {
+	t.Parallel()
+	requireEnvoy(t)
+
+	// The bootstrap of an HTTP rule names the CA bundle that verifies
+	// the upstream certificates, and Envoy reads that file.
+	caPath, _ := e2eCerts(t, "test.example")
+
+	// The program of this pattern holds 9000 instructions that match a
+	// character.
+	large := strings.Repeat("a{1000}", 9)
+
+	tests := map[string]struct {
+		rule config.HTTPRule
+	}{
+		"path with a repetition of 101": {
+			rule: config.HTTPRule{Path: "/a{101}"},
+		},
+		"method with a repetition of 101": {
+			rule: config.HTTPRule{Method: "/a{101}"},
+		},
+		"host with a repetition of 101": {
+			rule: config.HTTPRule{Host: "/a{101}"},
+		},
+		"path of 97 literal characters": {
+			rule: config.HTTPRule{Path: strings.Repeat("a", 97)},
+		},
+		"path of 151 literal characters": {
+			rule: config.HTTPRule{Path: "/" + strings.Repeat("a", 150)},
+		},
+		"path of literal characters before a wildcard": {
+			rule: config.HTTPRule{Path: "/" + strings.Repeat("a", 95) + "/.*"},
+		},
+		"method with a long alternative": {
+			rule: config.HTTPRule{Method: strings.Repeat("a", 95) + "|GET"},
+		},
+		"host of literal characters after a wildcard": {
+			rule: config.HTTPRule{Host: `.*\.` + strings.Repeat("a", 90)},
+		},
+		"host with a repetition of 1000": {
+			rule: config.HTTPRule{Host: "a{1000}"},
+		},
+		"path with a repetition of a class": {
+			rule: config.HTTPRule{Path: "[a-z]{1000}"},
+		},
+		"method with nested repetitions": {
+			rule: config.HTTPRule{Method: "(((a{10}){10}){10})"},
+		},
+		// The config validation computes 10000 instructions for the
+		// regular expression that the bootstrap holds for each of these
+		// patterns. It rejects a pattern with one repetition more.
+		"path with a program of the maximum size": {
+			rule: config.HTTPRule{Path: large + "a{996}"},
+		},
+		"method with a program of the maximum size": {
+			rule: config.HTTPRule{Method: large + "a{998}"},
+		},
+		"host with a program of the maximum size": {
+			rule: config.HTTPRule{Host: large + "a{992}"},
+		},
+		// RE2 copies the class of each inner loop into the lists of the
+		// outer loops when it flattens the program.
+		"path of nested loops with a program of the maximum size": {
+			rule: config.HTTPRule{Path: `(?:(?s:(?:|\PS)*)*){263}aa`},
+		},
+		"path of a Unicode class with a program of the maximum size": {
+			rule: config.HTTPRule{Path: `\pP{666}a{6}`},
+		},
+		"path of an alternation with a program of the maximum size": {
+			rule: config.HTTPRule{Path: strings.Repeat(`(.|\n){1000}`, 3) + `(.|\n){332}`},
+		},
+		"path of a character of two bytes with a program of the maximum size": {
+			rule: config.HTTPRule{Path: strings.Repeat("[\u00e9]{1000}", 4) + "[\u00e9]{998}"},
+		},
+		// RE2 compiles this path to the most instructions that its
+		// memory budget holds. The class at the end of the path does not
+		// match a byte in Latin-1 mode, so the program never matches and
+		// keeps one instruction.
+		"path at the memory budget of RE2": {
+			rule: config.HTTPRule{Path: strings.Repeat(`\PS{1000}`, 22) + `\PS{548}aaaa[^\x00-\xff]`},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			// [strconv.Quote] writes each backslash as the escape
+			// sequence of a backslash in a YAML double-quoted scalar.
+			// An empty pattern stands for a field that the rule does
+			// not set.
+			cfg := parseProxyConfig(t, "egress:\n"+
+				"  - toFQDNs:\n"+
+				"      - matchName: test.example\n"+
+				"    toPorts:\n"+
+				"      - ports:\n"+
+				"          - port: \"80\"\n"+
+				"        rules:\n"+
+				"          http:\n"+
+				"            - path: "+strconv.Quote(tt.rule.Path)+"\n"+
+				"              method: "+strconv.Quote(tt.rule.Method)+"\n"+
+				"              host: "+strconv.Quote(tt.rule.Host)+"\n")
+
+			requireEnvoyLoadsProxyBootstrap(t, cfg, caPath)
+		})
+	}
+}
+
+// TestProxyBootstrapLongWildcardPatterns checks that Envoy accepts the
+// proxy bootstrap of a wildcard domain of the maximum length on a
+// plain HTTP port. The RBAC filter of such a port holds a regular
+// expression that the generator builds from the wildcard domain. The
+// RE2 program of a long wildcard domain holds more than 100
+// instructions. Envoy does not load such a regular expression unless
+// the bootstrap raises that limit.
+func TestProxyBootstrapLongWildcardPatterns(t *testing.T) {
+	t.Parallel()
+	requireEnvoy(t)
+
+	// A label holds at most 63 characters.
+	label := strings.Repeat("a", 63)
+
+	patterns := map[string]string{
+		"wildcard labels":                          strings.Repeat("*.", 127) + "*",
+		"wildcards between letters":                strings.Repeat("*a", 127) + "*",
+		"wildcard labels at any depth":             "**." + strings.Repeat("*.", 125) + "a",
+		"wildcard label before long labels":        "*." + strings.Repeat(label+".", 3) + label[:61],
+		"wildcard at any depth before long labels": "**." + strings.Repeat(label+".", 3) + label[:60],
+	}
+
+	for name, pattern := range patterns {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := parseProxyConfig(t, "egress:\n"+
+				"  - toFQDNs:\n"+
+				"      - matchPattern: \""+pattern+"\"\n"+
+				"    toPorts:\n"+
+				"      - ports:\n"+
+				"          - port: \"80\"\n")
+
+			requireEnvoyLoadsProxyBootstrap(t, cfg, "")
 		})
 	}
 }
