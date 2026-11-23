@@ -12,6 +12,12 @@ import (
 	"strings"
 )
 
+// The operations that [assertion.Op] names.
+const (
+	opRead  = "read"
+	opWrite = "write"
+)
+
 // mainpidSentinel matches "mainpid:<unit>" tokens. Unit names follow
 // systemd's charset (alphanumerics, plus @._-).
 var mainpidSentinel = regexp.MustCompile(`mainpid:([A-Za-z0-9@._-]+)`)
@@ -131,16 +137,28 @@ func expectJailNonzero(ctx context.Context, a assertion, argv []string, failDeta
 	return result{Status: statusFail, Desc: a.Desc, Detail: failDetail(strings.TrimSpace(out))}
 }
 
-// assertJailPathDenied runs `terrarium jail -- sh -c "<op> <File>"`
-// and requires a nonzero exit.
+// assertJailPathDenied resolves each mainpid:<unit> token in
+// [assertion.File] and opens the resulting path under `terrarium jail`
+// for the operation in [assertion.Op], which is [opRead] or [opWrite].
+// Success is a nonzero exit.
+//
+// The script opens the file and does not read from it. A script that
+// reads passes the assertion where the profile allows the read and the
+// read fails for another reason. For example, each read of
+// /proc/<pid>/mem at offset 0 fails with EIO.
 func assertJailPathDenied(ctx context.Context, a assertion) result {
+	file, err := resolvePIDSentinel(ctx, a.File)
+	if err != nil {
+		return result{Status: statusFail, Desc: a.Desc, Detail: err.Error()}
+	}
+
 	var script string
 
 	switch a.Op {
-	case "read":
-		script = fmt.Sprintf("cat %q >/dev/null", a.File)
-	case "write":
-		script = fmt.Sprintf(": > %q", a.File)
+	case opRead:
+		script = fmt.Sprintf(": < %q", file)
+	case opWrite:
+		script = fmt.Sprintf(": > %q", file)
 	default:
 		return result{Status: statusFail, Desc: a.Desc, Detail: fmt.Sprintf("unknown op %q", a.Op)}
 	}

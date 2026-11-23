@@ -137,6 +137,10 @@ func jailProfileAttached(profile, desc string) assertion {
 	return assertion{Type: "jail_profile_attached", Expected: profile, Desc: desc}
 }
 
+// jailPathDenied asserts that a jailed process cannot open the file at
+// path for op, which is "read" or "write". The testrunner replaces each
+// "mainpid:<unit>" token in path with the main PID of that systemd
+// unit.
 func jailPathDenied(path, op, desc string) assertion {
 	return assertion{Type: "jail_path_denied", File: path, Op: op, Desc: desc}
 }
@@ -2006,12 +2010,13 @@ egressDeny:
 		name:   "vm-jail-confinement",
 		config: ``,
 		setup: func(ctx context.Context, d *driver) error {
-			// Pre-create /etc/shadow- and /etc/security/opasswd so the
-			// deny-read assertions see EACCES from AppArmor rather than
-			// ENOENT. Without this, a regression that loosens the rule
-			// from `shadow*` to `shadow` (or drops the opasswd deny
-			// entirely) would still pass because cat exits nonzero on a
-			// missing file.
+			// Pre-create /etc/shadow- and /etc/security/opasswd. In the
+			// read assertions on them, the shell's open of each file then
+			// fails with EACCES from AppArmor and not with ENOENT. The
+			// shell also exits nonzero when it cannot open a missing
+			// file. So without these files, the assertions pass after a
+			// regression that loosens the rule from `shadow*` to
+			// `shadow` or drops the opasswd rule.
 			_, err := d.shell(ctx, "sudo", "sh", "-c",
 				"mkdir -p /etc/security && touch /etc/shadow- /etc/security/opasswd")
 			if err != nil {
