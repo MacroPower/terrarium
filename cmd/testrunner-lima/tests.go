@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -44,11 +45,25 @@ func l7Denied(url, method, desc string) assertion {
 
 //nolint:unparam // parameterized for consistency with other assertion builders.
 func l7BodyWithHeader(url, method, header, body, desc string) assertion {
-	return assertion{Type: "l7_body_with_header", URL: url, Method: method, Header: header, Body: body, Desc: desc}
+	return l7BodyWithHeaders(url, method, []string{header}, body, desc)
+}
+
+// l7BodyWithHeaders builds the assertion of [l7BodyWithHeader] for a
+// request that holds one header field for each entry of headers, in
+// order.
+func l7BodyWithHeaders(url, method string, headers []string, body, desc string) assertion {
+	return assertion{Type: "l7_body_with_header", URL: url, Method: method, Headers: headers, Body: body, Desc: desc}
 }
 
 func l7DeniedWithHeader(url, method, header, desc string) assertion {
-	return assertion{Type: "l7_denied_with_header", URL: url, Method: method, Header: header, Desc: desc}
+	return l7DeniedWithHeaders(url, method, []string{header}, desc)
+}
+
+// l7DeniedWithHeaders builds the assertion of [l7DeniedWithHeader] for a
+// request that holds one header field for each entry of headers, in
+// order.
+func l7DeniedWithHeaders(url, method string, headers []string, desc string) assertion {
+	return assertion{Type: "l7_denied_with_header", URL: url, Method: method, Headers: headers, Desc: desc}
 }
 
 //nolint:unparam // parameterized for consistency with other assertion builders.
@@ -203,6 +218,53 @@ const fqdnPort443Config = `egress:
           - port: "443"
             protocol: TCP
 `
+
+// repeatedHeaderAssertions returns the assertions of the
+// vm-l7-http-header-repeated case for the requests to base, such as
+// "https://target-l7:443". Each description names base.
+//
+// Envoy compares a headerMatches value with every value of a header
+// that a request sends two times. It joins the values with a comma in
+// the order of the request, as Cilium does. So the value "one" does not
+// match a request that sends "one" and "other". The value "one,two"
+// matches only a request that sends "one" before "two". A REPLACE rule
+// replaces both fields of a mismatch with one field that holds "one".
+// The upstream echoes the value that it receives in the response body,
+// and each allowed request checks the whole value.
+func repeatedHeaderAssertions(base string) []assertion {
+	desc := func(text string) string {
+		return "l7-header-repeated: " + base + ": " + text
+	}
+
+	// The upstream answers "TOKEN=$http_x_token\n". In nginx 1.23.0 and
+	// later, that variable joins the fields of a repeated header with
+	// ", ". Each allowed assertion names the whole body with its
+	// trailing newline, so it pins the complete value that reaches the
+	// upstream. A forwarded "one" and "other" give "TOKEN=one, other\n",
+	// which does not contain "TOKEN=one\n".
+	allowed := func(path string, headers []string, body, text string) assertion {
+		return l7BodyWithHeaders(base+path, "GET", headers, body, desc(text))
+	}
+
+	denied := func(path string, headers []string, text string) assertion {
+		return l7DeniedWithHeaders(base+path, "GET", headers, desc(text))
+	}
+
+	const (
+		one   = "X-Token: one"
+		two   = "X-Token: two"
+		other = "X-Token: other"
+	)
+
+	return []assertion{
+		allowed("/one/x", []string{one}, "TOKEN=one\n", "one allowed on value one"),
+		denied("/one/x", []string{one, other}, "one then other denied on value one"),
+		denied("/one/x", []string{other, one}, "other then one denied on value one"),
+		allowed("/list/x", []string{one, two}, "TOKEN=one, two\n", "one then two allowed on value one,two"),
+		denied("/list/x", []string{two, one}, "two then one denied on value one,two"),
+		allowed("/replace/x", []string{other, one}, "TOKEN=one\n", "other then one replaced with one"),
+	}
+}
 
 // vmTests defines all Lima VM e2e test cases run by the
 // testrunner-lima command. Tests cover deny-all, FQDN exact/wildcard,
@@ -550,6 +612,41 @@ egress:
 			),
 			l7Denied("https://target-l7:443/", "GET", "l7-header-value: request without X-Token denied"),
 		},
+	},
+	{
+		name: "vm-l7-http-header-repeated",
+		config: `egress:
+  - toFQDNs:
+      - matchName: "target-l7"
+    toPorts:
+      - ports:
+          - port: "80"
+            protocol: TCP
+          - port: "443"
+            protocol: TCP
+        rules:
+          http:
+            - path: "/one/.*"
+              headerMatches:
+                - name: "X-Token"
+                  value: "one"
+            - path: "/list/.*"
+              headerMatches:
+                - name: "X-Token"
+                  value: "one,two"
+            - path: "/replace/.*"
+              headerMatches:
+                - name: "X-Token"
+                  value: "one"
+                  mismatch: REPLACE
+`,
+		services: []serviceSpec{
+			nginxService("target-l7", headerEchoNginxConf),
+		},
+		assertions: slices.Concat(
+			repeatedHeaderAssertions("http://target-l7:80"),
+			repeatedHeaderAssertions("https://target-l7:443"),
+		),
 	},
 	{
 		name: "vm-l7-http-combined",

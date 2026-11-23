@@ -12,7 +12,6 @@ type Assertion struct {
 	Type     string   `json:"type"`
 	URL      string   `json:"url,omitempty"`
 	Method   string   `json:"method,omitempty"`
-	Header   string   `json:"header,omitempty"`
 	Body     string   `json:"body,omitempty"`
 	Host     string   `json:"host,omitempty"`
 	Addr     string   `json:"addr,omitempty"`
@@ -26,7 +25,12 @@ type Assertion struct {
 	Cmd      string   `json:"cmd,omitempty"`
 	Op       string   `json:"op,omitempty"`
 	Args     []string `json:"args,omitempty"`
-	Port     int      `json:"port,omitempty"`
+	// Headers holds the header fields of the request, each in the form
+	// "Name: value". The request holds one field for each entry, in
+	// order, so two entries with one name send that header two times.
+	// A Host entry sets the host of the request instead.
+	Headers []string `json:"headers,omitempty"`
+	Port    int      `json:"port,omitempty"`
 }
 
 // Result captures the outcome of a single [Assertion] execution.

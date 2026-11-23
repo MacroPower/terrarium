@@ -229,7 +229,6 @@ type assertion struct {
 	Type     string `json:"type"`
 	URL      string `json:"url,omitempty"`
 	Method   string `json:"method,omitempty"`
-	Header   string `json:"header,omitempty"`
 	Body     string `json:"body,omitempty"`
 	Host     string `json:"host,omitempty"`
 	Port     int    `json:"port,omitempty"`
@@ -240,6 +239,10 @@ type assertion struct {
 	Domain   string `json:"domain,omitempty"`
 	UID      string `json:"uid,omitempty"`
 	Desc     string `json:"desc"`
+	// Headers holds the header fields of the request, each in the form
+	// "Name: value". Two entries with one name send that header two
+	// times.
+	Headers []string `json:"headers,omitempty"`
 }
 
 func httpAllowed(url, desc string) assertion {
@@ -263,11 +266,25 @@ func l7Denied(url, method, desc string) assertion {
 }
 
 func l7BodyWithHeader(url, method, header, body, desc string) assertion {
-	return assertion{Type: "l7_body_with_header", URL: url, Method: method, Header: header, Body: body, Desc: desc}
+	return l7BodyWithHeaders(url, method, []string{header}, body, desc)
+}
+
+// l7BodyWithHeaders builds the assertion of [l7BodyWithHeader] for a
+// request that holds one header field for each entry of headers, in
+// order.
+func l7BodyWithHeaders(url, method string, headers []string, body, desc string) assertion {
+	return assertion{Type: "l7_body_with_header", URL: url, Method: method, Headers: headers, Body: body, Desc: desc}
 }
 
 func l7DeniedWithHeader(url, method, header, desc string) assertion {
-	return assertion{Type: "l7_denied_with_header", URL: url, Method: method, Header: header, Desc: desc}
+	return l7DeniedWithHeaders(url, method, []string{header}, desc)
+}
+
+// l7DeniedWithHeaders builds the assertion of [l7DeniedWithHeader] for a
+// request that holds one header field for each entry of headers, in
+// order.
+func l7DeniedWithHeaders(url, method string, headers []string, desc string) assertion {
+	return assertion{Type: "l7_denied_with_header", URL: url, Method: method, Headers: headers, Desc: desc}
 }
 
 func httpsPassthrough(url, body, desc string) assertion {

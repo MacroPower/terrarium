@@ -187,6 +187,39 @@ func newRequest(ctx context.Context, method, url string) (*http.Request, error) 
 	return http.NewRequestWithContext(ctx, method, url, http.NoBody)
 }
 
+// newHeaderRequest creates an [*http.Request] as [newRequest] does and
+// adds one header field for each entry of headers, in order. Each entry
+// has the form "Name: value". Two entries with one name therefore send
+// that header two times. A Host entry sets the host of the request
+// instead. It returns an error for an entry in another form.
+func newHeaderRequest(ctx context.Context, method, url string, headers []string) (*http.Request, error) {
+	req, err := newRequest(ctx, method, url)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, header := range headers {
+		name, value, ok := strings.Cut(header, ": ")
+		if !ok {
+			return nil, fmt.Errorf("header %q is not in the form \"Name: value\"", header)
+		}
+
+		// The HTTP/2 transport takes the :authority pseudo-header
+		// from req.Host and ignores a Host entry of req.Header.
+		// The HTTP/1.1 transport also writes the Host field from
+		// req.Host.
+		if strings.EqualFold(name, "Host") {
+			req.Host = value
+
+			continue
+		}
+
+		req.Header.Add(name, value)
+	}
+
+	return req, nil
+}
+
 // dialUDP dials a UDP address with the given timeout.
 func dialUDP(ctx context.Context, addr string, timeout time.Duration) (net.Conn, error) {
 	dialer := net.Dialer{Timeout: timeout}
@@ -439,8 +472,9 @@ func assertL7Denied(ctx context.Context, a assertion) result {
 	}
 }
 
-// assertL7BodyWithHeader verifies that an HTTP request with a custom
-// header returns 2xx and optionally contains the expected body substring.
+// assertL7BodyWithHeader verifies that an HTTP request with the header
+// fields of [assertion.Headers] returns 2xx and optionally contains the
+// expected body substring.
 func assertL7BodyWithHeader(ctx context.Context, a assertion) result {
 	method := a.Method
 	if method == "" {
@@ -448,20 +482,9 @@ func assertL7BodyWithHeader(ctx context.Context, a assertion) result {
 	}
 
 	return withRetries(ctx, a.Desc, func() result {
-		req, err := newRequest(ctx, method, a.URL)
+		req, err := newHeaderRequest(ctx, method, a.URL, a.Headers)
 		if err != nil {
 			return result{Status: statusFail, Desc: a.Desc, Detail: fmt.Sprintf("building request: %v", err)}
-		}
-
-		if a.Header != "" {
-			parts := strings.SplitN(a.Header, ": ", 2)
-			if len(parts) == 2 {
-				if strings.EqualFold(parts[0], "Host") {
-					req.Host = parts[1]
-				} else {
-					req.Header.Set(parts[0], parts[1])
-				}
-			}
 		}
 
 		resp, err := httpClient().Do(req)
@@ -501,33 +524,17 @@ func assertL7BodyWithHeader(ctx context.Context, a assertion) result {
 	})
 }
 
-// assertL7DeniedWithHeader verifies that an HTTP request with a custom
-// header is rejected with HTTP 403 or 404.
+// assertL7DeniedWithHeader verifies that an HTTP request with the
+// header fields of [assertion.Headers] is rejected with HTTP 403 or 404.
 func assertL7DeniedWithHeader(ctx context.Context, a assertion) result {
 	method := a.Method
 	if method == "" {
 		method = http.MethodGet
 	}
 
-	req, err := newRequest(ctx, method, a.URL)
+	req, err := newHeaderRequest(ctx, method, a.URL, a.Headers)
 	if err != nil {
 		return result{Status: statusFail, Desc: a.Desc, Detail: fmt.Sprintf("building request: %v", err)}
-	}
-
-	if a.Header != "" {
-		parts := strings.SplitN(a.Header, ": ", 2)
-		if len(parts) == 2 {
-			// In HTTP/2, the :authority pseudo-header is derived from
-			// req.Host, not from req.Header["Host"]. Setting the Host
-			// header via req.Header.Set would be ignored by the h2
-			// transport. Use req.Host so the value is sent correctly
-			// in both HTTP/1.1 and HTTP/2.
-			if strings.EqualFold(parts[0], "Host") {
-				req.Host = parts[1]
-			} else {
-				req.Header.Set(parts[0], parts[1])
-			}
-		}
 	}
 
 	resp, err := httpClient().Do(req)

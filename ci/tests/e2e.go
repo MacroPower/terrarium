@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"dagger/tests/internal/dagger"
 
@@ -79,6 +80,7 @@ var e2eTestFuncs = []struct {
 	{"l7-http-host", (*Tests).TestEgressL7HttpHost},
 	{"l7-http-header-presence", (*Tests).TestEgressL7HttpHeaderPresence},
 	{"l7-http-header-value", (*Tests).TestEgressL7HttpHeaderValue},
+	{"l7-http-header-repeated", (*Tests).TestEgressL7HttpHeaderRepeated},
 	{"l7-http-combined", (*Tests).TestEgressL7HttpCombined},
 	{"l7-http-or-semantics", (*Tests).TestEgressL7HttpOrSemantics},
 	{"l7-http-plain", (*Tests).TestEgressL7HttpPlain},
@@ -507,6 +509,90 @@ func (m *Tests) TestEgressL7HttpHeaderValue(ctx context.Context) error {
 			l7Denied("https://target-l7:443/", "GET", "l7-header-value: request without X-Token denied"),
 		),
 	).run(ctx)
+}
+
+// TestEgressL7HttpHeaderRepeated verifies that Envoy compares a headerMatches
+// value with every value of a header that a request sends two times. Envoy
+// joins the values with a comma in the order of the request, as Cilium does.
+// So the value "one" does not match a request that sends "one" and "other".
+// The value "one,two" matches only a request that sends "one" before "two".
+// A REPLACE rule replaces both fields of a mismatch with one field that holds
+// "one". The upstream echoes the value that it receives in the response body,
+// and each allowed request checks the whole value. The assertions run on port
+// 80 against the plain HTTP listener and on port 443 against the MITM filter
+// chain.
+//
+//	dagger call -m ci/tests test-egress-l7-http-header-repeated
+func (m *Tests) TestEgressL7HttpHeaderRepeated(ctx context.Context) error {
+	return newTestCase("l7-http-header-repeated", `egress:
+  - toFQDNs:
+      - matchName: "target-l7"
+    toPorts:
+      - ports:
+          - port: "80"
+            protocol: TCP
+          - port: "443"
+            protocol: TCP
+        rules:
+          http:
+            - path: "/one/.*"
+              headerMatches:
+                - name: "X-Token"
+                  value: "one"
+            - path: "/list/.*"
+              headerMatches:
+                - name: "X-Token"
+                  value: "one,two"
+            - path: "/replace/.*"
+              headerMatches:
+                - name: "X-Token"
+                  value: "one"
+                  mismatch: REPLACE
+`,
+		targetService("target-l7", headerEchoNginxConf),
+		withAssertions(slices.Concat(
+			repeatedHeaderAssertions("http://target-l7:80"),
+			repeatedHeaderAssertions("https://target-l7:443"),
+		)...),
+	).run(ctx)
+}
+
+// repeatedHeaderAssertions returns the assertions of
+// [Tests.TestEgressL7HttpHeaderRepeated] for the requests to base, such
+// as "https://target-l7:443". Each description names base.
+func repeatedHeaderAssertions(base string) []assertion {
+	desc := func(text string) string {
+		return "l7-header-repeated: " + base + ": " + text
+	}
+
+	// The upstream answers "TOKEN=$http_x_token\n". In nginx 1.23.0 and
+	// later, that variable joins the fields of a repeated header with
+	// ", ". Each allowed assertion names the whole body with its
+	// trailing newline, so it pins the complete value that reaches the
+	// upstream. A forwarded "one" and "other" give "TOKEN=one, other\n",
+	// which does not contain "TOKEN=one\n".
+	allowed := func(path string, headers []string, body, text string) assertion {
+		return l7BodyWithHeaders(base+path, "GET", headers, body, desc(text))
+	}
+
+	denied := func(path string, headers []string, text string) assertion {
+		return l7DeniedWithHeaders(base+path, "GET", headers, desc(text))
+	}
+
+	const (
+		one   = "X-Token: one"
+		two   = "X-Token: two"
+		other = "X-Token: other"
+	)
+
+	return []assertion{
+		allowed("/one/x", []string{one}, "TOKEN=one\n", "one allowed on value one"),
+		denied("/one/x", []string{one, other}, "one then other denied on value one"),
+		denied("/one/x", []string{other, one}, "other then one denied on value one"),
+		allowed("/list/x", []string{one, two}, "TOKEN=one, two\n", "one then two allowed on value one,two"),
+		denied("/list/x", []string{two, one}, "two then one denied on value one,two"),
+		allowed("/replace/x", []string{other, one}, "TOKEN=one\n", "other then one replaced with one"),
+	}
 }
 
 // TestEgressL7HttpCombined verifies AND semantics for multiple L7 constraints

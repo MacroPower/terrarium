@@ -2,9 +2,15 @@ package main
 
 import (
 	"errors"
+	"io"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strconv"
+	"strings"
+	"sync"
 	"syscall"
 	"testing"
 
@@ -351,6 +357,241 @@ func TestAssertTCPRefused(t *testing.T) {
 			if tc.detail != "" {
 				assert.Contains(t, got.Detail, tc.detail)
 			}
+		})
+	}
+}
+
+// headerRequest holds the fields of one request that a server of
+// [startHeaderServer] received.
+type headerRequest struct {
+	host   string
+	tokens []string
+}
+
+// headerRecorder holds the requests that a server of
+// [startHeaderServer] received, in order.
+type headerRecorder struct {
+	reqs []headerRequest
+	mu   sync.Mutex
+}
+
+// add appends req to the requests of r.
+func (r *headerRecorder) add(req headerRequest) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.reqs = append(r.reqs, req)
+}
+
+// requests returns a copy of the requests of r.
+func (r *headerRecorder) requests() []headerRequest {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return slices.Clone(r.reqs)
+}
+
+// startHeaderServer starts an HTTP server on a loopback port. The
+// server answers each request with status and with a body that holds
+// "TOKEN=" and the X-Token fields of the request, joined with a comma.
+// It returns the URL of the server and the [headerRecorder] that holds
+// each request that the server received.
+func startHeaderServer(t *testing.T, status int) (string, *headerRecorder) {
+	t.Helper()
+
+	rec := &headerRecorder{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tokens := r.Header.Values("X-Token")
+		rec.add(headerRequest{host: r.Host, tokens: tokens})
+
+		w.WriteHeader(status)
+
+		_, err := io.WriteString(w, "TOKEN="+strings.Join(tokens, ","))
+		assert.NoError(t, err)
+	}))
+	t.Cleanup(srv.Close)
+
+	return srv.URL, rec
+}
+
+func TestAssertL7BodyWithHeader(t *testing.T) {
+	t.Parallel()
+
+	tcs := map[string]struct {
+		headers []string
+		body    string
+		// The host that the server must receive. The server must
+		// receive its own address when it is empty.
+		wantHost string
+		// The X-Token fields that the server must receive, in order.
+		wantTokens []string
+	}{
+		"no header": {
+			body: "TOKEN=",
+		},
+		"one field": {
+			headers:    []string{"X-Token: one"},
+			body:       "TOKEN=one",
+			wantTokens: []string{"one"},
+		},
+		"two fields with one name": {
+			headers:    []string{"X-Token: one", "X-Token: two"},
+			body:       "TOKEN=one,two",
+			wantTokens: []string{"one", "two"},
+		},
+		"two fields with one name in the other order": {
+			headers:    []string{"X-Token: two", "X-Token: one"},
+			body:       "TOKEN=two,one",
+			wantTokens: []string{"two", "one"},
+		},
+		"value that holds the separator": {
+			headers:    []string{"X-Token: a: b"},
+			wantTokens: []string{"a: b"},
+		},
+		"host entry beside a field": {
+			headers:    []string{"Host: other.example", "X-Token: one"},
+			wantHost:   "other.example",
+			wantTokens: []string{"one"},
+		},
+	}
+
+	for name, tc := range tcs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			url, rec := startHeaderServer(t, http.StatusOK)
+
+			got := runAssertion(t.Context(), assertion{
+				Type:    "l7_body_with_header",
+				URL:     url,
+				Headers: tc.headers,
+				Body:    tc.body,
+				Desc:    name,
+			})
+
+			assert.Equal(t, statusPass, got.Status, got.Detail)
+			assert.Equal(t, name, got.Desc)
+
+			wantHost := tc.wantHost
+			if wantHost == "" {
+				wantHost = strings.TrimPrefix(url, "http://")
+			}
+
+			reqs := rec.requests()
+			require.Len(t, reqs, 1)
+			assert.Equal(t, wantHost, reqs[0].host)
+			assert.Equal(t, tc.wantTokens, reqs[0].tokens)
+		})
+	}
+}
+
+func TestAssertL7DeniedWithHeader(t *testing.T) {
+	t.Parallel()
+
+	tcs := map[string]struct {
+		headers []string
+		want    string
+		// Text that the detail of the result must hold. Each failure
+		// case names the text of the branch under test, so the case
+		// fails when another branch fails the request.
+		detail string
+		// The host that the server must receive. The server must
+		// receive its own address when it is empty.
+		wantHost string
+		// The X-Token fields that the server must receive, in order.
+		wantTokens []string
+		status     int
+		// The server must not receive a request when noRequest is true.
+		noRequest bool
+	}{
+		"forbidden request with two fields with one name": {
+			status:     http.StatusForbidden,
+			headers:    []string{"X-Token: one", "X-Token: other"},
+			want:       statusPass,
+			wantTokens: []string{"one", "other"},
+		},
+		"request with a host entry that finds no route": {
+			status:   http.StatusNotFound,
+			headers:  []string{"Host: other.example"},
+			want:     statusPass,
+			wantHost: "other.example",
+		},
+		"allowed request": {
+			status:     http.StatusOK,
+			headers:    []string{"X-Token: one"},
+			want:       statusFail,
+			detail:     "expected HTTP 403 or 404, got HTTP 200",
+			wantTokens: []string{"one"},
+		},
+		"entry without a space after the colon": {
+			status:    http.StatusForbidden,
+			headers:   []string{"X-Token: one", "X-Token:other"},
+			want:      statusFail,
+			detail:    `building request: header "X-Token:other" is not in the form "Name: value"`,
+			noRequest: true,
+		},
+	}
+
+	for name, tc := range tcs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			url, rec := startHeaderServer(t, tc.status)
+
+			got := runAssertion(t.Context(), assertion{
+				Type:    "l7_denied_with_header",
+				URL:     url,
+				Headers: tc.headers,
+				Desc:    name,
+			})
+
+			assert.Equal(t, tc.want, got.Status, got.Detail)
+			assert.Equal(t, name, got.Desc)
+
+			if tc.detail != "" {
+				assert.Contains(t, got.Detail, tc.detail)
+			}
+
+			reqs := rec.requests()
+
+			if tc.noRequest {
+				assert.Empty(t, reqs)
+
+				return
+			}
+
+			wantHost := tc.wantHost
+			if wantHost == "" {
+				wantHost = strings.TrimPrefix(url, "http://")
+			}
+
+			require.Len(t, reqs, 1)
+			assert.Equal(t, wantHost, reqs[0].host)
+			assert.Equal(t, tc.wantTokens, reqs[0].tokens)
+		})
+	}
+}
+
+func TestNewHeaderRequestFormat(t *testing.T) {
+	t.Parallel()
+
+	tcs := map[string]struct {
+		header string
+	}{
+		"empty entry":                           {header: ""},
+		"name without a value":                  {header: "X-Token"},
+		"entry without a space after the colon": {header: "X-Token:one"},
+	}
+
+	for name, tc := range tcs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			headers := []string{"X-Token: one", tc.header}
+
+			_, err := newHeaderRequest(t.Context(), http.MethodGet, "http://127.0.0.1/", headers)
+			require.ErrorContains(t, err, "header "+strconv.Quote(tc.header)+` is not in the form "Name: value"`)
 		})
 	}
 }
