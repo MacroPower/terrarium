@@ -146,3 +146,52 @@ func TestAssertJailPathDenied(t *testing.T) {
 		})
 	}
 }
+
+func TestUnixConnectDenied(t *testing.T) {
+	t.Parallel()
+
+	tcs := map[string]struct {
+		out  string
+		path string
+		want string
+	}{
+		"permission error without the descriptor": {
+			out: `2026/11/23 06:19:36 socat[1369] E connect(, AF=1 "/run/systemd/private", 22): Permission denied` +
+				"\n",
+			path: "/run/systemd/private",
+			want: `E connect(, AF=1 "/run/systemd/private", 22): Permission denied`,
+		},
+		"permission error with the descriptor": {
+			out: `2026/11/23 06:19:36 socat[1384] E connect(5, AF=1 "/run/dbus/system_bus_socket", 29): ` +
+				"Permission denied\n",
+			path: "/run/dbus/system_bus_socket",
+			want: `E connect(5, AF=1 "/run/dbus/system_bus_socket", 29): Permission denied`,
+		},
+		"no listener": {
+			out: `2026/11/23 06:19:36 socat[1369] E connect(, AF=1 "/run/systemd/private", 22): Connection refused` +
+				"\n",
+			path: "/run/systemd/private",
+		},
+		"permission error for another path": {
+			out: `2026/11/23 06:19:36 socat[1369] E connect(, AF=1 "/run/systemd/private.sock", 27): ` +
+				"Permission denied\n",
+			path: "/run/systemd/private",
+		},
+		"path with a pattern character": {
+			out: `2026/11/23 06:19:36 socat[1369] E connect(, AF=1 "/run/systemd/private", 22): Permission denied` +
+				"\n",
+			path: "/run/systemd/priv.te",
+		},
+		"connect succeeds": {
+			path: "/run/systemd/private",
+		},
+	}
+
+	for name, tc := range tcs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tc.want, unixConnectDenied(tc.out, tc.path))
+		})
+	}
+}

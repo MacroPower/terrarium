@@ -1721,9 +1721,15 @@ either order: init needs `CAP_NET_ADMIN` (not granted by the profile) to
 spawn Envoy, and a post-drop process cannot transition into a new profile
 without `CAP_MAC_ADMIN`.
 
-Requirements: AppArmor enabled in the kernel, the `terrarium.workload`
-profile loaded, and `lockdown=integrity` on the kernel command line
-(lockdown backstops the `/dev/mem` and module-load denies). On NixOS:
+Workloads cannot connect to the private socket of systemd or to the system
+D-Bus socket. So they cannot stop `terrarium.service` or start a unit that
+runs outside the profile. [Unix sockets](#unix-sockets) describes the rules
+for every other unix socket.
+
+Requirements: Linux 6.17 or later with AppArmor enabled, the AppArmor tools
+at version 5.0 or later, and the `terrarium.workload` profile loaded. The
+kernel command line must also hold `lockdown=integrity`, because lockdown
+backstops the `/dev/mem` and module-load denies. On NixOS:
 
 ```nix
 security.apparmor = {
@@ -1737,6 +1743,65 @@ An example profile ships at `lima/terrarium-workload.profile`. Because
 `lockdown=integrity` is a boot parameter, activating it requires a fresh
 boot with the new kernel command line -- `nixos-rebuild switch` alone
 does not reload it.
+
+#### Unix sockets
+
+The `terrarium.workload` profile limits the unix sockets that a workload
+reaches, because a root process can leave the profile through the socket of a
+host service. Through the private socket of systemd or the system D-Bus
+socket, a root process can stop `terrarium.service` or start a unit that runs
+outside the profile. The following table lists what the profile decides for
+each socket.
+
+| Socket                                                                         | Workload                                                 |
+| ------------------------------------------------------------------------------ | -------------------------------------------------------- |
+| `/run/systemd/private`, `/run/systemd/notify`, `/run/dbus/system_bus_socket`   | Cannot connect or send, and the call fails with `EACCES` |
+| `/dev/log`, and `dev-log`, `socket`, and `stdout` in `/run/systemd/journal`    | Can connect and send, so the workload can write its logs |
+| `/run/uuidd/request`                                                           | Can connect and send, so libuuid can ask uuidd for UUIDs |
+| Sockets that the user of the workload owns in an eCryptfs `.Private` directory | Can connect and send                                     |
+| Every other socket path, such as `/run/systemd/journal/io.systemd.journal`     | Cannot connect or send, and the call fails with `EACCES` |
+| Abstract sockets and unnamed sockets                                           | Can connect and send only to processes under the profile |
+
+AppArmor checks a connect or a send to a socket path against the file rules of
+the profile, and each needs `w` on the path. The rules of the profile itself do
+not grant `w` on a socket path. `abstractions/base` grants `w` on the syslog
+socket, on the `dev-log`, `socket`, and `stdout` sockets of the journal, and on
+the request socket of uuidd. It also grants `w` on each file that the user of
+the workload owns in the `.Private` directories that eCryptfs uses under
+`/root` and `/home`. To let the workload reach another socket, add a file rule
+that grants `w` on its path.
+
+No other rule grants `w` on a socket path. So the workload cannot reach the
+socket of another host service, such as nscd, the Nix daemon, or containerd.
+Without nscd, glibc looks up each user, group, and host name inside the process
+of the workload.
+
+An abstract or unnamed socket does not have a path, so the `unix` rules of the
+profile decide it. The workload can create a socket pair, and it can listen on
+an abstract socket for the other processes under the profile. It cannot
+connect or send to an abstract socket of a host process. Processes outside the
+profile cannot connect to an abstract socket of the workload.
+
+AppArmor does not check reads and writes on a connected stream socket that the
+workload inherits from an unconfined process. Such a socket stays usable, for
+example the journal stream that systemd connects to the output of a unit.
+Datagram sockets do not get that exception. AppArmor checks each send on a
+datagram socket by the rules of the table, also when the workload inherited the
+socket. So a send on an inherited datagram socket fails with `EACCES` when an
+unconfined process holds the other end of the socket pair. The send also fails
+when the unconfined process connected the socket to a path that no rule grants
+`w` on.
+
+The kernel checks unix sockets only for a profile of the AppArmor 5.0 ABI, so
+the profile declares `abi <abi/5.0>`. A host that does not meet the
+requirements behaves as follows:
+
+- **AppArmor before 5.0.** The tools do not ship the ABI file, so
+  `apparmor_parser` does not load the profile. `terrarium jail` then refuses
+  to start a workload.
+- **Linux before 6.17.** The kernel loads the profile but does not check unix
+  sockets. Root workloads can then connect to every socket of the table, such
+  as the sockets of systemd and D-Bus.
 
 #### Link-layer sockets
 

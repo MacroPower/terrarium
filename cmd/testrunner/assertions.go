@@ -135,6 +135,8 @@ func runAssertion(ctx context.Context, a assertion) result {
 		return assertJailSignalDenied(ctx, a)
 	case "jail_nft_denied":
 		return assertJailNftDenied(ctx, a)
+	case "jail_unix_connect_denied":
+		return assertJailUnixConnectDenied(ctx, a)
 	case "jail_exec_denied":
 		return assertJailExecDenied(ctx, a)
 	case "jail_exec_allowed":

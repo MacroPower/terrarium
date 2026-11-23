@@ -1,4 +1,10 @@
-abi <abi/3.0>,
+# The 5.0 ABI lets AppArmor mediate unix sockets, user namespaces,
+# io_uring, and POSIX message queues. The rules on the systemd and D-Bus
+# sockets in this profile depend on the mediation of unix sockets, which
+# Linux 6.17 and later enforce. AppArmor 5.0 and later ship the ABI.
+# apparmor_parser does not load this profile without the ABI file, and
+# `terrarium jail` does not start a workload without the profile.
+abi <abi/5.0>,
 
 include <tunables/global>
 
@@ -103,7 +109,14 @@ profile terrarium.workload flags=(attach_disconnected,mediate_deleted) {
   deny /nix/store/** wl,
   deny /boot/** wl,
 
-  # --- Systemd / dbus escape hatches.
+  # --- Systemd / dbus escape hatches. Through the private socket of
+  # systemd or the system D-Bus socket, a root process can stop
+  # terrarium.service or start a transient unit that runs outside this
+  # profile. AppArmor checks a connect to a socket path against the file
+  # rules, and the connect needs `w` on the path. The deny rules on the
+  # sockets keep the connect failing with EACCES when another rule
+  # grants `w` on the path. On a kernel before Linux 6.17, AppArmor does
+  # not check the connect, and a root workload reaches both services.
   deny /etc/systemd/system/** wl,
   deny /run/systemd/system/** wl,
   deny /run/systemd/private rw,
@@ -203,4 +216,42 @@ profile terrarium.workload flags=(attach_disconnected,mediate_deleted) {
   signal (receive),
   ptrace (trace,tracedby) peer=terrarium.workload,
   ptrace (read,readby)   peer=terrarium.workload,
+
+  # --- Unix sockets. A socket that has a path follows the file rules. A
+  # connect or a send to the path needs `w` on it, and a bind creates
+  # the path. abstractions/base grants `w` on the syslog socket, on the
+  # dev-log, socket, and stdout sockets of the journal, and on the
+  # request socket of uuidd. So a workload can write its logs and ask
+  # uuidd for UUIDs. abstractions/base also grants `w` on the files that
+  # the user of the workload owns in the .Private directories of
+  # eCryptfs.
+  #
+  # An unnamed or abstract socket does not have a path, so unix rules
+  # decide it. abstractions/base lets the workload create unix sockets,
+  # exchange data with a peer under this profile, and receive data from
+  # an unconfined peer. The rule here adds bind and listen. Together,
+  # these rules allow socketpair(2) and a server on an abstract socket
+  # for the other processes of the workload.
+  #
+  # No rule allows a connect, a send, or an accept for a peer outside
+  # this profile. So the workload cannot connect to an abstract socket
+  # of a host daemon, and a process outside the profile cannot connect
+  # to an abstract socket of the workload. Do not replace the rule with
+  # a bare `unix,` rule, which allows every peer.
+  unix (bind, listen),
+
+  # --- User namespaces, io_uring, and POSIX message queues. Under the
+  # 5.0 ABI, AppArmor denies a new user namespace, an io_uring kernel
+  # polling thread, and an io_uring credential override unless a rule
+  # allows them. On a kernel that mediates POSIX message queues, AppArmor
+  # also denies each message queue operation unless a rule allows it.
+  # Ubuntu kernels mediate message queues through the AppArmor patches
+  # of Ubuntu, and Linux 7.3 does not. This profile does not restrict
+  # user namespaces, io_uring, or message queues. The capability
+  # allow-list also applies to a workload in a user namespace, so a
+  # namespace does not give the workload a capability that the list
+  # omits.
+  userns,
+  io_uring,
+  mqueue,
 }

@@ -222,6 +222,42 @@ func assertJailExecAllowed(ctx context.Context, a assertion) result {
 	}
 }
 
+// unixConnectDenied returns the error that socat printed in out when
+// connect(2) to the unix socket at path failed with EACCES. It returns
+// an empty string when out does not hold that error. Socat names the
+// address family AF_UNIX by its number, 1. Some versions of socat leave
+// out the file descriptor that precedes the address.
+func unixConnectDenied(out, path string) string {
+	re := regexp.MustCompile(`E connect\(\d*, AF=1 "` + regexp.QuoteMeta(path) + `", \d+\): Permission denied`)
+
+	return re.FindString(out)
+}
+
+// assertJailUnixConnectDenied runs `terrarium jail -- timeout 5 socat
+// -u /dev/null UNIX-CONNECT:<File>` and passes when socat reports that
+// the connect to the unix socket at [assertion.File] failed with a
+// permission error. A nonzero exit alone does not pass, because socat
+// also exits nonzero when no process listens on the socket.
+func assertJailUnixConnectDenied(ctx context.Context, a assertion) result {
+	code, out, err := runJailed(ctx, "timeout", "5", "socat", "-u", "/dev/null", "UNIX-CONNECT:"+a.File)
+	if err != nil {
+		return result{Status: statusFail, Desc: a.Desc, Detail: fmt.Sprintf("running jail: %v", err)}
+	}
+
+	denied := unixConnectDenied(out, a.File)
+	if code != 0 && denied != "" {
+		return result{Status: statusPass, Desc: a.Desc, Detail: denied}
+	}
+
+	maybeDebugDump(ctx)
+
+	return result{
+		Status: statusFail, Desc: a.Desc,
+		Detail: fmt.Sprintf("expected nonzero exit and a permission error from connect to %s, got exit %d: %s",
+			a.File, code, strings.TrimSpace(out)),
+	}
+}
+
 // assertJailSocketDenied runs `terrarium jail -- timeout 5 socat -u
 // /dev/null <Addr>` and passes when socat reports that the socket call
 // in [assertion.Expected] failed with a permission error. A nonzero

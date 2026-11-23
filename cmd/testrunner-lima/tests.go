@@ -153,6 +153,13 @@ func jailNftDenied(args []string, desc string) assertion {
 	return assertion{Type: "jail_nft_denied", Args: args, Desc: desc}
 }
 
+// jailUnixConnectDenied asserts that AppArmor denies a jailed process
+// the connect to the unix socket at path. The assertion does not pass
+// when no process listens on the socket.
+func jailUnixConnectDenied(path, desc string) assertion {
+	return assertion{Type: "jail_unix_connect_denied", File: path, Desc: desc}
+}
+
 func jailExecDenied(cmd, desc string) assertion {
 	return assertion{Type: "jail_exec_denied", Cmd: cmd, Desc: desc}
 }
@@ -2135,6 +2142,17 @@ egressDeny:
 				"jail-confinement: systemctl stop terrarium denied"),
 			jailExecDenied("systemd-run --user true",
 				"jail-confinement: systemd-run --user denied"),
+			// The control sockets of systemd and D-Bus. Through each of
+			// them, a root process can stop terrarium.service or start
+			// a unit that runs outside the profile. AppArmor checks the
+			// connect only under the 5.0 ABI, so these fail when the
+			// profile declares an earlier ABI. They also fail when a
+			// rule grants `w` on either socket path and no deny rule
+			// covers that path.
+			jailUnixConnectDenied("/run/systemd/private",
+				"jail-confinement: connect to the systemd private socket denied"),
+			jailUnixConnectDenied("/run/dbus/system_bus_socket",
+				"jail-confinement: connect to the system D-Bus socket denied"),
 			// Deny pairs for the newly-granted sys_ptrace/syslog/perfmon
 			// caps. Each sysctl write is the escalation the cap
 			// complement defends against (lowering ptrace_scope,
@@ -2203,6 +2221,28 @@ case "$state" in S|R|D|t) exit 0 ;; *) exit 1 ;; esac`,
 			// guarantee /bin/true).
 			jailExecAllowed("perf stat -e cycles -- true >/dev/null 2>&1",
 				"jail-confinement: perf stat -e cycles allowed (perfmon)"),
+			// Positive guards for the mediation of unix sockets, which
+			// denies each socket that no rule allows.
+			//
+			// The logger command connects to the syslog socket of the
+			// journal at /dev/log. The profile grants `w` on that
+			// socket path through abstractions/base. With
+			// --socket-errors=on, logger exits nonzero when the connect
+			// fails.
+			jailExecAllowed("logger --socket-errors=on -t terrarium-jail guard",
+				"jail-confinement: syslog message to the journal allowed"),
+			// One jailed process listens on an abstract socket, and a
+			// second one connects and sends a line. The listener needs
+			// the bind and listen rule of the profile. Socat tries the
+			// connect again until the listener is ready.
+			jailExecAllowed(
+				`timeout 5 socat -u ABSTRACT-LISTEN:terrarium-jail-guard STDOUT >/dev/null &
+echo ok | socat -u STDIN ABSTRACT-CONNECT:terrarium-jail-guard,retry=20,interval=0.1 && wait $!`,
+				"jail-confinement: abstract unix socket between jailed processes allowed"),
+			// The 5.0 ABI also denies a new user namespace unless the
+			// profile holds the userns rule.
+			jailExecAllowed("unshare -U true",
+				"jail-confinement: user namespace allowed (userns)"),
 		},
 	},
 	{
