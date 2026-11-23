@@ -1963,10 +1963,10 @@ mode, the [bridge table](#bridge-table) holds one more chain. FQDN IP sets
 are created in pairs: one `TypeIPAddr` set for A records and one `TypeIP6Addr`
 set for AAAA records, both with per-element TTLs. The mangle prerouting chain
 has per-AF UDP TPROXY rules for `NFPROTO_IPV4` and `NFPROTO_IPV6`. Policy
-routing rules and routes are installed for both `AF_INET` and `AF_INET6`. The
-DNS proxy listens on both `127.0.0.1:53` and `[::1]:53`. NAT OUTPUT REDIRECT
-rules intercept port 53 for both address families, so no `/etc/resolv.conf`
-modification is needed.
+routing setup installs a rule and a route for `AF_INET`. On a host with IPv6
+enabled, it installs them for `AF_INET6` too. The DNS proxy listens on both
+`127.0.0.1:53` and `[::1]:53`. NAT OUTPUT REDIRECT rules intercept port 53 for
+both address families, so no `/etc/resolv.conf` modification is needed.
 
 In container mode, each TCP listener of Envoy listens on `127.0.0.1` and on
 `[::1]`. The REDIRECT verdict rewrites the destination of a connection to the
@@ -2011,8 +2011,10 @@ At startup, init checks whether IPv6 is actually available via
 `net.ipv6.conf.all.disable_ipv6`. If the stack appears disabled, IPv6 is
 explicitly turned off via sysctl on all interfaces as defense-in-depth. The
 `ipv6Disabled` flag is threaded through to the DNS proxy so it skips binding
-`[::1]`. Envoy binds `[::1]` with `IP_FREEBIND`, so its listeners start on a
-host whose loopback interface does not hold that address.
+`[::1]`. The kernel rejects an IPv6 route through an interface on which IPv6 is
+disabled. So when the flag is set, policy routing setup installs only the rule
+and the route of `AF_INET`. Envoy binds `[::1]` with `IP_FREEBIND`, so its
+listeners start on a host whose loopback interface does not hold that address.
 
 ### Lifecycle
 

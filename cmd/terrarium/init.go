@@ -379,7 +379,7 @@ func setupInfrastructure(ctx context.Context, usr *config.User, uids firewall.UI
 
 	// Set up policy routing for TPROXY when Envoy is needed.
 	if needsEnvoy {
-		err := firewall.SetupPolicyRouting(ctx, sys)
+		err := firewall.SetupPolicyRouting(ctx, sys, ipv6Disabled)
 		if err != nil {
 			return nil, fmt.Errorf("setting up policy routing: %w", err)
 		}

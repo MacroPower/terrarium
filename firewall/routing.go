@@ -22,7 +22,13 @@ import (
 // and strict reverse path filtering drops them. So the function sets
 // rp_filter to loose mode (2) on lo and for all interfaces. In VM
 // mode, [SetupForwardRouting] replaces the value for all interfaces.
-func SetupPolicyRouting(ctx context.Context, sys *sysctl.Sysctl) error {
+//
+// The function adds the rule and the route of IPv4. It adds the rule
+// and the route of IPv6 only when ipv6Disabled is false. The kernel
+// rejects an IPv6 route through a loopback interface on which IPv6 is
+// disabled. A host with IPv6 disabled does not send IPv6 packets, so
+// it does not need that route.
+func SetupPolicyRouting(ctx context.Context, sys *sysctl.Sysctl, ipv6Disabled bool) error {
 	lo, err := netlink.LinkByName("lo")
 	if err != nil {
 		return fmt.Errorf("looking up loopback interface: %w", err)
@@ -30,7 +36,12 @@ func SetupPolicyRouting(ctx context.Context, sys *sysctl.Sysctl) error {
 
 	loIndex := lo.Attrs().Index
 
-	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
+	families := []int{unix.AF_INET}
+	if !ipv6Disabled {
+		families = append(families, unix.AF_INET6)
+	}
+
+	for _, family := range families {
 		familyName := "IPv4"
 		if family == unix.AF_INET6 {
 			familyName = "IPv6"

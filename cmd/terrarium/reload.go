@@ -537,7 +537,7 @@ func replaceInfrastructure(
 
 	// Re-run policy routing (idempotent: delete-then-add / RouteReplace).
 	if needsEnvoy {
-		err = firewall.SetupPolicyRouting(ctx, sys)
+		err = firewall.SetupPolicyRouting(ctx, sys, ipv6Disabled)
 		if err != nil {
 			return fmt.Errorf("setting up policy routing: %w", err)
 		}
