@@ -137,10 +137,14 @@ func jailProfileAttached(profile, desc string) assertion {
 	return assertion{Type: "jail_profile_attached", Expected: profile, Desc: desc}
 }
 
-// jailPathDenied asserts that a jailed process cannot open the file at
-// path for op, which is "read" or "write". The testrunner replaces each
-// "mainpid:<unit>" token in path with the main PID of that systemd
-// unit.
+// jailPathDenied asserts that the open of the file at path fails with a
+// permission error for a jailed process. The open is for op, which is
+// "read" or "write". The testrunner replaces each "mainpid:<unit>"
+// token in path with the main PID of that systemd unit.
+//
+// The testrunner fails the assertion when the VM does not hold the file
+// of a read or the parent directory of a write. The setup of the case
+// must create each such path that the VM does not hold.
 func jailPathDenied(path, op, desc string) assertion {
 	return assertion{Type: "jail_path_denied", File: path, Op: op, Desc: desc}
 }
@@ -218,6 +222,62 @@ const profilePath = "/etc/terrarium/terrarium-workload.profile"
 // unit is a oneshot service, so `systemctl start` waits for the check
 // and exits with a non-zero status when the check fails.
 const profileCheckUnit = "terrarium-profile-check.service"
+
+// jailProbeRecord is the file in the VM that lists the paths for
+// [removeJailProbeTargets] to remove. It lists each path that
+// [createJailProbeTargets] created, and each file that a write
+// assertion of vm-jail-confinement creates when the profile allows the
+// write. A reboot of the VM keeps the file, and it keeps the paths.
+const jailProbeRecord = "/var/lib/vm-jail-confinement.created"
+
+// jailProbeCreateScript creates each directory and each file of its
+// first two lists that the VM does not hold, and appends the path to
+// [jailProbeRecord].
+//
+// The last list holds the file of each write assertion in a directory
+// of the first list. The script does not create these files. It
+// appends each of them that the VM does not hold to the record. A write
+// that the profile allows creates the file, and the record lets the
+// teardown remove the file before its directory.
+const jailProbeCreateScript = `set -eu
+for dir in /etc/security /etc/nixos /var/lib/terrarium/ca; do
+	if [ ! -d "$dir" ]; then
+		mkdir "$dir"
+		echo "$dir" >> ` + jailProbeRecord + `
+	fi
+done
+for file in /etc/gshadow /etc/shadow- /etc/security/opasswd /var/lib/terrarium/ca/ca.key; do
+	if [ ! -e "$file" ]; then
+		: > "$file"
+		echo "$file" >> ` + jailProbeRecord + `
+	fi
+done
+for file in /etc/nixos/configuration.nix; do
+	if [ ! -e "$file" ]; then
+		echo "$file" >> ` + jailProbeRecord + `
+	fi
+done`
+
+// jailProbeRemoveScript removes each path that [jailProbeRecord] lists,
+// last path first, and then the record. Each run of
+// [jailProbeCreateScript] appends a directory before the files in it.
+// So the teardown removes those files before the rmdir of the
+// directory.
+//
+// The rmdir fails when another writer added a file to a directory of
+// the record. The teardown then stops, and the record stays in the VM.
+// Each later teardown fails the same way until someone removes that
+// file.
+const jailProbeRemoveScript = `set -eu
+[ -e ` + jailProbeRecord + ` ] || exit 0
+tac ` + jailProbeRecord + ` | while read -r path; do
+	if [ -d "$path" ]; then
+		rmdir "$path"
+	else
+		rm -f "$path"
+	fi
+done
+rm ` + jailProbeRecord
 
 // denyAllConfig is the deny-all egress policy (an empty rule) shared by
 // the test cases that assert all egress is blocked.
@@ -2067,33 +2127,10 @@ egressDeny:
 		},
 	},
 	{
-		name:   "vm-jail-confinement",
-		config: ``,
-		setup: func(ctx context.Context, d *driver) error {
-			// Pre-create /etc/shadow- and /etc/security/opasswd. In the
-			// read assertions on them, the shell's open of each file then
-			// fails with EACCES from AppArmor and not with ENOENT. The
-			// shell also exits nonzero when it cannot open a missing
-			// file. So without these files, the assertions pass after a
-			// regression that loosens the rule from `shadow*` to
-			// `shadow` or drops the opasswd rule.
-			_, err := d.shell(ctx, "sudo", "sh", "-c",
-				"mkdir -p /etc/security && touch /etc/shadow- /etc/security/opasswd")
-			if err != nil {
-				return fmt.Errorf("pre-creating shadow-/opasswd: %w", err)
-			}
-
-			return nil
-		},
-		teardown: func(ctx context.Context, d *driver) error {
-			_, err := d.shell(ctx, "sudo", "rm", "-f",
-				"/etc/shadow-", "/etc/security/opasswd")
-			if err != nil {
-				return fmt.Errorf("removing shadow-/opasswd: %w", err)
-			}
-
-			return nil
-		},
+		name:     "vm-jail-confinement",
+		config:   ``,
+		setup:    createJailProbeTargets,
+		teardown: removeJailProbeTargets,
 		rootAssertions: []assertion{
 			// Writes to terrarium state + config + apparmor controls.
 			jailPathDenied("/var/lib/terrarium/config.yaml", "write",
@@ -2109,6 +2146,17 @@ egressDeny:
 				"jail-confinement: read terrarium environ denied"),
 			jailPathDenied("/proc/mainpid:terrarium/mem", "read",
 				"jail-confinement: read terrarium mem denied"),
+			// The kernel also checks ptrace access when a process opens
+			// the environ file or the mem file of another process. The
+			// profile allows ptrace only between the processes that it
+			// confines. So the opens of the daemon's files fail without
+			// the deny rules on environ and mem. A process passes the
+			// ptrace check on its own files, so only the deny rules
+			// refuse the opens of the /proc/self files.
+			jailPathDenied("/proc/self/environ", "read",
+				"jail-confinement: read /proc/self/environ denied"),
+			jailPathDenied("/proc/self/mem", "read",
+				"jail-confinement: read /proc/self/mem denied"),
 			// Password-hash files. AppArmor /** r bypasses file-mode
 			// protection, so an explicit deny is the only backstop.
 			jailPathDenied("/etc/shadow", "read",
@@ -2505,6 +2553,44 @@ egress:
 		},
 		verify: verifyVMPolicySnapshots,
 	},
+}
+
+// createJailProbeTargets creates the paths that the path assertions of
+// vm-jail-confinement need and that the VM does not hold.
+//
+// A read assertion needs its file. The shell's open of a missing file
+// fails with ENOENT before AppArmor checks it, so the testrunner fails
+// the assertion. NixOS does not create /etc/gshadow, /etc/shadow-, or
+// /etc/security/opasswd. The daemon does not create
+// /var/lib/terrarium/ca/ca.key, so an empty file stands in for a key
+// under /var/lib/terrarium/ca. A write assertion needs the parent
+// directory of its file, which is /etc/nixos for one assertion.
+//
+// The function appends each path that it creates to [jailProbeRecord],
+// and [removeJailProbeTargets] removes the paths of the record. A write
+// that the profile allows creates /etc/nixos/configuration.nix, so the
+// function also appends that file when the VM does not hold it. The
+// record stays in the VM when a run stops before its teardown. The
+// teardown of the next run then removes the paths of both runs.
+func createJailProbeTargets(ctx context.Context, d *driver) error {
+	_, err := d.shell(ctx, "sudo", "sh", "-c", jailProbeCreateScript)
+	if err != nil {
+		return fmt.Errorf("creating the paths of the jail path assertions: %w", err)
+	}
+
+	return nil
+}
+
+// removeJailProbeTargets removes each path that [jailProbeRecord]
+// lists. A setup records only the paths that the VM does not hold, so
+// the teardown keeps each path that the VM held before that setup.
+func removeJailProbeTargets(ctx context.Context, d *driver) error {
+	_, err := d.shell(ctx, "sudo", "sh", "-c", jailProbeRemoveScript)
+	if err != nil {
+		return fmt.Errorf("removing the paths of the jail path assertions: %w", err)
+	}
+
+	return nil
 }
 
 // runDaemonReloadCliTeardown drives the daemon-reload-CLI sub-cases

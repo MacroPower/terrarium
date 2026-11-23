@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -137,15 +138,79 @@ func expectJailNonzero(ctx context.Context, a assertion, argv []string, failDeta
 	return result{Status: statusFail, Desc: a.Desc, Detail: failDetail(strings.TrimSpace(out))}
 }
 
+// pathOpenDenied returns the error that the shell printed in out when
+// its open of the file at path failed with EACCES. It returns an empty
+// string when out does not hold that error. Bash and dash both end the
+// error of a redirection with the path, a colon, and the message of
+// the errno.
+func pathOpenDenied(out, path string) string {
+	denied := path + ": Permission denied"
+	if strings.Contains(out, denied) {
+		return denied
+	}
+
+	return ""
+}
+
+// checkOpenTarget checks outside the jail that the shell can find what
+// it opens for op, which is [opRead] or [opWrite]. A read needs the
+// file. A write needs only the parent directory of the file, because
+// the write script creates a missing file.
+func checkOpenTarget(file, op string) error {
+	if op == opRead {
+		_, err := os.Stat(file)
+		if err != nil {
+			return fmt.Errorf("the file must exist outside the jail: %w", err)
+		}
+
+		return nil
+	}
+
+	dir := filepath.Dir(file)
+
+	info, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("the parent directory must exist outside the jail: %w", err)
+	}
+
+	if !info.IsDir() {
+		return fmt.Errorf("the parent directory must exist outside the jail: %s is not a directory", dir)
+	}
+
+	return nil
+}
+
 // assertJailPathDenied resolves each mainpid:<unit> token in
 // [assertion.File] and opens the resulting path under `terrarium jail`
 // for the operation in [assertion.Op], which is [opRead] or [opWrite].
-// Success is a nonzero exit.
+// It passes when the shell exits nonzero and reports that the open
+// failed with a permission error.
 //
-// The script opens the file and does not read from it. A script that
-// reads passes the assertion where the profile allows the read and the
-// read fails for another reason. For example, each read of
-// /proc/<pid>/mem at offset 0 fails with EIO.
+// A nonzero exit alone does not pass. The shell also exits nonzero when
+// it cannot find the file, and `terrarium jail` exits nonzero when it
+// cannot start the shell. The assertion also checks outside the jail
+// that the file of a read exists, and that the parent directory of a
+// write exists. It fails when that check fails, and the detail of the
+// result then names the missing path.
+//
+// A permission error does not prove that a deny rule of the jail's
+// AppArmor profile refused the open. AppArmor also refuses each open
+// that no rule of the profile allows. File permissions also refuse an
+// open with that error when the testrunner does not run as root.
+//
+// The kernel also checks ptrace access when a process opens
+// /proc/<pid>/environ or /proc/<pid>/mem of another process. The
+// terrarium.workload profile allows ptrace only between the processes
+// that it confines. So the open of such a file fails with the same
+// error without the deny rule on its path. A process passes the ptrace
+// check on its own files. So /proc/self/environ and /proc/self/mem
+// test those deny rules without the ptrace check.
+//
+// The script opens the file and does not read from it, so the error
+// that the shell reports comes from the open. A read can fail after an
+// open that the profile allows. For example, each read of
+// /proc/<pid>/mem at offset 0 fails with EIO. Such an error does not
+// show whether the profile refused the open.
 func assertJailPathDenied(ctx context.Context, a assertion) result {
 	file, err := resolvePIDSentinel(ctx, a.File)
 	if err != nil {
@@ -163,9 +228,28 @@ func assertJailPathDenied(ctx context.Context, a assertion) result {
 		return result{Status: statusFail, Desc: a.Desc, Detail: fmt.Sprintf("unknown op %q", a.Op)}
 	}
 
-	return expectJailNonzero(ctx, a, []string{"sh", "-c", script}, func(out string) string {
-		return fmt.Sprintf("expected nonzero exit, got 0: %s", out)
-	})
+	err = checkOpenTarget(file, a.Op)
+	if err != nil {
+		return result{Status: statusFail, Desc: a.Desc, Detail: err.Error()}
+	}
+
+	code, out, err := runJailed(ctx, "sh", "-c", script)
+	if err != nil {
+		return result{Status: statusFail, Desc: a.Desc, Detail: fmt.Sprintf("running jail: %v", err)}
+	}
+
+	denied := pathOpenDenied(out, file)
+	if code != 0 && denied != "" {
+		return result{Status: statusPass, Desc: a.Desc, Detail: denied}
+	}
+
+	maybeDebugDump(ctx)
+
+	return result{
+		Status: statusFail, Desc: a.Desc,
+		Detail: fmt.Sprintf("expected nonzero exit and a permission error from the open of %s, got exit %d: %s",
+			file, code, strings.TrimSpace(out)),
+	}
 }
 
 // assertJailSignalDenied resolves any mainpid:<unit> tokens in
