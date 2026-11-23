@@ -68,6 +68,19 @@
         },
       },
     },
+    // The eventstore package calls modernc.org/libc itself, so the root go.mod
+    // lists that module as a direct requirement. Each release of
+    // modernc.org/sqlite supports only the version of modernc.org/libc that
+    // its own go.mod requires. This rule stops Renovate from proposing a
+    // version for modernc.org/libc. When Renovate updates modernc.org/sqlite,
+    // `go mod tidy` raises the requirement to the version that the new
+    // release requires.
+    {
+      matchManagers: ["gomod"],
+      matchFileNames: ["go.mod"],
+      matchPackageNames: ["modernc.org/libc"],
+      enabled: false,
+    },
     // The Dagger modules in `ci` and `ci/tests` are outside the workspace of
     // go.work, and Dagger generates part of their packages. Renovate changes
     // a requirement in their go.mod and leaves go.sum with the hashes of the

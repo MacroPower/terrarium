@@ -37,9 +37,8 @@ const policyChanSize = 16
 const pruneChunkSize int64 = 1000
 
 // busyTimeout is how long a connection waits for the lock of another
-// connection before SQLite returns SQLITE_BUSY. [writerDSNQuery],
-// [readOnlyDSNQuery], and [walCleanupDSNQuery] set the same value in
-// milliseconds.
+// connection before SQLite returns SQLITE_BUSY. [writerDSNQuery] and
+// [readOnlyDSNQuery] set the same value in milliseconds.
 const busyTimeout = 2 * time.Second
 
 // walRetryInterval is the pause between two attempts of
@@ -524,22 +523,41 @@ func enableWAL(ctx context.Context, db *sql.DB) error {
 	}
 }
 
+// resultCode returns the extended result code of SQLite that err
+// holds, and whether err holds one. An error of the SQLite driver
+// holds such a code, and so does an error of a [walCleaner].
+func resultCode(err error) (int, bool) {
+	var serr *sqlite.Error
+
+	if errors.As(err, &serr) {
+		return serr.Code(), true
+	}
+
+	var cerr *walCleanerError
+
+	if errors.As(err, &cerr) {
+		return cerr.code, true
+	}
+
+	return 0, false
+}
+
 // isBusy reports whether err is the SQLITE_BUSY result of SQLite or
 // one of its extended codes.
 func isBusy(err error) bool {
-	var serr *sqlite.Error
+	code, ok := resultCode(err)
 
 	// The low byte of an extended result code is the primary code.
-	return errors.As(err, &serr) && serr.Code()&0xff == sqlite3.SQLITE_BUSY
+	return ok && code&0xff == sqlite3.SQLITE_BUSY
 }
 
 // isReadOnly reports whether err is the SQLITE_READONLY result of
 // SQLite or one of its extended codes.
 func isReadOnly(err error) bool {
-	var serr *sqlite.Error
+	code, ok := resultCode(err)
 
 	// The low byte of an extended result code is the primary code.
-	return errors.As(err, &serr) && serr.Code()&0xff == sqlite3.SQLITE_READONLY
+	return ok && code&0xff == sqlite3.SQLITE_READONLY
 }
 
 // isReadOnlyDirectory reports whether err is the
@@ -547,9 +565,9 @@ func isReadOnly(err error) bool {
 // result when it must create a missing `-wal` file or journal file in
 // a directory where the caller lacks the permission to create files.
 func isReadOnlyDirectory(err error) bool {
-	var serr *sqlite.Error
+	code, ok := resultCode(err)
 
-	return errors.As(err, &serr) && serr.Code() == sqlite3.SQLITE_READONLY_DIRECTORY
+	return ok && code == sqlite3.SQLITE_READONLY_DIRECTORY
 }
 
 // isCantOpen reports whether err is the SQLITE_CANTOPEN result of
@@ -558,10 +576,10 @@ func isReadOnlyDirectory(err error) bool {
 // missing file that SQLite cannot create, except for the create that
 // [isReadOnlyDirectory] names.
 func isCantOpen(err error) bool {
-	var serr *sqlite.Error
+	code, ok := resultCode(err)
 
 	// The low byte of an extended result code is the primary code.
-	return errors.As(err, &serr) && serr.Code()&0xff == sqlite3.SQLITE_CANTOPEN
+	return ok && code&0xff == sqlite3.SQLITE_CANTOPEN
 }
 
 // applySchema reads the user_version pragma and applies any pending

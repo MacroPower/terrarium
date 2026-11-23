@@ -9,9 +9,10 @@
 // [eventstore.OpenReader] and closes it when the call returns. The
 // queries open the file for reads only, so they leave the database
 // file and the frames of its `-wal` file as they found them. The close
-// of each call takes the write lock of the database for a moment and
-// removes the empty `-wal` and `-shm` files that the queries created,
-// in the cases that [eventstore.OpenReadOnly] lists. No tool takes SQL
+// of each call removes the empty `-wal` and `-shm` files that the
+// queries created, in the cases that [eventstore.OpenReadOnly] lists.
+// For that removal, the close holds the exclusive lock of the database
+// file for a moment. It does not checkpoint a frame. No tool takes SQL
 // or a file path, and each tool declares the read-only hint of the
 // protocol.
 //

@@ -29,14 +29,6 @@ import (
 // [removeEmptyWAL] removes them.
 const readOnlyDSNQuery = "?mode=ro&_pragma=busy_timeout(2000)"
 
-// walCleanupDSNQuery is the query string of the connection that
-// [removeWALIfEmpty] opens to remove the `-wal` and `-shm` files.
-// SQLite reads `mode=rw`, so it opens an existing file for reads and
-// writes and does not create a missing one. SQLite opens a file that
-// the caller cannot write for reads only, and that connection removes
-// no file.
-const walCleanupDSNQuery = "?mode=rw&_pragma=busy_timeout(2000)"
-
 // immutableDSNQuery is the query string of each [immutableConn].
 // SQLite reads `immutable=1`, so the connection reads the database
 // file alone. It does not open the `-wal` and `-shm` files, it does
@@ -50,12 +42,14 @@ const walCleanupDSNQuery = "?mode=rw&_pragma=busy_timeout(2000)"
 // wrong result.
 const immutableDSNQuery = "?mode=ro&immutable=1"
 
-// firstReadQuery is the read that a connection of [readOnlyDSNQuery]
-// runs before its first use. On a database in the write-ahead log
-// mode, the first read of a connection opens the `-wal` and `-shm`
-// files and creates the ones that are missing. The connection then
-// holds its lock on the database file until it closes, so the close of
-// another connection does not remove the two files.
+// firstReadQuery is the read that each connection of
+// [readOnlyDSNQuery] and the connection of each [walCleaner] run
+// first. On a database in the write-ahead log mode, the first read of
+// a connection opens the `-wal` and `-shm` files and creates the ones
+// that are missing. The connection then holds its lock on the database
+// file until it closes, so the close of another connection does not
+// remove the two files. A walCleaner runs the read to open the `-shm`
+// file before it changes the locking mode.
 const firstReadQuery = `SELECT COUNT(*) FROM sqlite_master`
 
 // connectAttempts is the number of connections of [readOnlyDSNQuery]
@@ -84,9 +78,9 @@ var (
 	ErrMissingSHM = errors.New("eventstore: the reader cannot create the missing -shm file of the database")
 
 	// WalCleanupMu lets one [removeWALIfEmpty] run at a time in this
-	// process. SQLite removes the `-wal` file only at the close of the
-	// last connection, so two calls that overlap each keep the file
-	// for the other.
+	// process. A call removes the `-wal` file only when no other
+	// connection is open, so two calls that overlap each keep the
+	// file for the other.
 	walCleanupMu sync.Mutex
 
 	// ErrDriverConn reports a connection of the SQLite driver that
@@ -132,7 +126,7 @@ var (
 //     files only through a connection that can write that file.
 //   - The caller cannot write the `-wal` file or the `-shm` file, for
 //     example when a reader of another user created them. The close
-//     cannot take the write lock, so it keeps both files.
+//     cannot write those files, so it keeps both of them.
 //   - The caller cannot create the missing `-shm` file. SQLite opens a
 //     `-wal` file only together with its `-shm` file, so the close
 //     keeps an empty `-wal` file.
@@ -146,12 +140,14 @@ var (
 //     reads only, so it does not remove them either. Callers must
 //     close those values before they close the [*sql.DB].
 //
-// SQLite removes the files in the close of the last connection, and
-// that close checkpoints the frames that it finds. The close of the
-// returned [*sql.DB] holds the write lock of the database from its
-// check of the `-wal` file until that last close starts. A [Store]
-// that commits and closes inside that last close, before SQLite locks
-// the database file, leaves frames that the close checkpoints.
+// The close does not checkpoint the `-wal` file either. To remove the
+// files, it opens a connection of its own. That connection takes the
+// exclusive lock of the database file, checks the `-wal` file under
+// that lock, and keeps the lock until it closes. Its close removes
+// both files only when the check found the `-wal` file empty, and it
+// keeps every file in each other case. A [Store] cannot write a frame
+// under that lock. A connection that opens under that lock waits for
+// it under the busy timeout of the connection.
 //
 // The caller cannot create a missing `-wal` or `-shm` file in a
 // directory where it lacks the permission to create files, or on a
@@ -316,7 +312,7 @@ func (c *readOnlyConnector) Connect(ctx context.Context) (driver.Conn, error) {
 // cannotOpenWAL reports whether err says that SQLite can neither open
 // nor create the `-wal` file or the `-shm` file of a database. The
 // error is the result of [firstReadQuery] on a connection of
-// [readOnlyDSNQuery].
+// [readOnlyDSNQuery] or on the connection of a [walCleaner].
 //
 // SQLite reports a missing `-wal` file that it cannot create as
 // SQLITE_READONLY_DIRECTORY when the caller lacks the permission to
@@ -410,7 +406,7 @@ func (c *readOnlyConnector) Driver() driver.Driver {
 // `-wal` file holds no frame. It implements [io.Closer], which the
 // close of the [*sql.DB] calls after it closes its idle connections.
 func (c *readOnlyConnector) Close() error {
-	return removeEmptyWAL(context.Background(), c.path)
+	return removeEmptyWAL(c.path)
 }
 
 // sqliteConn holds the interfaces of a connection of the SQLite
@@ -456,9 +452,8 @@ func (immutableConn) IsValid() bool {
 // is missing or holds a frame. A `-wal` file with a frame belongs to a
 // [Store], which can open the file again. The `-wal` file of an open
 // [Store] holds the frame of its instance row. A reader that closes
-// beside an open [Store] therefore does not take the write lock of the
-// database.
-func removeEmptyWAL(ctx context.Context, path string) error {
+// beside an open [Store] therefore does not lock the database.
+func removeEmptyWAL(path string) error {
 	empty, err := walIsEmpty(path)
 	if err != nil || !empty {
 		return err
@@ -467,7 +462,7 @@ func removeEmptyWAL(ctx context.Context, path string) error {
 	walCleanupMu.Lock()
 	defer walCleanupMu.Unlock()
 
-	return removeWALIfEmpty(ctx, path)
+	return removeWALIfEmpty(path)
 }
 
 // walIsEmpty reports whether the `-wal` file of the database file at
@@ -489,116 +484,28 @@ func walIsEmpty(path string) (bool, error) {
 
 // removeWALIfEmpty removes the `-wal` and `-shm` files of the database
 // file at path when the `-wal` file holds no frame and no other
-// connection to the database is open.
+// connection to the database is open. A reader must not change the
+// database file, so removeWALIfEmpty does not checkpoint a frame of
+// the `-wal` file into that file.
 //
 // SQLite removes the files when the last connection to the database
 // closes, provided that the connection can write the database file.
-// SQLite first checkpoints each frame of the `-wal` file into the
-// database file, and a reader must not make that change. For that
-// reason, removeWALIfEmpty opens two connections:
+// That close first checkpoints each frame of the `-wal` file. For that
+// reason, removeWALIfEmpty opens a [walCleaner], whose close does
+// neither by default. The close removes the files only after
+// [walCleaner.lockEmptyWAL] locked the database file and found the
+// `-wal` file empty under that lock.
 //
-//   - The cleaner can write the database file, and it takes the write
-//     lock of the database. No [Store] adds a frame while the cleaner
-//     holds that lock, so the check of the `-wal` file that follows
-//     stays true.
-//   - The pin reads only. While the pin is open, the cleaner is not
-//     the last connection, so its close neither checkpoints nor
-//     removes a file. The close of the pin does neither in every case.
-//
-// With an empty `-wal` file, the pin closes first and the cleaner
-// closes last. SQLite then removes both files unless a connection of
-// another process is open. With a frame in the `-wal` file, the
-// cleaner closes first and the pin closes last, so every file stays
-// as it is. The same order applies when the cleaner does not get the
-// write lock within the busy timeout, and when it cannot take the lock
-// because the caller cannot write the `-wal` or `-shm` file.
-//
-// The pin fails its first read when SQLite can neither open nor create
-// the `-wal` file or the `-shm` file. The cleaner cannot open those
-// files either, so removeWALIfEmpty then keeps every file as it is and
-// does not return an error.
-func removeWALIfEmpty(ctx context.Context, path string) error {
-	pin, err := openHeldConn(ctx, path, readOnlyDSNQuery)
+// The walCleaner keeps every file as it is in each other case that
+// [walCleaner.lockEmptyWAL] lists, and removeWALIfEmpty then does not
+// return an error.
+func removeWALIfEmpty(path string) error {
+	cleaner, err := openWALCleaner(path)
 	if err != nil {
-		return fmt.Errorf("pinning the write-ahead log: %w", err)
+		return fmt.Errorf("opening the cleanup connection: %w", err)
 	}
 
-	// A connection holds its lock on the database file from its first
-	// read of a database in the write-ahead log mode until it closes.
-	// That lock is what stops the checkpoint of the cleaner.
-	_, err = pin.conn.ExecContext(ctx, firstReadQuery)
+	_, err = cleaner.lockEmptyWAL()
 
-	switch {
-	case cannotOpenWAL(err):
-		return pin.Close()
-	case err != nil:
-		return errors.Join(fmt.Errorf("pinning the write-ahead log: %w", err), pin.Close())
-	}
-
-	cleaner, err := openHeldConn(ctx, path, walCleanupDSNQuery)
-	if err != nil {
-		return errors.Join(fmt.Errorf("opening the cleanup connection: %w", err), pin.Close())
-	}
-
-	// The cleaner never commits. Its close ends the transaction, so
-	// the cleaner holds the write lock until SQLite starts the close.
-	_, err = cleaner.conn.ExecContext(ctx, `BEGIN IMMEDIATE`)
-
-	// SQLite reports a `-wal` or `-shm` file that the caller cannot
-	// write as SQLITE_READONLY. Neither connection can then remove the
-	// files, so the cleanup keeps them as it does on a busy lock.
-	switch {
-	case isBusy(err) || isReadOnly(err):
-		return errors.Join(cleaner.Close(), pin.Close())
-	case err != nil:
-		return errors.Join(fmt.Errorf("locking the database: %w", err), cleaner.Close(), pin.Close())
-	}
-
-	empty, err := walIsEmpty(path)
-	if err != nil || !empty {
-		return errors.Join(err, cleaner.Close(), pin.Close())
-	}
-
-	return errors.Join(pin.Close(), cleaner.Close())
-}
-
-// heldConn is one open connection to a database, together with the
-// [*sql.DB] that owns it.
-//
-// Create instances with [openHeldConn].
-type heldConn struct {
-	db   *sql.DB
-	conn *sql.Conn
-}
-
-// openHeldConn creates a new [heldConn] to the database file at path.
-// The connection has the given query string of the data source name.
-func openHeldConn(ctx context.Context, path, query string) (*heldConn, error) {
-	db, err := sql.Open("sqlite", fileURI(path)+query)
-	if err != nil {
-		return nil, fmt.Errorf("opening db: %w", err)
-	}
-
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		closeDBIgnoringErr(db)
-
-		return nil, fmt.Errorf("connecting: %w", err)
-	}
-
-	return &heldConn{db: db, conn: conn}, nil
-}
-
-// Close closes the connection, which ends its open transaction.
-func (h *heldConn) Close() error {
-	// The close of the [*sql.Conn] returns the connection to the idle
-	// pool of the handle, and the close of the handle closes that
-	// connection. The close of the connection therefore ends before
-	// Close returns.
-	err := errors.Join(h.conn.Close(), h.db.Close())
-	if err != nil {
-		return fmt.Errorf("closing db: %w", err)
-	}
-
-	return nil
+	return errors.Join(err, cleaner.Close())
 }

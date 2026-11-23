@@ -270,7 +270,7 @@ func TestRemoveWALIfEmpty_KeepsWALWithFrames(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "stats.db")
 	want := stoppedStore(t, path)
 
-	require.NoError(t, eventstore.RemoveWALIfEmpty(t.Context(), path))
+	require.NoError(t, eventstore.RemoveWALIfEmpty(path))
 
 	assertFilesEqual(t, want, path)
 	assert.FileExists(t, path+"-shm")
@@ -286,7 +286,7 @@ func TestRemoveWALIfEmpty_RemovesEmptyWAL(t *testing.T) {
 	require.NoError(t, err)
 
 	// The call creates both files and removes them.
-	require.NoError(t, eventstore.RemoveWALIfEmpty(t.Context(), path))
+	require.NoError(t, eventstore.RemoveWALIfEmpty(path))
 
 	assertNoWALFiles(t, path)
 
@@ -314,7 +314,7 @@ func TestRemoveWALIfEmpty_KeepsFilesOfWriter(t *testing.T) {
 	_, err = conn.ExecContext(t.Context(), `BEGIN IMMEDIATE`)
 	require.NoError(t, err)
 
-	require.NoError(t, eventstore.RemoveWALIfEmpty(t.Context(), path))
+	require.NoError(t, eventstore.RemoveWALIfEmpty(path))
 
 	assert.FileExists(t, path+"-wal")
 	assert.FileExists(t, path+"-shm")
@@ -330,6 +330,219 @@ func TestRemoveWALIfEmpty_KeepsFilesOfWriter(t *testing.T) {
 	db := openReadOnly(t, path)
 
 	assert.Equal(t, 2, countInstances(t, db))
+}
+
+// A cleanup that starts while another cleanup holds the exclusive lock
+// of the database file cannot run its first read. It keeps the files
+// for the other cleanup and does not return an error.
+func TestRemoveWALIfEmpty_KeepsFilesDuringOtherCleanup(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "stats.db")
+	closedStore(t, path)
+
+	want, err := os.ReadFile(path)
+	require.NoError(t, err)
+
+	first, err := eventstore.OpenWALCleaner(path)
+	require.NoError(t, err)
+
+	locked, err := first.LockEmptyWAL()
+	require.NoError(t, err)
+	require.True(t, locked)
+
+	require.NoError(t, eventstore.RemoveWALIfEmpty(path))
+
+	assert.FileExists(t, path+"-wal")
+	assert.FileExists(t, path+"-shm")
+
+	require.NoError(t, first.Close())
+
+	assertNoWALFiles(t, path)
+
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, want, got, "the cleanups changed the database file")
+}
+
+// The cleanup holds the exclusive lock of the database file from its
+// check of the `-wal` file until its close has removed both files. A
+// store cannot write a frame in between, so that close does not find a
+// frame to checkpoint.
+func TestWALCleaner_LocksDatabaseUntilClose(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "stats.db")
+	closedStore(t, path)
+
+	want, err := os.ReadFile(path)
+	require.NoError(t, err)
+
+	cleaner, err := eventstore.OpenWALCleaner(path)
+	require.NoError(t, err)
+
+	locked, err := cleaner.LockEmptyWAL()
+	require.NoError(t, err)
+	require.True(t, locked)
+
+	// The connection has no busy timeout, so it does not wait for the
+	// lock of the cleanup.
+	other, err := sql.Open("sqlite", "file://"+(&url.URL{Path: path}).EscapedPath())
+	require.NoError(t, err)
+
+	_, err = other.ExecContext(t.Context(), `INSERT INTO instances (id, started_at, mode) VALUES ('x', 1, 'proxy')`)
+	require.ErrorContains(t, err, "database is locked")
+
+	var n int
+
+	err = other.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM instances`).Scan(&n)
+	require.ErrorContains(t, err, "database is locked")
+
+	require.NoError(t, other.Close())
+
+	assert.FileExists(t, path+"-wal")
+	assert.FileExists(t, path+"-shm")
+
+	require.NoError(t, cleaner.Close())
+
+	assertNoWALFiles(t, path)
+
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, want, got, "the cleanup changed the database file")
+}
+
+// The close of the cleanup connection removes the files only after
+// LockEmptyWAL returned true. Every other close keeps each file as it
+// is, also when the connection closes last and holds the lock.
+func TestWALCleaner_LockEmptyWAL(t *testing.T) {
+	t.Parallel()
+
+	tcs := map[string]struct {
+		// frames reports whether the `-wal` file holds frames.
+		frames bool
+		// reader reports whether a reader holds a connection.
+		reader bool
+		// readOnly reports whether the caller cannot write the
+		// database file.
+		readOnly bool
+		want     bool
+	}{
+		"empty write-ahead log":       {want: true},
+		"write-ahead log with frames": {frames: true},
+		"open reader":                 {reader: true},
+		"read-only database file":     {readOnly: true},
+	}
+
+	for name, tc := range tcs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			if tc.readOnly && os.Geteuid() == 0 {
+				t.Skip("root ignores the mode of a file")
+			}
+
+			path := filepath.Join(t.TempDir(), "stats.db")
+			closedStore(t, path)
+
+			var files map[string][]byte
+
+			if tc.frames {
+				files = stoppedStore(t, path)
+			}
+
+			if tc.readOnly {
+				require.NoError(t, os.Chmod(path, 0o444))
+			}
+
+			var reader *sql.DB
+
+			if tc.reader {
+				reader = openReadOnly(t, path)
+				assert.Equal(t, 1, countInstances(t, reader))
+			}
+
+			cleaner, err := eventstore.OpenWALCleaner(path)
+			require.NoError(t, err)
+
+			got, err := cleaner.LockEmptyWAL()
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+
+			require.NoError(t, cleaner.Close())
+
+			switch {
+			case tc.want:
+				assertNoWALFiles(t, path)
+			case tc.frames:
+				assertFilesEqual(t, files, path)
+				assert.FileExists(t, path+"-shm")
+
+			case tc.reader:
+				assert.FileExists(t, path+"-wal")
+				assert.FileExists(t, path+"-shm")
+				assert.Equal(t, 1, countInstances(t, reader))
+
+			case tc.readOnly:
+				// The first read of the cleanup created both files.
+				assert.FileExists(t, path+"-wal")
+				assert.FileExists(t, path+"-shm")
+			}
+		})
+	}
+}
+
+// A store can commit and stop between the open of the cleanup
+// connection and its lock. The cleanup then finds the frames of that
+// store under its lock and keeps them. It holds the lock until its
+// close, which keeps every file.
+func TestWALCleaner_StoreWritesBeforeLock(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "stats.db")
+	closedStore(t, path)
+
+	cleaner, err := eventstore.OpenWALCleaner(path)
+	require.NoError(t, err)
+
+	want := stoppedStore(t, path)
+
+	locked, err := cleaner.LockEmptyWAL()
+	require.NoError(t, err)
+	assert.False(t, locked)
+
+	// The connection has no busy timeout, so it does not wait for the
+	// lock of the cleanup.
+	other, err := sql.Open("sqlite", "file://"+(&url.URL{Path: path}).EscapedPath())
+	require.NoError(t, err)
+
+	var n int
+
+	err = other.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM instances`).Scan(&n)
+	require.ErrorContains(t, err, "database is locked")
+
+	require.NoError(t, other.Close())
+
+	require.NoError(t, cleaner.Close())
+
+	assertFilesEqual(t, want, path)
+	assert.FileExists(t, path+"-shm")
+
+	// The frames hold the instance row of the store that stopped.
+	db := openReadOnly(t, path)
+
+	assert.Equal(t, 1, countInstances(t, db))
+}
+
+func TestOpenWALCleaner_MissingFile(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "stats.db")
+
+	_, err := eventstore.OpenWALCleaner(path)
+	require.ErrorContains(t, err, "unable to open database file")
+
+	assert.NoFileExists(t, path)
 }
 
 // A reader that runs as another user can keep the `-wal` and `-shm`
