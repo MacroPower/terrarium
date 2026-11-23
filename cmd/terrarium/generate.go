@@ -69,6 +69,12 @@ func warnICMPFamilyMismatches(ctx context.Context, cfg *config.Config) {
 // rules are applied directly via nftables netlink in [Init], not
 // written to files. The parsed [*Config] is returned so callers can
 // reuse it without re-parsing.
+//
+// The MITM leaves are new on every call. Generate reuses the CA in
+// usr.CADir, as [certs.LoadOrGenerateCA] describes. Clients that
+// trust the CA therefore keep working after a restart and after a
+// reload of the daemon. Such clients include the container images
+// that hold the CA certificate.
 func Generate(ctx context.Context, usr *config.User, vmMode bool) (*config.Config, error) {
 	data, err := os.ReadFile(usr.ConfigPath)
 	if err != nil {
@@ -85,7 +91,12 @@ func Generate(ctx context.Context, usr *config.User, vmMode bool) (*config.Confi
 
 	certsDir := ""
 	if len(mitmRules) > 0 {
-		err := certs.Generate(mitmRules, usr.CADir, usr.CertsDir)
+		_, _, err := certs.LoadOrGenerateCA(usr.CADir)
+		if err != nil {
+			return nil, fmt.Errorf("loading CA: %w", err)
+		}
+
+		err = certs.GenerateLeaves(mitmRules, usr.CADir, usr.CertsDir)
 		if err != nil {
 			return nil, fmt.Errorf("generating certs: %w", err)
 		}

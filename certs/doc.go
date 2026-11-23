@@ -7,11 +7,12 @@
 // certificates signed by that CA. Only domains with L7 restrictions
 // receive leaf certs, and unrestricted domains pass through without MITM.
 //
-// Container mode calls [Generate], which creates a new CA on every
-// start, because the CA lives only as long as the container. Proxy mode
-// calls [LoadOrGenerateCA] and [GenerateLeaves] to reuse a stored CA,
-// because clients on the host keep the CA in their trust stores. Only
-// the owner can read the CA key file.
+// Terrarium calls [LoadOrGenerateCA] and then [GenerateLeaves] in
+// every mode. [LoadOrGenerateCA] reuses a stored CA, because clients
+// keep the CA in their trust stores. Such clients include the tools on
+// the host of a proxy and the container images that hold the CA of a
+// daemon. [GenerateLeaves] creates new leaves on every call. Only the
+// owner can read the CA key file.
 //
 // To make the generated CA trusted inside the container, the bundle
 // functions locate the system CA certificate file (checking SSL_CERT_FILE,

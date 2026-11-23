@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"log"
 	"log/slog"
@@ -16,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"go.jacobcolvin.com/terrarium/accesslog"
+	"go.jacobcolvin.com/terrarium/certs"
 	"go.jacobcolvin.com/terrarium/config"
 	"go.jacobcolvin.com/terrarium/envoy"
 )
@@ -255,6 +258,95 @@ func TestGenerateWarnsICMPFamilyMismatch(t *testing.T) {
 	assert.Contains(t, out, "level=WARN")
 	assert.Contains(t, out, icmpFamilyMismatchWarning)
 	assert.Contains(t, out, "list=egress rule_index=0 icmp_family=IPv6 cidr_family=IPv4")
+}
+
+// mitmDomain is the domain of the rule in [mitmPolicy].
+const mitmDomain = "example.com"
+
+// mitmPolicy is a policy with one L7 rule on port 443. [Generate]
+// creates a MITM leaf for [mitmDomain] from it.
+const mitmPolicy = "egress:\n" +
+	"  - toFQDNs:\n" +
+	"      - matchName: " + mitmDomain + "\n" +
+	"    toPorts:\n" +
+	"      - ports:\n" +
+	"          - port: \"443\"\n" +
+	"        rules:\n" +
+	"          http:\n" +
+	"            - method: GET\n"
+
+// requireLeafOfCA fails the test when the CA certificate in caPEM did
+// not sign the leaf certificate of [mitmDomain] in certsDir. It
+// returns the PEM of the leaf.
+func requireLeafOfCA(t *testing.T, caPEM []byte, certsDir string) []byte {
+	t.Helper()
+
+	roots := x509.NewCertPool()
+	require.True(t, roots.AppendCertsFromPEM(caPEM), "the CA certificate must parse")
+
+	leafPEM, err := os.ReadFile(filepath.Join(certsDir, mitmDomain, "cert.pem")) //nolint:gosec // test path.
+	require.NoError(t, err)
+
+	block, _ := pem.Decode(leafPEM)
+	require.NotNil(t, block, "the leaf must hold a PEM block")
+
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	require.NoError(t, err)
+
+	_, err = leaf.Verify(x509.VerifyOptions{Roots: roots, DNSName: mitmDomain})
+	require.NoError(t, err, "the stored CA must sign the leaf")
+
+	return leafPEM
+}
+
+// TestGenerateKeepsCA checks that a second [Generate] keeps the CA of
+// the first one and creates a new leaf from it. Clients that stored
+// the CA certificate after the first call must trust the leaf of the
+// second call.
+func TestGenerateKeepsCA(t *testing.T) {
+	t.Parallel()
+
+	if certs.FindCABundle() == "" {
+		t.Skip("no system CA bundle")
+	}
+
+	dir := t.TempDir()
+
+	usr := &config.User{
+		ConfigPath:      filepath.Join(dir, "config.yaml"),
+		CADir:           filepath.Join(dir, "ca"),
+		CertsDir:        filepath.Join(dir, "certs"),
+		EnvoyConfigPath: filepath.Join(dir, "envoy.yaml"),
+	}
+	require.NoError(t, os.WriteFile(usr.ConfigPath, []byte(mitmPolicy), 0o600))
+
+	caCertPath := filepath.Join(usr.CADir, "ca.pem")
+	caKeyPath := filepath.Join(usr.CADir, "ca-key.pem")
+
+	_, err := Generate(t.Context(), usr, false)
+	require.NoError(t, err)
+
+	caCert, err := os.ReadFile(caCertPath) //nolint:gosec // test path.
+	require.NoError(t, err)
+
+	caKey, err := os.ReadFile(caKeyPath) //nolint:gosec // test path.
+	require.NoError(t, err)
+
+	firstLeaf := requireLeafOfCA(t, caCert, usr.CertsDir)
+
+	_, err = Generate(t.Context(), usr, false)
+	require.NoError(t, err)
+
+	got, err := os.ReadFile(caCertPath) //nolint:gosec // test path.
+	require.NoError(t, err)
+	assert.Equal(t, string(caCert), string(got), "the second call must keep the CA certificate")
+
+	got, err = os.ReadFile(caKeyPath) //nolint:gosec // test path.
+	require.NoError(t, err)
+	assert.Equal(t, string(caKey), string(got), "the second call must keep the CA key")
+
+	secondLeaf := requireLeafOfCA(t, caCert, usr.CertsDir)
+	assert.NotEqual(t, string(firstLeaf), string(secondLeaf), "the second call must create a new leaf")
 }
 
 func TestGenerateDeterministicOutput(t *testing.T) {

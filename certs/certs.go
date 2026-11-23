@@ -101,9 +101,9 @@ func GenerateCA(dir string) (string, string, error) {
 // matches it, and the certificate outlives a new leaf from
 // [GenerateLeaf]. Otherwise it generates a new pair with [GenerateCA].
 //
-// Reusing the CA keeps it trusted across restarts by clients that
-// stored it, such as a keychain entry or an exported CA bundle. To
-// rotate the CA, delete dir.
+// Reusing the CA keeps it trusted across restarts and reloads by
+// clients that stored it, such as a keychain entry, an exported CA
+// bundle, or a container image. To rotate the CA, delete dir.
 func LoadOrGenerateCA(dir string) (string, string, error) {
 	certPath := filepath.Join(dir, caCertFile)
 	keyPath := filepath.Join(dir, caKeyFile)
@@ -260,19 +260,6 @@ func GenerateLeaf(caDir, certsDir, domain string) error {
 	}
 
 	return nil
-}
-
-// Generate generates a new CA and leaf certificates for all restricted
-// rules (those with path or method constraints), and skips
-// unrestricted domains. To keep an existing CA, call
-// [LoadOrGenerateCA] and then [GenerateLeaves].
-func Generate(rules []config.ResolvedRule, caDir, certsDir string) error {
-	_, _, err := GenerateCA(caDir)
-	if err != nil {
-		return fmt.Errorf("generating CA: %w", err)
-	}
-
-	return GenerateLeaves(rules, caDir, certsDir)
 }
 
 // GenerateLeaves generates a leaf certificate, signed by the CA in

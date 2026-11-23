@@ -355,11 +355,14 @@ func TestGenerateLeafCert(t *testing.T) {
 	_ = certsDir
 }
 
-func TestGenerateCerts(t *testing.T) {
+func TestGenerateLeaves(t *testing.T) {
 	t.Parallel()
 
 	caDir := t.TempDir()
 	certsDir := t.TempDir()
+
+	_, _, err := certs.GenerateCA(caDir)
+	require.NoError(t, err)
 
 	rules := []config.ResolvedRule{
 		{Domain: "api.example.com", HTTPRules: []config.ResolvedHTTPRule{{Path: "/v1/"}}},
@@ -367,14 +370,7 @@ func TestGenerateCerts(t *testing.T) {
 		{Domain: "internal.example.com", HTTPRules: []config.ResolvedHTTPRule{{Path: "/api/"}, {Path: "/health"}}},
 	}
 
-	err := certs.Generate(rules, caDir, certsDir)
-	require.NoError(t, err)
-
-	// CA should exist.
-	_, err = os.Stat(filepath.Join(caDir, "ca.pem"))
-	require.NoError(t, err)
-
-	_, err = os.Stat(filepath.Join(caDir, "ca-key.pem"))
+	err = certs.GenerateLeaves(rules, caDir, certsDir)
 	require.NoError(t, err)
 
 	// Path-restricted domains should have certs.

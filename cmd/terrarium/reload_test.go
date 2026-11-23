@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"go.jacobcolvin.com/terrarium/accesslog"
+	"go.jacobcolvin.com/terrarium/certs"
 	"go.jacobcolvin.com/terrarium/config"
 	"go.jacobcolvin.com/terrarium/dnsproxy"
 	"go.jacobcolvin.com/terrarium/dnstest"
@@ -430,6 +431,73 @@ stats:
 
 		assert.NotEqual(t, string(caCert), string(installed), "the reload installed the CA certificate at %s", path)
 	}
+}
+
+// TestReloadInfrastructureKeepsCA checks that a reload with an
+// L7-restricted rule keeps the CA that the CA directory holds.
+// Container images hold the CA certificate, so their TLS connections
+// fail after a reload that creates another CA.
+//
+// The reload changes a startup-only stats field. The daemon therefore
+// rejects it after [Generate] has run and before the steps that need
+// root and nftables.
+func TestReloadInfrastructureKeepsCA(t *testing.T) {
+	t.Parallel()
+
+	if certs.FindCABundle() == "" {
+		t.Skip("no system CA bundle")
+	}
+
+	dir := t.TempDir()
+
+	usr := config.NewUser()
+	usr.ConfigPath = filepath.Join(dir, "config.yaml")
+	usr.EnvoyConfigPath = filepath.Join(dir, "envoy", "envoy.yaml")
+	usr.CADir = filepath.Join(dir, "ca")
+	usr.CertsDir = filepath.Join(dir, "certs")
+
+	content := mitmPolicy +
+		"stats:\n" +
+		"  enabled: true\n" +
+		"  firewall:\n" +
+		"    nflogGroup: 5001\n"
+	require.NoError(t, os.WriteFile(usr.ConfigPath, []byte(content), 0o644))
+
+	// The start of the daemon created this CA, and the images hold
+	// its certificate.
+	caCertPath, caKeyPath, err := certs.GenerateCA(usr.CADir)
+	require.NoError(t, err)
+
+	caCert, err := os.ReadFile(caCertPath) //nolint:gosec // test path.
+	require.NoError(t, err)
+
+	caKey, err := os.ReadFile(caKeyPath) //nolint:gosec // test path.
+	require.NoError(t, err)
+
+	// The reload must stop before it reaches these parts. They do not
+	// run, so a reload that stops them fails the test.
+	inf := &infra{
+		envoyProc:    &envoyProcess{},
+		dnsProxy:     &dnsproxy.Proxy{},
+		drainTimeout: 30 * time.Second,
+		boundStats:   boundStats{enabled: true, nflogGroup: 5000},
+	}
+
+	err = reloadInfrastructure(t.Context(), usr, firewall.UIDs{VMMode: true}, inf)
+	require.ErrorIs(t, err, ErrReloadRejected)
+	require.ErrorIs(t, err, ErrReloadNFLogGroupChanged)
+
+	got, err := os.ReadFile(caCertPath) //nolint:gosec // test path.
+	require.NoError(t, err)
+	assert.Equal(t, string(caCert), string(got), "the reload must keep the CA certificate")
+
+	got, err = os.ReadFile(caKeyPath) //nolint:gosec // test path.
+	require.NoError(t, err)
+	assert.Equal(t, string(caKey), string(got), "the reload must keep the CA key")
+
+	// The reload generated the leaf, and the CA of the images must
+	// have signed it.
+	requireLeafOfCA(t, caCert, usr.CertsDir)
 }
 
 // TestReloadPolicySnapshots runs reloads against a store that holds

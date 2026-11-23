@@ -873,7 +873,7 @@ reload each take longer by the time of the wait.
 
 A reload waits before it changes the installed CA certificate, the rules,
 the DNS proxy, or Envoy. During the wait, the daemon therefore runs the
-previous config unchanged. After the wait, the reload installs the new CA
+previous config unchanged. After the wait, the reload installs the CA
 certificate and replaces the rules and the DNS proxy. It then stops the old
 Envoy. The store might not hold the events of the requests that the old
 Envoy completes between the end of the wait and its stop.
@@ -1603,6 +1603,16 @@ isolated filesystems and need separate configuration:
 - Build into image: copy and run `update-ca-certificates`
 - Non-L7 rules: if rules only use FQDN/CIDR selectors without L7 matchers
   (paths/methods/headers), no MITM occurs and no CA is needed
+
+The daemon keeps its CA in `--ca-dir`, which defaults to
+`$XDG_DATA_HOME/terrarium/ca` or `~/.local/share/terrarium/ca`. It reuses that
+CA on every start and on every reload, so an image that holds the CA
+certificate keeps working after a reload. The daemon replaces the CA when the
+stored files do not form a valid pair, or when the CA expires within a year.
+After the daemon replaces the CA, rebuild each image that holds the CA
+certificate. Also restart each process that loaded `/etc/terrarium/ca.pem`
+before the replacement. To rotate the CA, delete the directory and run
+`terrarium daemon reload`.
 
 MITM inspection also requires a system CA bundle on the host, which Envoy
 uses to verify upstream server certificates when it re-encrypts traffic.

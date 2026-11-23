@@ -273,11 +273,11 @@ type reloadInputs struct {
 //     the reload, and the trust store still holds the CA certificate
 //     of that Envoy, so the caller keeps running.
 //   - [replaceInfrastructure] waits for the last events of the
-//     running Envoy, installs the new CA certificate, and replaces
-//     the running parts. Every other error comes from that
-//     phase. The daemon is then between the two configs, so the
-//     caller must shut down. The nftables rules or the guard table
-//     keep the VM fail-closed.
+//     running Envoy, installs the CA certificate, and replaces the
+//     running parts. Every other error comes from that phase. The
+//     daemon is then between the two configs, so the caller must
+//     shut down. The nftables rules or the guard table keep the VM
+//     fail-closed.
 //
 // After an error from [replaceInfrastructure], reloadInfrastructure
 // removes the Envoy bootstrap that [prepareReload] generated. See
@@ -400,10 +400,15 @@ func removeEnvoyBootstrap(path string) error {
 // that those steps reject reads nothing else from the host, and it
 // does not change the mode of a directory.
 //
-// It does write files. [Generate] replaces the Envoy bootstrap, the
-// CA certificate in usr.CADir, and the certificates in usr.CertsDir.
-// The running Envoy keeps the bootstrap and the certificates that it
-// loaded at its start.
+// It does write files. [Generate] replaces the Envoy bootstrap and
+// the leaf certificates in usr.CertsDir. The running Envoy keeps the
+// bootstrap and the certificates that it loaded at its start.
+//
+// [Generate] keeps the CA in usr.CADir, so the new leaves have the
+// issuer of the leaves that the running Envoy serves. Clients that
+// stored the CA certificate before the reload trust the new leaves.
+// [Generate] creates a new CA only when [certs.LoadOrGenerateCA]
+// cannot reuse the stored CA.
 func prepareReload(
 	ctx context.Context, usr *config.User, uids firewall.UIDs, bound boundStats,
 ) (*reloadInputs, error) {
@@ -449,10 +454,10 @@ func prepareReload(
 	}, nil
 }
 
-// replaceInfrastructure installs the CA certificate that
-// [prepareReload] generated and applies the nftables rules of in. It
-// then replaces the DNS proxy and Envoy of inf with ones that run the
-// config of in.
+// replaceInfrastructure installs the CA certificate in usr.CADir,
+// which [prepareReload] kept or created, and applies the nftables
+// rules of in. It then replaces the DNS proxy and Envoy of inf with
+// ones that run the config of in.
 //
 // Before the first of these steps, replaceInfrastructure waits for
 // the last events of the running Envoy with
@@ -463,10 +468,11 @@ func prepareReload(
 // stops that Envoy without another wait.
 //
 // It stops at the first step that does not succeed and returns the
-// error of that step. The daemon is then between the two configs. The
-// trust store can hold a CA certificate that did not sign the
-// certificates of the running Envoy. The rules can be missing, and
-// the DNS proxy or Envoy can have stopped without a replacement.
+// error of that step. The daemon is then between the two configs.
+// After a reload that created a new CA, the trust store can hold a CA
+// certificate that did not sign the certificates of the running
+// Envoy. The rules can be missing, and the DNS proxy or Envoy can
+// have stopped without a replacement.
 //
 // Every part that inf names still runs. [replaceDNSProxy] and
 // [replaceEnvoy] each clear a part from inf when they stop the part,
@@ -478,15 +484,19 @@ func replaceInfrastructure(
 
 	// Envoy drops the events that it still holds when it stops, so
 	// the reload waits for them first. The running Envoy matches only
-	// the CA certificate and the rules of the previous config. During
-	// a wait after the CA install, clients that trust only the new CA
-	// certificate reject the certificates of that Envoy.
+	// the rules of the previous config and the CA certificate that
+	// the trust store holds. When the reload created a new CA, the
+	// install replaces that certificate. During a wait after the
+	// install, clients that trust only the new CA certificate reject
+	// the certificates of that Envoy.
 	inf.waitForEnvoyFlush(ctx)
 
-	// Install the CA cert if MITM certs were generated. Until this
-	// function replaces Envoy, the running Envoy serves certificates
-	// of the previous CA. The install therefore belongs to the phase
-	// whose errors shut the daemon down.
+	// Install the CA cert if MITM certs were generated. The reload
+	// keeps the stored CA, so the install usually writes the
+	// certificate that the trust store holds. When the reload created
+	// a new CA, the running Envoy serves certificates of the previous
+	// CA until this function replaces Envoy. The install therefore
+	// belongs to the phase whose errors shut the daemon down.
 	caCertPath := usr.CADir + "/ca.pem"
 
 	_, err := os.Stat(caCertPath)
