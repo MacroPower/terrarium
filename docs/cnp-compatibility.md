@@ -52,9 +52,15 @@ egress:
               path: "/v1/.*"
               host: "api\\.example\\.com"
               headers:
-                # Each entry is a header name. A name that is not an HTTP
-                # token is rejected, and so is an entry with a value.
+                # An entry without a space is a header name, and the rule
+                # requires the header with any value. A name that is not an
+                # HTTP token is rejected.
                 - "X-Request-Id"
+                # An entry with a space holds a name and a value, and the
+                # rule requires exactly that value. An entry that ends with
+                # its first space is rejected, and so is a value with a
+                # control character other than a tab.
+                - "X-My-Header: true"
               headerMatches:
                 # Secret references on headerMatches are rejected.
                 # A name that is not an HTTP token is rejected, and so is a
@@ -293,12 +299,21 @@ HTTP path and method regex patterns are capped at 1000 characters. Cilium has
 no explicit length limit. These regexes compile into RE2 matchers in Envoy's
 route config; bounding prevents denial-of-service from pathological regexes.
 
+Terrarium reads each `headers` entry as Cilium does. Each entry without a space
+is a header name, and the HTTP rule checks only that the request holds the
+header. Each entry with a space, such as `X-My-Header: true`, holds a name and
+a value. The name is the text before the first space, without each `:` at its
+end, and the value is the text after that space. The HTTP rule then requires
+the header with exactly that value. A `headerMatches` entry with that `name`
+and that `value`, and without a `mismatch` action, gives the same result.
+
 Terrarium rejects some header names and header values. Cilium accepts every
 name and every value. This table lists what each field of an HTTP rule can hold:
 
 | Field                                  | Content                                                                                             | Maximum length                                                        |
 | -------------------------------------- | --------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
-| Each entry of `headers`                | An HTTP token, after an optional `:`                                                                | 16384 bytes                                                           |
+| The name of a `headers` entry          | An HTTP token, after an optional `:`                                                                | 16384 bytes                                                           |
+| The value of a `headers` entry         | The content of the `value` of a `headerMatches` entry, and one or more bytes                        | 16384 bytes                                                           |
 | The `name` of a `headerMatches` entry  | An HTTP token, after an optional `:`                                                                | 16384 bytes                                                           |
 | The `value` of a `headerMatches` entry | UTF-8 text without a control character other than a tab, and without a space or a tab at either end | 16384 bytes, and each `%` of an `ADD` or `REPLACE` value counts twice |
 
@@ -329,11 +344,11 @@ Terrarium rejects the other names and values for these reasons:
 The YAML block scalar `|` ends the value with a line feed, so write `|-`, which
 removes the line feed.
 
-Terrarium reads each `headers` entry as a header name, and the HTTP rule checks
-only that the request holds the header. Cilium also accepts an entry with a
-name and a value, such as `X-My-Header: true`, and it then compares the value.
-Terrarium rejects that entry, because the entry is not an HTTP token. Write a
-`headerMatches` entry with the `name` and the `value` instead.
+Terrarium rejects a `headers` entry that ends with its first space, such as
+`"X-My-Header: "`. Cilium compares the header of such an entry with the empty
+value. Terrarium cannot require the empty value, because its Envoy routes
+cannot tell a header with an empty value from a header that the request lacks.
+To require the header with any value, write the entry without the space.
 
 A `headerMatches` entry with `mismatch: ADD` works as in Cilium. When the
 request header is missing or holds another value, Terrarium adds the value of
@@ -355,8 +370,9 @@ another value.
 
 Envoy rejects some requests before it reads their header values. For example,
 Envoy answers a request for an upgrade other than WebSocket with status 403.
-When a `headerMatches` entry of the policy has a `value`, Envoy might write no
-line for such a request, even when a `LOG` header of the request mismatches.
+When a `headers` entry or a `headerMatches` entry of the policy has a value,
+Envoy might not write a line for such a request, even when a `LOG` header of
+the request mismatches.
 
 The following table names the stream that receives the lines in each mode.
 
@@ -397,12 +413,12 @@ Terrarium denies that request, and `LOG` logs it. `ADD` and `REPLACE` add the
 header with an empty value. `DELETE` has no header to remove, so an entry with
 `mismatch: DELETE` and no `value` changes no request.
 
-A `headerMatches` entry with a `value` compares a repeated header as in Cilium.
-When a request holds the header more than one time, Terrarium joins the values
-with commas, in the order of the request. Terrarium then compares the result
-with the `value` of the entry. A request that holds `X-Val: one` and
-`X-Val: two` therefore matches the value `one,two`, and it mismatches the value
-`one`.
+A `headerMatches` entry with a `value` compares a repeated header as in Cilium,
+and so does a `headers` entry with a value. When a request holds the header
+more than one time, Terrarium joins the values with commas, in the order of the
+request. Terrarium then compares the result with the value of the entry. A
+request that holds `X-Val: one` and `X-Val: two` therefore matches the value
+`one,two`, and it mismatches the value `one`.
 
 The HTTP rules that one request can match can hold at most 8 `headerMatches`
 entries that use `ADD`, `LOG`, or `DELETE` with a `value` as the `mismatch`
@@ -522,9 +538,10 @@ both. The proof holds in either of two cases.
   `.*\.json` and `.*\.xml`. Terrarium compares the `host` patterns in the form
   of the Envoy route, which accepts a port after the host.
 - **Header values:** Each rule has a `headerMatches` entry without a `mismatch`
-  action for one header, and the two entries require different `value`s. No
-  rule for the domain and port changes that header with a `mismatch` action. A
-  rule that changes the header can make a request match the other `value`.
+  action for one header, and the two entries require different `value`s. A
+  `headers` entry with a value counts as such an entry. No rule for the domain
+  and port changes that header with a `mismatch` action. A rule that changes
+  the header can make a request match the other `value`.
 
 Two patterns that start with different literal text, such as `/items/1` and
 `/items/2`, or `/a/.*` and `/b/.*`, share no text. Terrarium proves that case for

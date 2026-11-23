@@ -166,12 +166,12 @@ func mitmFilterChainName(sn string) string {
 // version. An HTTP/1.0 request without a Host header names no host to
 // match, so Envoy answers it with status 400.
 //
-// When a headerMatches entry of rule has a value, the first HTTP
+// When a HeaderMatches entry of rule has a value, the first HTTP
 // filter of the chain is the filter of [headerValueFilter]. That
 // filter stores the header values that the routes compare.
 //
 // The access loggers of the connection manager are accessLog and, when
-// a headerMatches entry of rule has the LOG mismatch action, the logger
+// a HeaderMatches entry of rule has the LOG mismatch action, the logger
 // of [withMismatchAccessLog].
 //
 // The chain has the name that [mitmFilterChainName] returns for the

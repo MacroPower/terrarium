@@ -912,19 +912,29 @@ Each snapshot holds these values:
 
 The YAML is the config as terrarium parsed and normalized it, not the bytes
 of the config file. For example, it holds each FQDN in lowercase. Every rule
-of `egress` and of `egressDeny` keeps its index, and terrarium accepts the
-YAML as a config file.
+of `egress` and of `egressDeny` keeps its index. Terrarium accepts the YAML as
+a config file, except in one case that the redaction of header values causes.
 
 The store also records the path of the config file for each instance. For a
 proxy, it records a name that holds the listen address, such as
 `127.0.0.1-8080`. The name tells apart two proxies that write to one
 database.
 
-Each snapshot holds `<redacted>` in place of every `headerMatches[].value`
-that the policy sets. The header values of a policy can be credentials, and
-the sandboxed user can read the database. Each entry without a `value` stays
+Each snapshot holds `<redacted>` in place of every header value that the
+policy sets. The header values are each `headerMatches[].value` and the value
+of each `headers` entry that has one, so the entry `X-Api-Key: abc` becomes
+`X-Api-Key: <redacted>`. The header values of a policy can be credentials, and
+the sandboxed user can read the database. Each entry without a value stays
 without one, so you can tell a redacted value from a value that the policy
 does not set.
+
+The redaction can make terrarium reject the YAML of a snapshot as a config
+file. Two HTTP rules with a `mismatch` action can require different values of
+one header. Terrarium then proves that one request cannot match both rules, as
+[L7 HTTP rule constraints](docs/cnp-compatibility.md#l7-http-rule-constraints)
+describes. The YAML holds `<redacted>` in place of both values, so that proof
+fails for the YAML. When no other proof holds for the two rules, terrarium
+might reject the YAML.
 
 `retention.maxAge` bounds the snapshots too. Terrarium removes a snapshot
 when the snapshot and a later snapshot of the same instance are both older
@@ -1159,12 +1169,13 @@ the SHA-256 of each snapshot of one run. Each run records one snapshot at
 its start and one after each reload. `changed` is `false` for a snapshot with
 the same SHA-256 as the snapshot before it, which is a reload that did not
 change the stored YAML. The stored YAML holds `<redacted>` in place of each
-`headerMatches[].value`, so a reload that changes only a header value has
+header value, so a reload that changes only a header value has
 `changed` set to `false`. To read the policy of a snapshot, call `get_policy` with
 its `applied_at` as `at` and the `instance` of the result as `instance`.
 
-The store holds `<redacted>` in place of each `headerMatches[].value` of a
-policy, so the policy tools return `<redacted>` and never the header value.
+The store holds `<redacted>` in place of each header value that a `headers`
+entry or a `headerMatches` entry of a policy sets. The policy tools therefore
+return `<redacted>` and never the header value.
 
 The policy tools return a result without a snapshot, not an error, when the
 store holds no snapshot for the call. The `message` of the result says so.

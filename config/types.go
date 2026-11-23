@@ -519,11 +519,25 @@ type HTTPRule struct {
 	// matched against the Host header (e.g. "api\\.example\\.com",
 	// ".*\\.example\\.com").
 	Host string `yaml:"host,omitempty"`
-	// Headers is a list of header names that must be present in the
-	// request (presence check). Each entry is a header field name, and
-	// the rule does not inspect the value of the header. Validation
-	// returns [ErrHeaderNameInvalid] for an entry that is not a valid
-	// header name, such as an empty entry.
+	// Headers is a list of headers that the request must hold. Each
+	// entry has one of two forms, as in Cilium.
+	//
+	// An entry without a space is a header name, such as "X-A". The
+	// request must hold that header, with any value.
+	//
+	// An entry with a space holds a header name before its first space
+	// and a header value after that space, such as "X-A: 1". The name
+	// loses each ":" at its end. The request must hold the header with
+	// exactly that value. Such an entry compares the header as a
+	// [HeaderMatch] with the same Name and Value and without a Mismatch
+	// action does.
+	//
+	// Validation returns [ErrHeaderNameInvalid] for an entry whose name
+	// is not a valid header name, such as an empty entry. It returns
+	// [ErrHeaderValueInvalid] for an entry whose value is not a valid
+	// header value, such as a value that starts with a second space.
+	// It returns [ErrHeaderValueEmpty] for an entry that ends with its
+	// first space.
 	Headers []string `yaml:"headers,omitempty"`
 	// HeaderMatches specifies header name/value constraints. The
 	// request must contain the named header with the specified value
@@ -557,10 +571,10 @@ type HTTPRule struct {
 // Validation checks each name and each value. It returns
 // [ErrHeaderNameInvalid] for a Name that is not an HTTP token after an
 // optional ":", or that is longer than 16384 bytes. It returns
-// [ErrHeaderMatchValueInvalid] for a Value that is not valid UTF-8 or
+// [ErrHeaderValueInvalid] for a Value that is not valid UTF-8 or
 // that is longer than 16384 bytes. Each "%" of the Value of an ADD or
 // REPLACE entry counts as two bytes. Validation also returns
-// [ErrHeaderMatchValueInvalid] for a Value that holds a control
+// [ErrHeaderValueInvalid] for a Value that holds a control
 // character other than a tab, or that starts or ends with a space or a
 // tab.
 //
@@ -596,7 +610,7 @@ type HeaderMatch struct {
 	Name string `yaml:"name"`
 	// Value is the expected header value. When Value is empty, the
 	// entry matches on the presence of the header.
-	// [ErrHeaderMatchValueInvalid] describes a valid value.
+	// [ErrHeaderValueInvalid] describes a valid value.
 	Value string `yaml:"value,omitempty"`
 }
 
@@ -638,6 +652,11 @@ type TCPForward struct {
 // matches any HTTP rule of a toPorts entry passes. It gets the
 // mismatch actions of every rule that it matches. See
 // [MismatchRuleSets] for the sets of rules that one request can match.
+//
+// Headers holds the entries of the Headers list of the [HTTPRule] that
+// are header names. HeaderMatches holds each entry of that list that
+// has a value, as a [HeaderMatch] without a Mismatch action. The
+// HeaderMatches entries of the [HTTPRule] follow them.
 type ResolvedHTTPRule struct {
 	Method        string        // empty = any method
 	Path          string        // empty = any path

@@ -1206,6 +1206,30 @@ func TestGenerateEnvoyFromConfig(t *testing.T) {
 			},
 			notWant: []string{"present_match", `name: "X-Token"`},
 		},
+		"headers entry with a value": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "api.example.com"}},
+				ToPorts: []config.PortRule{{
+					Ports: []config.Port{{Port: "443"}, {Port: "80"}},
+					Rules: &config.L7Rules{HTTP: []config.HTTPRule{
+						{Headers: []string{"X-My-Header: true", "X-Trace"}},
+					}},
+				}},
+			})},
+			certsDir:     "/etc/terrarium/certs",
+			caBundlePath: "/etc/ssl/bundle.pem",
+			want: []string{
+				"restricted_api.example.com",
+				"%CEL(request.headers['x-my-header'])%",
+				"key: terrarium.header_value.x-my-header",
+				`exact: "true"`,
+				`name: "X-Trace"`,
+				"present_match: true",
+				"direct_response",
+				"403",
+			},
+			notWant: []string{"X-My-Header"},
+		},
 		"headers combined with method and path": {
 			cfg: &config.Config{Egress: egressRules(config.EgressRule{
 				ToFQDNs: []config.FQDNSelector{{MatchName: "api.example.com"}},

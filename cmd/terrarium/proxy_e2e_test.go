@@ -2034,6 +2034,184 @@ func TestProxyE2EHeaderMatchWithoutValue(t *testing.T) {
 	}, headerMismatchLines(t, stderrPath))
 }
 
+// TestProxyE2EHeadersEntries checks rules whose headers entries have a
+// value, such as "X-Val: true". The proxy must treat each request as
+// Cilium does. Such an entry holds the name of the header before its
+// first space and the value after it. The name loses each ":" at its
+// end. The proxy forwards a request only when the header holds exactly
+// that value. An entry without a space matches each request that holds
+// the header, with any value.
+//
+//nolint:paralleltest // e2e tests bind fixed ports and run envoy subprocesses.
+func TestProxyE2EHeadersEntries(t *testing.T) {
+	requireEnvoy(t)
+	requireUDPLoopback(t)
+
+	// The proxy forwards plain HTTP to port 80 only. Binding port 80
+	// needs CAP_NET_BIND_SERVICE or a permissive
+	// ip_unprivileged_port_start.
+	lc := net.ListenConfig{}
+
+	probe, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:80")
+	if err != nil {
+		t.Skipf("cannot bind 127.0.0.1:80: %v", err)
+	}
+
+	require.NoError(t, probe.Close())
+
+	// The body of each response holds the values of both headers, as
+	// [startHeaderListServer] describes.
+	startHTTPServer(t, "127.0.0.1:80", headerListHandler(t, "X-Val", "X-Other"))
+
+	dnsAddr := dnstest.StartServer(t, "127.0.0.1")
+
+	policy := "egress:\n" +
+		"  - toFQDNs:\n" +
+		"      - matchName: test.example\n" +
+		"    toPorts:\n" +
+		"      - ports:\n" +
+		"          - port: \"80\"\n" +
+		"        rules:\n" +
+		"          http:\n" +
+		"            - path: /value/.*\n" +
+		"              headers:\n" +
+		"                - \"X-Val: true\"\n" +
+		"            - path: /bare/.*\n" +
+		"              headers:\n" +
+		"                - \"X-Val true\"\n" +
+		"            - path: /phrase/.*\n" +
+		"              headers:\n" +
+		"                - \"X-Val: two words: here\"\n" +
+		"            - path: /both/.*\n" +
+		"              headers:\n" +
+		"                - \"X-Val: true\"\n" +
+		"                - X-Other\n" +
+		"            - path: /name/.*\n" +
+		"              headers:\n" +
+		"                - X-Val\n"
+
+	// A request holds one field of a header for each of its values.
+	tests := map[string]struct {
+		headers    map[string][]string
+		path       string
+		want       string
+		wantStatus int
+	}{
+		"a value forwards a request whose header holds it": {
+			path:       "/value/match",
+			headers:    map[string][]string{"X-Val": {"true"}},
+			wantStatus: http.StatusOK,
+			want:       "X-Val=[\"true\"]\nX-Other=[]\n",
+		},
+		"a value denies a request whose header holds another value": {
+			path:       "/value/other",
+			headers:    map[string][]string{"X-Val": {"false"}},
+			wantStatus: http.StatusForbidden,
+		},
+		"a value denies a request whose header holds more text": {
+			path:       "/value/longer",
+			headers:    map[string][]string{"X-Val": {"true or false"}},
+			wantStatus: http.StatusForbidden,
+		},
+		"a value denies a request whose header holds the whole entry": {
+			path:       "/value/entry",
+			headers:    map[string][]string{"X-Val": {"X-Val: true"}},
+			wantStatus: http.StatusForbidden,
+		},
+		"a value denies a request without the header": {
+			path:       "/value/missing",
+			wantStatus: http.StatusForbidden,
+		},
+		"a value denies a request that holds it in two fields": {
+			path:       "/value/twice",
+			headers:    map[string][]string{"X-Val": {"true", "true"}},
+			wantStatus: http.StatusForbidden,
+		},
+		"an entry without a colon forwards a request whose header holds the value": {
+			path:       "/bare/match",
+			headers:    map[string][]string{"X-Val": {"true"}},
+			wantStatus: http.StatusOK,
+			want:       "X-Val=[\"true\"]\nX-Other=[]\n",
+		},
+		"an entry without a colon denies a request whose header holds another value": {
+			path:       "/bare/other",
+			headers:    map[string][]string{"X-Val": {"false"}},
+			wantStatus: http.StatusForbidden,
+		},
+		"a value with spaces forwards a request whose header holds it": {
+			path:       "/phrase/match",
+			headers:    map[string][]string{"X-Val": {"two words: here"}},
+			wantStatus: http.StatusOK,
+			want:       "X-Val=[\"two words: here\"]\nX-Other=[]\n",
+		},
+		"a value with spaces denies a request whose header holds its first word": {
+			path:       "/phrase/first",
+			headers:    map[string][]string{"X-Val": {"two"}},
+			wantStatus: http.StatusForbidden,
+		},
+		"a value and a name forward a request with both headers": {
+			path:       "/both/match",
+			headers:    map[string][]string{"X-Val": {"true"}, "X-Other": {"any"}},
+			wantStatus: http.StatusOK,
+			want:       "X-Val=[\"true\"]\nX-Other=[\"any\"]\n",
+		},
+		"a value and a name deny a request without the named header": {
+			path:       "/both/missing",
+			headers:    map[string][]string{"X-Val": {"true"}},
+			wantStatus: http.StatusForbidden,
+		},
+		"a value and a name deny a request whose header holds another value": {
+			path:       "/both/other",
+			headers:    map[string][]string{"X-Val": {"false"}, "X-Other": {"any"}},
+			wantStatus: http.StatusForbidden,
+		},
+		"a name forwards a request whose header holds any value": {
+			path:       "/name/any",
+			headers:    map[string][]string{"X-Val": {"false"}},
+			wantStatus: http.StatusOK,
+			want:       "X-Val=[\"false\"]\nX-Other=[]\n",
+		},
+		"a name denies a request without the header": {
+			path:       "/name/missing",
+			wantStatus: http.StatusForbidden,
+		},
+	}
+
+	proxyURL, _ := startProxy(t, policy, dnsAddr)
+	client := proxyClient(t, proxyURL, x509.NewCertPool())
+
+	//nolint:paralleltest // The subtests share the proxy of the parent test.
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			req, err := http.NewRequestWithContext(
+				t.Context(), http.MethodGet, "http://test.example"+tt.path, http.NoBody)
+			require.NoError(t, err)
+
+			for k, values := range tt.headers {
+				for _, v := range values {
+					req.Header.Add(k, v)
+				}
+			}
+
+			resp, err := client.Do(req)
+			require.NoError(t, err)
+
+			defer func() {
+				assert.NoError(t, resp.Body.Close())
+			}()
+
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+
+			require.Equal(t, tt.wantStatus, resp.StatusCode, string(body))
+
+			if tt.wantStatus == http.StatusOK {
+				assert.Equal(t, tt.want, string(body))
+			}
+		})
+	}
+}
+
 // TestProxyE2EHeaderMatchRepeated checks rules whose headerMatches
 // have a value against requests that repeat the header. The proxy
 // must compare the value of the policy with all values of the header,
@@ -4263,6 +4441,18 @@ func TestProxyBootstrapHeaderNamesAndValues(t *testing.T) {
 		},
 		"headers entry with a leading colon": {
 			rule: `headers: [":authority"]`,
+		},
+		"headers entry with a value": {
+			rule: `headers: ["X-My-Header: true"]`,
+		},
+		"headers entry with every token character and a value": {
+			rule: `headers: ["` + symbols + `: v"]`,
+		},
+		"headers entry with a name and a value of the maximum length": {
+			rule: `headers: ["` + strings.Repeat(".", 16384) + `: ` + longest[1:] + `%"]`,
+		},
+		"headers entry with a tab and bytes past ASCII in its value": {
+			rule: `headers: ["X-A: a\tb \xE9"]`,
 		},
 		"headers entry of the maximum length": {
 			rule: `headers: ["` + longest + `"]`,

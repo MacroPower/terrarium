@@ -362,7 +362,7 @@ func (s *Server) addTools() {
 		Description: "Lists the policy snapshots of one run, latest first, without the policy documents. " +
 			"A run records one snapshot when it starts and one after each reload of its config. " +
 			"`changed` tells whether a snapshot holds another stored document than the snapshot before it. " +
-			"The stored document holds <redacted> in place of each headerMatches value, " +
+			"The stored document holds <redacted> in place of each header value, " +
 			"so a reload that changes only a header value has `changed` false. " +
 			"To read the policy of a snapshot, pass its `applied_at` as `at` and the `instance` " +
 			"of the result as `instance` to get_policy.",

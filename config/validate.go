@@ -930,8 +930,9 @@ func headerChangedBefore(matches []HeaderMatch, i int) (int, bool) {
 //
 // The detail names the first character that is not valid and its
 // offset, and it quotes only the part of name before that character.
-// A headers entry in the form "Authorization: Bearer abc" therefore
-// gives a detail without the header value, which can be a credential.
+// A headerMatches name in the form "Authorization: Bearer abc"
+// therefore gives a detail without the header value, which can be a
+// credential.
 func headerNameFault(name string) string {
 	if len(name) > maxHeaderLen {
 		return fmt.Sprintf("too long (%d > %d)", len(name), maxHeaderLen)
@@ -959,7 +960,7 @@ func headerNameFault(name string) string {
 }
 
 // headerValueFault describes why the Value of hm is not a valid header
-// value, as the detail of an [ErrHeaderMatchValueInvalid] message. It
+// value, as the detail of an [ErrHeaderValueInvalid] message. It
 // returns the empty string for a valid value.
 //
 // A valid value is valid UTF-8 and does not hold a control character
@@ -1047,8 +1048,10 @@ func headerValueWhitespace(c byte) string {
 
 // validateHTTPRules checks the HTTP rules of a port rule. Each header
 // name and each header value must be one that Envoy accepts, see
-// [headerNameFault] and [headerValueFault]. The function also checks
-// the Mismatch actions of the headerMatches. Each path pattern and each
+// [headerNameFault] and [headerValueFault]. A headers entry holds a
+// name, or a name and a value, see [splitHeadersEntry]. The value of
+// such an entry must not be empty. The function also checks the
+// Mismatch actions of the headerMatches. Each path pattern and each
 // method pattern must be a valid regular expression of at most
 // [maxRegexLen] bytes.
 func validateHTTPRules(pr PortRule, ruleIdx int) error {
@@ -1057,9 +1060,26 @@ func validateHTTPRules(pr PortRule, ruleIdx int) error {
 	}
 
 	for _, h := range pr.Rules.HTTP {
-		for i, name := range h.Headers {
+		for i, entry := range h.Headers {
+			name, value, hasValue := splitHeadersEntry(entry)
+
 			if fault := headerNameFault(name); fault != "" {
-				return fmt.Errorf("%w: rule %d headers[%d] %s", ErrHeaderNameInvalid, ruleIdx, i, fault)
+				return fmt.Errorf("%w: rule %d headers[%d] name %s", ErrHeaderNameInvalid, ruleIdx, i, fault)
+			}
+
+			if !hasValue {
+				continue
+			}
+
+			if value == "" {
+				return fmt.Errorf("%w: rule %d headers[%d] name %q", ErrHeaderValueEmpty, ruleIdx, i, name)
+			}
+
+			if fault := headerValueFault(HeaderMatch{Name: name, Value: value}); fault != "" {
+				return fmt.Errorf(
+					"%w: rule %d headers[%d] name %q value %s",
+					ErrHeaderValueInvalid, ruleIdx, i, name, fault,
+				)
 			}
 		}
 
@@ -1080,7 +1100,7 @@ func validateHTTPRules(pr PortRule, ruleIdx int) error {
 			if fault := headerValueFault(hm); fault != "" {
 				return fmt.Errorf(
 					"%w: rule %d headerMatches[%d] name %q value %s",
-					ErrHeaderMatchValueInvalid, ruleIdx, i, hm.Name, fault,
+					ErrHeaderValueInvalid, ruleIdx, i, hm.Name, fault,
 				)
 			}
 

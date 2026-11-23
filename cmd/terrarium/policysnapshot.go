@@ -18,8 +18,10 @@ import (
 // The snapshot holds cfg as [config.MarshalConfig] writes it, which
 // is the parsed and normalized config and not the bytes of the file
 // at configPath. Every rule of `egress` and of `egressDeny` keeps its
-// index, and [config.ParseConfig] reads the document back as the
-// config that [config.Config.Redacted] returns for cfg.
+// index. [config.ParseConfig] reads the document back as the config
+// that [config.Config.Redacted] returns for cfg. [config.Config.Redacted]
+// names one case in which [config.ParseConfig] might reject the
+// document instead.
 //
 // The sandboxed user can read the database of the store, and a header
 // value of the policy can be a credential. The snapshot therefore

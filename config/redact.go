@@ -1,27 +1,43 @@
 package config
 
-import "slices"
+import (
+	"slices"
+	"strings"
+)
 
 // RedactedValue is the value that [Config.Redacted] writes in place of
-// a [HeaderMatch] value. It differs from the empty value, so a reader
-// can tell a redacted value from a value that the policy left empty.
+// a header value of an [HTTPRule]. It differs from the empty value, so
+// a reader can tell a redacted value from a value that the policy left
+// empty.
 const RedactedValue = "<redacted>"
 
 // Redacted returns a copy of c in which [RedactedValue] replaces
-// every [HeaderMatch] value that is not empty. Such a value can be a
-// credential, because the ADD and REPLACE actions write it into the
-// requests of the sandboxed process. Pass the copy to [MarshalConfig]
-// to write the policy to a place that the sandboxed process can read,
-// such as the stats event store.
+// every header value of an [HTTPRule] that is not empty. The header
+// values are the Value of each [HeaderMatch] and the value of each
+// Headers entry that has one. Such a value can be a credential. A rule
+// can require the token that the sandboxed process sends. The ADD and
+// REPLACE actions write a value into the requests of that process.
+// Pass the copy to [MarshalConfig] to write the policy to a place that
+// the sandboxed process can read, such as the stats event store.
 //
 // The copy keeps every rule at its index in `egress` and in
 // `egressDeny`, and it keeps an empty value empty. An entry with an
 // empty value matches on the presence of the header, so the copy
-// still shows which kind of match each entry is. [ParseConfig] accepts
-// the marshaled copy whenever it accepts the marshaled c.
+// still shows which kind of match each entry is. A Headers entry keeps
+// its name and its first space, so the entry "X-A: 1" becomes
+// "X-A: <redacted>".
 //
-// Redacted does not change c. The copy shares with c every part that
-// holds no [HeaderMatch].
+// [ParseConfig] accepts the marshaled copy whenever it accepts the
+// marshaled c, with one exception. Two HTTP rules with a mismatch
+// action can require different values of one header. The validation
+// then proves that one request cannot match both rules, see
+// [MismatchRuleSets]. The copy holds [RedactedValue] in place of both
+// values, so that proof fails for the copy. When no other proof holds
+// for the two rules, [ParseConfig] might reject the copy, for example
+// with [ErrHTTPRuleMismatchPaths].
+//
+// Redacted does not change c. The copy shares with c every part
+// without an [HTTPRule].
 func (c *Config) Redacted() *Config {
 	out := *c
 
@@ -49,8 +65,9 @@ func (c *Config) Redacted() *Config {
 }
 
 // redactPortRules returns ports with [RedactedValue] in place of
-// every [HeaderMatch] value that is not empty. It returns ports
-// itself when no port rule holds an HTTP rule, and a copy otherwise.
+// every header value that is not empty, in the Headers and in the
+// HeaderMatches of each HTTP rule. It returns ports itself when no
+// port rule holds an HTTP rule, and a copy otherwise.
 func redactPortRules(ports []PortRule) []PortRule {
 	var out []PortRule
 
@@ -68,6 +85,7 @@ func redactPortRules(ports []PortRule) []PortRule {
 		l7.HTTP = slices.Clone(rules.HTTP)
 
 		for j := range l7.HTTP {
+			l7.HTTP[j].Headers = redactHeaders(l7.HTTP[j].Headers)
 			l7.HTTP[j].HeaderMatches = redactHeaderMatches(l7.HTTP[j].HeaderMatches)
 		}
 
@@ -76,6 +94,34 @@ func redactPortRules(ports []PortRule) []PortRule {
 
 	if out == nil {
 		return ports
+	}
+
+	return out
+}
+
+// redactHeaders returns a copy of headers with [RedactedValue] in
+// place of the value of every entry that has one, see
+// [splitHeadersEntry]. Each such entry keeps the text up to its first
+// space. The function returns headers itself when no entry has a value
+// that is not empty.
+func redactHeaders(headers []string) []string {
+	var out []string
+
+	for i, entry := range headers {
+		name, value, _ := strings.Cut(entry, " ")
+		if value == "" {
+			continue
+		}
+
+		if out == nil {
+			out = slices.Clone(headers)
+		}
+
+		out[i] = name + " " + RedactedValue
+	}
+
+	if out == nil {
+		return headers
 	}
 
 	return out

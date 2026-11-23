@@ -404,12 +404,61 @@ func matchRuleForPort(ctx context.Context, rule EgressRule, port int) (bool, boo
 			}
 		} else {
 			for _, h := range pr.Rules.HTTP {
-				httpRules = append(httpRules, ResolvedHTTPRule(h))
+				httpRules = append(httpRules, resolveHTTPRule(h))
 			}
 		}
 	}
 
 	return matched, hasPlainL4, httpRules, serverNames
+}
+
+// resolveHTTPRule converts h into a [ResolvedHTTPRule]. A headers
+// entry with a value becomes a [HeaderMatch] without a Mismatch action,
+// see [splitHeadersEntry]. The result holds those entries before the
+// HeaderMatches of h, and it keeps each other headers entry as a header
+// name. The result shares the HeaderMatches of h when no headers entry
+// has a value.
+func resolveHTTPRule(h HTTPRule) ResolvedHTTPRule {
+	hr := ResolvedHTTPRule{
+		Method:        h.Method,
+		Path:          h.Path,
+		Host:          h.Host,
+		HeaderMatches: h.HeaderMatches,
+	}
+
+	var valued []HeaderMatch
+
+	for _, entry := range h.Headers {
+		name, value, hasValue := splitHeadersEntry(entry)
+		if hasValue {
+			valued = append(valued, HeaderMatch{Name: name, Value: value})
+		} else {
+			hr.Headers = append(hr.Headers, name)
+		}
+	}
+
+	if len(valued) > 0 {
+		hr.HeaderMatches = slices.Concat(valued, h.HeaderMatches)
+	}
+
+	return hr
+}
+
+// splitHeadersEntry splits an entry of the Headers list of an
+// [HTTPRule] into a header name and a header value, as Cilium does.
+// The last result reports whether the entry has a value. An entry
+// without a space is a header name and has no value. Each other entry
+// holds the name before its first space and the value after that
+// space. The name of such an entry loses each ":" at its end. The
+// entry "X-A: 1" therefore has the name "X-A" and the value "1", and
+// so does the entry "X-A 1".
+func splitHeadersEntry(entry string) (string, string, bool) {
+	name, value, hasValue := strings.Cut(entry, " ")
+	if hasValue {
+		name = strings.TrimRight(name, ":")
+	}
+
+	return name, value, hasValue
 }
 
 // portRuleMatchesPort reports whether a port rule matches a specific

@@ -65,8 +65,9 @@ var (
 // value.
 const policySecret = "hunter2-mcp-policy-secret"
 
-// secretPolicy is a policy that injects [policySecret] into the
-// requests of its second egress rule.
+// secretPolicy is a policy whose second egress rule requires
+// [policySecret] in one header of a request and injects it into
+// another header.
 const secretPolicy = `egress:
   - toFQDNs:
       - matchName: first.example
@@ -81,6 +82,9 @@ const secretPolicy = `egress:
         rules:
           http:
             - path: /v1/.*
+              headers:
+                - "X-Api-Key: ` + policySecret + `"
+                - X-Trace
               headerMatches:
                 - name: Authorization
                   mismatch: REPLACE
@@ -641,7 +645,7 @@ func TestListPoliciesHeaderValue(t *testing.T) {
 	store := openStore(t, path)
 	now := time.Now().Truncate(time.Microsecond)
 
-	rotated := strings.Replace(secretPolicy, policySecret, policySecret+"-rotated", 1)
+	rotated := strings.ReplaceAll(secretPolicy, policySecret, policySecret+"-rotated")
 	require.NotEqual(t, secretPolicy, rotated)
 
 	for i, policy := range []string{secretPolicy, rotated} {
@@ -771,6 +775,7 @@ func TestPolicyRedaction(t *testing.T) {
 
 	assert.Equal(t, string(doc), got.Policy.YAML)
 	assert.Contains(t, got.Policy.YAML, "value: "+config.RedactedValue)
+	assert.Contains(t, got.Policy.YAML, "X-Api-Key: "+config.RedactedValue)
 
 	// The rule with the header value keeps its index, and the rule
 	// list holds the marker in place of the value.
@@ -784,6 +789,7 @@ func TestPolicyRedaction(t *testing.T) {
 		ToPorts []struct {
 			Rules struct {
 				HTTP []struct {
+					Headers       []string `json:"headers"`
 					HeaderMatches []struct {
 						Name  string `json:"name"`
 						Value string `json:"value"`
@@ -796,6 +802,11 @@ func TestPolicyRedaction(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rule, &decoded))
 	require.Len(t, decoded.ToPorts, 1)
 	require.Len(t, decoded.ToPorts[0].Rules.HTTP, 1)
+
+	// A headers entry keeps its name, and an entry without a value
+	// stays as it is.
+	assert.Equal(t, []string{"X-Api-Key: " + config.RedactedValue, "X-Trace"},
+		decoded.ToPorts[0].Rules.HTTP[0].Headers)
 
 	headers := decoded.ToPorts[0].Rules.HTTP[0].HeaderMatches
 	require.Len(t, headers, 2)

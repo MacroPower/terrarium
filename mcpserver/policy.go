@@ -25,7 +25,8 @@ const MaxPolicyBytes = 16 * 1024
 // The descriptions that the policy tools share.
 const (
 	redactionDesc = "The store holds `<redacted>` in place of each header value that " +
-		"a `headerMatches` entry of the policy sets, because such a value can be a credential. " +
+		"a `headers` entry or a `headerMatches` entry of the policy sets, " +
+		"because such a value can be a credential. " +
 		"The tool therefore withholds those values."
 
 	noSnapshotsMessage = "The event store holds no policy snapshot of this instance. " +
@@ -85,7 +86,7 @@ type SnapshotInfo struct {
 	SHA256       string `json:"sha256"                jsonschema:"SHA-256 of the stored policy document, in hexadecimal digits. Two snapshots with the same value hold the same stored document"`
 	SecurityMode string `json:"security_mode"         jsonschema:"how the policy treats egress: unrestricted, blocked, or filtered"`
 	ID           int64  `json:"id"                    jsonschema:"row ID of the snapshot. A later snapshot has a larger ID"`
-	Changed      bool   `json:"changed"               jsonschema:"false when the snapshot before this one holds the same stored document. The stored document holds <redacted> in place of each headerMatches value, so a reload that changes only a header value has changed false. True for the earliest snapshot that the store holds of the instance"`
+	Changed      bool   `json:"changed"               jsonschema:"false when the snapshot before this one holds the same stored document. The stored document holds <redacted> in place of each header value, so a reload that changes only a header value has changed false. True for the earliest snapshot that the store holds of the instance"`
 }
 
 // PoliciesResult is the result of the list_policies tool.

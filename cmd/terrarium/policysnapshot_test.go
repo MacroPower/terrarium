@@ -18,9 +18,10 @@ import (
 // header value.
 const snapshotSecret = "hunter2-policy-snapshot-secret"
 
-// snapshotSecretEgress injects [snapshotSecret] into the requests of
-// one HTTP rule. The proxy mode accepts it, because it holds no
-// `egressDeny` rule.
+// snapshotSecretEgress holds one HTTP rule that requires
+// [snapshotSecret] in one header of a request and injects it into
+// another header. The proxy mode accepts it, because it does not hold
+// an `egressDeny` rule.
 const snapshotSecretEgress = "egress:\n" +
 	"  - toFQDNs:\n" +
 	"      - matchName: first.example\n" +
@@ -35,6 +36,9 @@ const snapshotSecretEgress = "egress:\n" +
 	"        rules:\n" +
 	"          http:\n" +
 	"            - path: /v1/.*\n" +
+	"              headers:\n" +
+	"                - \"X-Api-Key: " + snapshotSecret + "\"\n" +
+	"                - X-Trace\n" +
 	"              headerMatches:\n" +
 	"                - name: Authorization\n" +
 	"                  mismatch: REPLACE\n" +
@@ -205,11 +209,13 @@ func TestRecordPolicySnapshot_Redaction(t *testing.T) {
 	parsed, err := config.ParseConfig(t.Context(), []byte(got.YAML))
 	require.NoError(t, err)
 
-	// Each rule keeps its index, and only the entry with a value
-	// holds the marker.
+	// Each rule keeps its index, and only the entries with a value
+	// hold the marker.
 	rules := parsed.EgressRules()
 	require.Len(t, rules, 2)
 	assert.Equal(t, []config.FQDNSelector{{MatchName: "first.example"}}, rules[0].ToFQDNs)
+	assert.Equal(t, []string{"X-Api-Key: " + config.RedactedValue, "X-Trace"},
+		rules[1].ToPorts[0].Rules.HTTP[0].Headers)
 	assert.Equal(t, []config.HeaderMatch{
 		{Name: "Authorization", Value: config.RedactedValue, Mismatch: config.MismatchREPLACE},
 		{Name: "X-Present"},

@@ -994,6 +994,132 @@ func TestResolveRulesHTTPRuleDedup(t *testing.T) {
 	}
 }
 
+// TestResolveRulesHeadersEntries checks how the resolver reads the
+// headers entries of an HTTP rule. An entry without a space is a header
+// name, and the resolved rule keeps it in Headers. An entry with a
+// space holds a name before its first space and a value after that
+// space, as in Cilium. The name loses each ":" at its end. The resolved
+// rule holds such an entry in HeaderMatches, before the headerMatches
+// entries of the rule.
+func TestResolveRulesHeadersEntries(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		rules []config.HTTPRule
+		want  []config.ResolvedHTTPRule
+	}{
+		"name": {
+			rules: []config.HTTPRule{{Headers: []string{"X-My-Header"}}},
+			want:  []config.ResolvedHTTPRule{{Headers: []string{"X-My-Header"}}},
+		},
+		"name and value": {
+			rules: []config.HTTPRule{{Headers: []string{"X-My-Header: true"}}},
+			want: []config.ResolvedHTTPRule{{
+				HeaderMatches: []config.HeaderMatch{{Name: "X-My-Header", Value: "true"}},
+			}},
+		},
+		"name and value without a colon": {
+			rules: []config.HTTPRule{{Headers: []string{"X-My-Header true"}}},
+			want: []config.ResolvedHTTPRule{{
+				HeaderMatches: []config.HeaderMatch{{Name: "X-My-Header", Value: "true"}},
+			}},
+		},
+		"two colons before the value": {
+			rules: []config.HTTPRule{{Headers: []string{"X-My-Header:: true"}}},
+			want: []config.ResolvedHTTPRule{{
+				HeaderMatches: []config.HeaderMatch{{Name: "X-My-Header", Value: "true"}},
+			}},
+		},
+		"leading colon of the name": {
+			rules: []config.HTTPRule{{Headers: []string{":authority: api.example.com"}}},
+			want: []config.ResolvedHTTPRule{{
+				HeaderMatches: []config.HeaderMatch{{Name: ":authority", Value: "api.example.com"}},
+			}},
+		},
+		// The entry splits at its first space only, so the value keeps
+		// each later space and each colon.
+		"value with spaces and a colon": {
+			rules: []config.HTTPRule{{Headers: []string{"Authorization: Bearer a:b  c"}}},
+			want: []config.ResolvedHTTPRule{{
+				HeaderMatches: []config.HeaderMatch{{Name: "Authorization", Value: "Bearer a:b  c"}},
+			}},
+		},
+		"names and values before the headerMatches": {
+			rules: []config.HTTPRule{{
+				Method:  "GET",
+				Path:    "/v1/",
+				Host:    "api.example.com",
+				Headers: []string{"X-A", "X-B: 1", "X-C", "X-D: 2"},
+				HeaderMatches: []config.HeaderMatch{
+					{Name: "X-E", Value: "3", Mismatch: config.MismatchLOG},
+					{Name: "X-F", Value: "4"},
+				},
+			}},
+			want: []config.ResolvedHTTPRule{{
+				Method:  "GET",
+				Path:    "/v1/",
+				Host:    "api.example.com",
+				Headers: []string{"X-A", "X-C"},
+				HeaderMatches: []config.HeaderMatch{
+					{Name: "X-B", Value: "1"},
+					{Name: "X-D", Value: "2"},
+					{Name: "X-E", Value: "3", Mismatch: config.MismatchLOG},
+					{Name: "X-F", Value: "4"},
+				},
+			}},
+		},
+		"one header as a name and with a value": {
+			rules: []config.HTTPRule{{Headers: []string{"X-A", "X-A: 1"}}},
+			want: []config.ResolvedHTTPRule{{
+				Headers:       []string{"X-A"},
+				HeaderMatches: []config.HeaderMatch{{Name: "X-A", Value: "1"}},
+			}},
+		},
+		// A headers entry with a value and a headerMatches entry with
+		// that name and that value are the same condition, so the two
+		// rules merge.
+		"rule with a headers entry and rule with the same headerMatches entry": {
+			rules: []config.HTTPRule{
+				{Headers: []string{"X-A: 1"}},
+				{HeaderMatches: []config.HeaderMatch{{Name: "X-A", Value: "1"}}},
+			},
+			want: []config.ResolvedHTTPRule{{
+				HeaderMatches: []config.HeaderMatch{{Name: "X-A", Value: "1"}},
+			}},
+		},
+		"rule with a name and rule with that name and a value": {
+			rules: []config.HTTPRule{
+				{Path: "/a", Headers: []string{"X-A"}},
+				{Path: "/b", Headers: []string{"X-A: 1"}},
+			},
+			want: []config.ResolvedHTTPRule{
+				{Path: "/a", Headers: []string{"X-A"}},
+				{Path: "/b", HeaderMatches: []config.HeaderMatch{{Name: "X-A", Value: "1"}}},
+			},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "api.example.com"}},
+				ToPorts: []config.PortRule{{
+					Ports: []config.Port{{Port: "80"}},
+					Rules: &config.L7Rules{HTTP: tt.rules},
+				}},
+			})}
+			require.NoError(t, cfg.Validate(t.Context()))
+
+			want := []config.ResolvedRule{{Domain: "api.example.com", HTTPRules: tt.want}}
+
+			assert.Equal(t, want, cfg.ResolveRulesForPort(t.Context(), 80))
+			assert.Equal(t, want, cfg.ResolveRules(t.Context()))
+		})
+	}
+}
+
 func TestResolveOpenPorts(t *testing.T) {
 	t.Parallel()
 

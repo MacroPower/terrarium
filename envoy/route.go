@@ -487,7 +487,7 @@ func headerValueStateKey(name string) string {
 
 // headerValueFilter builds the HTTP filter that stores the header
 // values that the routes of rules compare, see [withHeaderMatch]. The
-// result is false when no headerMatches entry of rules has a value,
+// result is false when no HeaderMatches entry of rules has a value,
 // because the routes then compare no header value.
 //
 // For each header of such an entry, the filter stores one string
