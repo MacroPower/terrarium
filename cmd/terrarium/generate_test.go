@@ -918,7 +918,7 @@ func TestGenerateEnvoyFromConfig(t *testing.T) {
 				"always.com",
 			},
 		},
-		"open port gets catch-all TLS chain": {
+		"open port gets an open port listener": {
 			cfg: &config.Config{Egress: egressRules(
 				config.EgressRule{
 					ToFQDNs: []config.FQDNSelector{{MatchName: "github.com"}},
@@ -927,8 +927,13 @@ func TestGenerateEnvoyFromConfig(t *testing.T) {
 				config.EgressRule{ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "8080"}}}}},
 			)},
 			want: []string{
+				"name: open_port_8080",
+				"stat_prefix: open_port_8080",
+				"name: tls_passthrough",
+			},
+			notWant: []string{
 				"tls_passthrough_8080",
-				"tls_passthrough_8080_open",
+				"name: open_port_443",
 			},
 		},
 		"open port 80 gets catch-all HTTP vhost": {
@@ -961,10 +966,11 @@ func TestGenerateEnvoyFromConfig(t *testing.T) {
 			caBundlePath: "/etc/ssl/bundle.pem",
 			want: []string{
 				"api.example.com",
-				"tls_passthrough",
+				"name: open_port_443",
 				"http_forward",
 			},
 			notWant: []string{
+				"tls_passthrough",
 				"restricted_",
 				"direct_response",
 				"403",
@@ -1727,8 +1733,9 @@ func TestGenerateEnvoyFromConfigCIDRCatchAllListener(t *testing.T) {
 			port := "port_value: " + strconv.Itoa(config.CIDRCatchAllPort)
 			cluster := "name: original_dst"
 
-			// Only the CIDR catch-all listener stops the wait of its
-			// listener filters, so that a server can send first.
+			// The CIDR catch-all listener stops the wait of its
+			// listener filters, so that a server can send first. No
+			// other listener of these policies stops that wait.
 			timeout := "listener_filters_timeout: 1s"
 			proceed := "continue_on_listener_filters_timeout: true"
 
@@ -1750,23 +1757,257 @@ func TestGenerateEnvoyFromConfigCIDRCatchAllListener(t *testing.T) {
 	}
 }
 
-// TestGenerateEnvoyFromConfigCIDRCatchAllLoads checks that the envoy
-// on PATH loads the bootstrap of a policy with the CIDR catch-all
-// listener. No proxy bootstrap holds that listener, so
-// [TestProxyCoverageBootstraps] does not load its fields.
-func TestGenerateEnvoyFromConfigCIDRCatchAllLoads(t *testing.T) {
+// bootstrapListener holds the fields of one listener of an Envoy
+// bootstrap that the tests check.
+type bootstrapListener struct {
+	// Chains holds the first network filter of each filter chain of
+	// the listener, in the order of the chains.
+	Chains []bootstrapChain
+	// Port is the port of the address of the listener.
+	Port int
+	// DefaultChain reports whether the listener has a default filter
+	// chain.
+	DefaultChain bool
+}
+
+// bootstrapChain holds the first network filter of one filter chain
+// of an Envoy bootstrap.
+type bootstrapChain struct {
+	// Filter is the name of the filter.
+	Filter string
+	// Cluster is the cluster of the filter. It is empty when the
+	// filter does not name a cluster, such as an HTTP connection
+	// manager.
+	Cluster string
+}
+
+// bootstrapListeners returns each listener of the Envoy bootstrap
+// conf, by the name of the listener.
+func bootstrapListeners(t *testing.T, conf string) map[string]bootstrapListener {
+	t.Helper()
+
+	type filterChain struct {
+		Filters []struct {
+			Name        string `yaml:"name"`
+			TypedConfig struct {
+				Cluster string `yaml:"cluster"`
+			} `yaml:"typed_config"`
+		} `yaml:"filters"`
+	}
+
+	var bootstrap struct {
+		StaticResources struct {
+			Listeners []struct {
+				DefaultFilterChain *filterChain `yaml:"default_filter_chain"`
+				Name               string       `yaml:"name"`
+				Address            struct {
+					SocketAddress struct {
+						PortValue int `yaml:"port_value"`
+					} `yaml:"socket_address"`
+				} `yaml:"address"`
+				FilterChains []filterChain `yaml:"filter_chains"`
+			} `yaml:"listeners"`
+		} `yaml:"static_resources"`
+	}
+
+	require.NoError(t, yaml.Unmarshal([]byte(conf), &bootstrap))
+
+	listeners := map[string]bootstrapListener{}
+
+	for _, l := range bootstrap.StaticResources.Listeners {
+		got := bootstrapListener{
+			Port:         l.Address.SocketAddress.PortValue,
+			DefaultChain: l.DefaultFilterChain != nil,
+		}
+
+		for _, fc := range l.FilterChains {
+			require.NotEmpty(t, fc.Filters, "filters of a filter chain of listener %s", l.Name)
+
+			got.Chains = append(got.Chains, bootstrapChain{
+				Filter:  fc.Filters[0].Name,
+				Cluster: fc.Filters[0].TypedConfig.Cluster,
+			})
+		}
+
+		listeners[l.Name] = got
+	}
+
+	return listeners
+}
+
+func TestGenerateEnvoyFromConfigOpenPortListener(t *testing.T) {
 	t.Parallel()
 
-	cfg := &config.Config{Egress: egressRules(
+	open := func(ports ...config.Port) config.EgressRule {
+		return config.EgressRule{ToPorts: []config.PortRule{{Ports: ports}}}
+	}
+
+	fqdn := func(ports ...config.Port) config.EgressRule {
+		return config.EgressRule{
+			ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+			ToPorts: []config.PortRule{{Ports: ports}},
+		}
+	}
+
+	tests := map[string]struct {
+		cfg *config.Config
+		// want holds the port of each listener that the bootstrap
+		// must hold, by the name of the listener.
+		want map[string]int
+		// notWant holds the names of the listeners that the
+		// bootstrap must not hold.
+		notWant []string
+	}{
+		"TCP ports": {
+			cfg: &config.Config{Egress: egressRules(open(
+				config.Port{Port: "2525", Protocol: "TCP"},
+				config.Port{Port: "8080", Protocol: "TCP"},
+			))},
+			want:    map[string]int{"open_port_2525": 17525, "open_port_8080": 23080},
+			notWant: []string{"tls_passthrough_2525", "tls_passthrough_8080"},
+		},
+		"port without a protocol": {
+			cfg:     &config.Config{Egress: egressRules(open(config.Port{Port: "8080"}))},
+			want:    map[string]int{"open_port_8080": 23080},
+			notWant: []string{"tls_passthrough_8080"},
+		},
+		"protocol ANY": {
+			cfg:     &config.Config{Egress: egressRules(open(config.Port{Port: "8080", Protocol: "ANY"}))},
+			want:    map[string]int{"open_port_8080": 23080},
+			notWant: []string{"tls_passthrough_8080"},
+		},
+		// The open port listener takes the place of the TLS
+		// passthrough listener of port 443.
+		"port 443": {
+			cfg:     &config.Config{Egress: egressRules(open(config.Port{Port: "443", Protocol: "TCP"}))},
+			want:    map[string]int{"open_port_443": 15443},
+			notWant: []string{"tls_passthrough"},
+		},
+		// Port 80 stays with the HTTP forward listener.
+		"port 80": {
+			cfg:     &config.Config{Egress: egressRules(open(config.Port{Port: "80", Protocol: "TCP"}))},
+			want:    map[string]int{"http_forward": 15080, "tls_passthrough": 15443},
+			notWant: []string{"open_port_80"},
+		},
+		// A UDP port does not open TCP, and Envoy does not get the
+		// TCP of a port range.
+		"UDP port": {
+			cfg:     &config.Config{Egress: egressRules(open(config.Port{Port: "5353", Protocol: "UDP"}))},
+			want:    map[string]int{"tls_passthrough": 15443},
+			notWant: []string{"open_port_5353", "tls_passthrough_5353"},
+		},
+		"port range": {
+			cfg: &config.Config{Egress: egressRules(open(
+				config.Port{Port: "9000", EndPort: 9010, Protocol: "TCP"},
+			))},
+			want:    map[string]int{"tls_passthrough": 15443},
+			notWant: []string{"open_port_9000", "tls_passthrough_9000"},
+		},
+		// The port-only rule allows every destination, so the
+		// domains of the FQDN rule do not limit the port.
+		"port of an FQDN rule too": {
+			cfg: &config.Config{Egress: egressRules(
+				fqdn(config.Port{Port: "8080", Protocol: "TCP"}),
+				open(config.Port{Port: "8080", Protocol: "TCP"}),
+			)},
+			want:    map[string]int{"open_port_8080": 23080},
+			notWant: []string{"tls_passthrough_8080"},
+		},
+		"port of an FQDN rule only": {
+			cfg: &config.Config{Egress: egressRules(
+				fqdn(config.Port{Port: "8080", Protocol: "TCP"}),
+				open(config.Port{Port: "2525", Protocol: "TCP"}),
+			)},
+			want:    map[string]int{"tls_passthrough_8080": 23080, "open_port_2525": 17525},
+			notWant: []string{"open_port_8080", "tls_passthrough_2525"},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			conf, err := GenerateEnvoyFromConfig(t.Context(), tt.cfg, "", "", false)
+			require.NoError(t, err)
+
+			got := bootstrapListeners(t, conf)
+
+			for listener, port := range tt.want {
+				require.Contains(t, got, listener)
+				assert.Equal(t, port, got[listener].Port, "port of listener %s", listener)
+			}
+
+			for _, listener := range tt.notWant {
+				assert.NotContains(t, got, listener)
+			}
+
+			// Each open port listener has one filter chain and no
+			// default chain. The TCP proxy of that chain forwards
+			// through the original_dst cluster.
+			want := []bootstrapChain{{Filter: "envoy.filters.network.tcp_proxy", Cluster: "original_dst"}}
+
+			for name, listener := range got {
+				if !strings.HasPrefix(name, "open_port_") {
+					continue
+				}
+
+				assert.Equal(t, want, listener.Chains, "filter chains of listener %s", name)
+				assert.False(t, listener.DefaultChain, "default filter chain of listener %s", name)
+			}
+		})
+	}
+}
+
+// TestGenerateEnvoyFromConfigOriginalDstListenersLoad checks that the
+// envoy on PATH loads the bootstrap of a policy with the CIDR
+// catch-all listener and the bootstrap of a policy with open port
+// listeners. No proxy bootstrap holds those listeners, so
+// [TestProxyCoverageBootstraps] does not load their fields.
+func TestGenerateEnvoyFromConfigOriginalDstListenersLoad(t *testing.T) {
+	t.Parallel()
+
+	cidr := &config.Config{Egress: egressRules(
 		config.EgressRule{ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}}},
 		config.EgressRule{ToCIDR: []string{"10.0.0.0/8"}},
 	)}
 
+	openPorts := &config.Config{Egress: egressRules(
+		config.EgressRule{
+			ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+			ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "8443", Protocol: "TCP"}}}},
+		},
+		config.EgressRule{ToPorts: []config.PortRule{{Ports: []config.Port{
+			{Port: "443", Protocol: "TCP"},
+			{Port: "2525", Protocol: "TCP"},
+			{Port: "8080", Protocol: "TCP"},
+		}}}},
+	)}
+
 	tests := map[string]struct {
+		cfg *config.Config
+		// want holds the names of the listeners that the bootstrap
+		// must hold.
+		want   []string
 		vmMode bool
 	}{
-		"container mode": {vmMode: false},
-		"VM mode":        {vmMode: true},
+		"CIDR catch-all listener in container mode": {
+			cfg:  cidr,
+			want: []string{"cidr_catch_all"},
+		},
+		"CIDR catch-all listener in VM mode": {
+			cfg:    cidr,
+			want:   []string{"cidr_catch_all"},
+			vmMode: true,
+		},
+		"open port listeners in container mode": {
+			cfg:  openPorts,
+			want: []string{"open_port_443", "open_port_2525", "open_port_8080"},
+		},
+		"open port listeners in VM mode": {
+			cfg:    openPorts,
+			want:   []string{"open_port_443", "open_port_2525", "open_port_8080"},
+			vmMode: true,
+		},
 	}
 
 	for name, tt := range tests {
@@ -1774,9 +2015,13 @@ func TestGenerateEnvoyFromConfigCIDRCatchAllLoads(t *testing.T) {
 			t.Parallel()
 			requireEnvoy(t)
 
-			conf, err := GenerateEnvoyFromConfig(t.Context(), cfg, "", "", tt.vmMode)
+			conf, err := GenerateEnvoyFromConfig(t.Context(), tt.cfg, "", "", tt.vmMode)
 			require.NoError(t, err)
-			require.Contains(t, conf, "name: cidr_catch_all")
+
+			listeners := bootstrapListeners(t, conf)
+			for _, listener := range tt.want {
+				require.Contains(t, listeners, listener)
+			}
 
 			path := filepath.Join(t.TempDir(), "envoy.yaml")
 			require.NoError(t, os.WriteFile(path, []byte(conf), 0o600))

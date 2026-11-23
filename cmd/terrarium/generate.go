@@ -245,8 +245,17 @@ func (a alsConfig) tcpListenerLog(logName string) []envoy.AccessLog {
 // SNI, port 80 by HTTP Host header. Domains with path restrictions
 // are MITM'd via TLS termination using certs from certsDir. Each
 // [config.TCPForward] entry creates a plain TCP proxy listener with a
-// STRICT_DNS cluster. Open ports (from toPorts-only rules) get
-// catch-all passthrough chains.
+// STRICT_DNS cluster.
+//
+// A rule with toPorts and no L3 selector opens each TCP port that it
+// lists as a single port. Each port of
+// [config.Config.ResolveOpenPortListeners] gets a listener that
+// forwards every connection to its original destination, whether or
+// not the connection is TLS. The firewall sends to that listener only
+// the TCP to an address that the host does not own. Port 80 is not a
+// port of that result. When a rule opens port 80, the HTTP forward
+// listener allows every HTTP request, and it forwards each request to
+// the server that its Host header names.
 func GenerateEnvoyFromConfig(
 	ctx context.Context,
 	cfg *config.Config,
@@ -269,6 +278,13 @@ func GenerateEnvoyFromConfig(
 		openPortSet[p] = true
 	}
 
+	openPortListeners := cfg.ResolveOpenPortListeners(ctx)
+
+	openPortListenerSet := make(map[int]bool, len(openPortListeners))
+	for _, p := range openPortListeners {
+		openPortListenerSet[p] = true
+	}
+
 	if !cfg.IsEgressBlocked() {
 		err := checkCatchAllL7Ports(ctx, cfg, openPortSet)
 		if err != nil {
@@ -279,10 +295,20 @@ func GenerateEnvoyFromConfig(
 	var listeners []envoy.Listener
 
 	// In non-blocked modes, always build 443/80 listeners and the
-	// catch-all TCP listener for centralized access logging.
+	// catch-all TCP listener for centralized access logging. The
+	// listener of port 443 forwards every connection when a rule
+	// opens the port.
 	if !cfg.IsEgressBlocked() {
+		var tlsListener envoy.Listener
+
+		if openPortListenerSet[443] {
+			tlsListener = buildOpenPortListener(443, als, vmMode)
+		} else {
+			tlsListener = buildTLSPassthroughListener(ctx, cfg, resolvedPortSet, openPortSet, als, certsDir, vmMode)
+		}
+
 		listeners = append(listeners,
-			buildTLSPassthroughListener(ctx, cfg, resolvedPortSet, openPortSet, als, certsDir, vmMode),
+			tlsListener,
 			buildHTTPForwardListener(ctx, cfg, resolvedPortSet, openPortSet, als, vmMode),
 		)
 	}
@@ -299,8 +325,16 @@ func GenerateEnvoyFromConfig(
 	// Extra port listeners support both passthrough and MITM (when L7
 	// rules with path/method restrictions are present and certsDir is set).
 	// ServerName rules from CIDR rules are merged so Envoy creates
-	// SNI filter chains for them.
+	// SNI filter chains for them. The listener of a port that a rule
+	// opens forwards every connection, so it does not hold a chain
+	// for the rules of the port.
 	for _, p := range cfg.ExtraPorts(ctx) {
+		if openPortListenerSet[p] {
+			listeners = append(listeners, buildOpenPortListener(p, als, vmMode))
+
+			continue
+		}
+
 		rulesP := cfg.ResolveRulesForPort(ctx, p)
 		rulesP = append(rulesP, cfg.ResolveServerNameRulesForPort(ctx, p)...)
 
@@ -395,6 +429,18 @@ func needsCIDRCatchAllListener(cfg *config.Config) bool {
 		slices.ContainsFunc(cfg.ResolveCatchAllFQDNRules(), func(r config.CatchAllFQDNRule) bool {
 			return r.TCP
 		})
+}
+
+// buildOpenPortListener creates the listener of a TCP port of
+// [config.Config.ResolveOpenPortListeners]. The listener forwards
+// every connection to its original destination. It listens on
+// [config.ProxyPortBase] plus the port, where the firewall redirects
+// the TCP of the port.
+func buildOpenPortListener(port int, als alsConfig, transparent bool) envoy.Listener {
+	name := fmt.Sprintf("open_port_%d", port)
+
+	return envoy.BuildOpenPortListener(name, config.ProxyPortBase+port,
+		als.tcpListenerLog(name), transparent)
 }
 
 // buildTLSPassthroughListener creates the port 443 TLS listener. When

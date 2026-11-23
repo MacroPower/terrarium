@@ -269,9 +269,10 @@ CIDR-scoped HTTP filtering.
 A rule with toCIDR, toCIDRSet, or toEntities can carry L7 HTTP rules on a port
 other than 80 only when another rule allows every connection to that port.
 Cilium allows them on every TCP port. Terrarium reads plain HTTP only on port 80
-and handles every other port with a TLS listener. That listener terminates TLS
-only for a server name of a toFQDNs rule, so it cannot apply the HTTP rules of a
-CIDR rule. Two kinds of rules allow every connection to a port in both modes:
+and handles every other port of such a rule with a TLS listener. That listener
+terminates TLS only for a server name of a toFQDNs rule, so it cannot apply the
+HTTP rules of a CIDR rule. Two kinds of rules allow every connection to a port
+in both modes:
 
 - A rule with toPorts and no L3 selector that lists the port as `port`, with
   protocol TCP or ANY and without `endPort`.
@@ -611,11 +612,18 @@ Terrarium allocates Envoy proxy listeners by adding ProxyPortBase (15000) to
 the destination port. The sum limits the destination ports of the rules that
 require an Envoy proxy listener.
 
-Destination ports above 50535 are rejected when they require an Envoy proxy
-listener (toFQDNs rules with TCP ports, rules with L7 or serverNames, and
-tcpForwards). Values above 50535 overflow uint16. Plain CIDR or open-port
-rules that bypass Envoy are not subject to this limit. Cilium does not have
-this constraint since its proxy port allocation works differently.
+Terrarium rejects each destination port that is larger than 50535 when the port
+requires an Envoy proxy listener. These ports require one:
+
+- The TCP ports of toFQDNs rules.
+- The ports of rules with L7 rules or serverNames.
+- The single TCP ports of rules without an L3 selector.
+- The ports of tcpForwards.
+
+The sum of ProxyPortBase and a larger port does not fit in a uint16. Plain CIDR
+rules and the port ranges of rules without an L3 selector do not get such a
+listener. So this limit does not apply to them. Cilium does not have this
+constraint, because its proxy port allocation works differently.
 
 Terrarium also rejects destination ports 1 and 3 when they require an Envoy
 proxy listener. ProxyPortBase plus port 1 is the port of the catch-all TCP
@@ -628,6 +636,45 @@ range with L7 rules requires a separate Envoy listener, and large ranges risk
 exhausting the proxy port space. The cap is applied uniformly to all toFQDNs
 port ranges (with or without L7) for consistency. Cilium has no equivalent
 limit.
+
+### Rules without an L3 selector
+
+In container mode and in VM mode, a rule with toPorts and no L3 selector allows
+every TCP connection to each TCP port that it lists as `port`, without
+`endPort`. On each such port other than 80, Envoy forwards each connection to
+its original destination. It does not check whether the connection is TLS, and
+it does not match a server name. So such a rule also allows plain HTTP on a
+port such as 8080 and the protocols where the server sends first, such as SMTP
+or MySQL. Those protocols start one second late. See
+[Open TCP ports](../README.md#open-tcp-ports).
+
+Terrarium differs from Cilium for two kinds of TCP to such a port. This table
+lists them:
+
+| TCP to the port                                    | Terrarium     | Cilium  |
+| -------------------------------------------------- | ------------- | ------- |
+| To port 80, and not HTTP                           | Does not pass | Allowed |
+| To an address of the host, on a port other than 80 | Not forwarded | Allowed |
+
+The HTTP listener of Envoy handles the TCP of port 80. When such a rule lists
+port 80, the listener allows every HTTP request, and it forwards each request
+to the server that the Host header names. That server can listen on an address
+of the host. In VM mode, the listener also serves the HTTP of a container on
+port 80. For that HTTP, the server of the Host header can listen on an address
+of the VM.
+
+The addresses of the host include `127.0.0.0/8`, `::1`, and the addresses of
+the VM or of the container. In Cilium, a rule with toPorts and no L3 selector
+selects every destination, and the host is one of them. Envoy connects without
+the restrictions of the workload, so on a port other than 80, Terrarium does
+not forward that TCP. A path through Envoy to an address of the host opens
+every local service on the port, and the `egressDeny` rules do not stop it. The
+listeners of Envoy are such services.
+
+On such a port other than 80, Envoy rejects the TCP of the workload to an
+address of its own host. In VM mode, the TCP of a container to an address of
+the VM does not pass Envoy, as on a port without a rule. The host firewall of
+the VM filters that TCP.
 
 ### egressDeny constraints
 

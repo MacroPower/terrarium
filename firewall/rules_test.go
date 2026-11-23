@@ -4293,6 +4293,401 @@ func TestApplyRules_VMMode_MangleOriginalDstPort(t *testing.T) {
 	}
 }
 
+// TestApplyRules_VMMode_OpenPortListenerPorts checks the rules that
+// guard the listener of each TCP port that a rule with toPorts and no
+// L3 selector opens. That listener forwards each connection to its
+// original destination, as the CIDR catch-all listener does. So the
+// mangle PREROUTING chain accepts forwarded TCP to the port of the
+// listener without a mark. The INPUT chain drops the TCP to that port
+// that no NAT chain rewrote.
+func TestApplyRules_VMMode_OpenPortListenerPorts(t *testing.T) {
+	t.Parallel()
+
+	lo := make([]byte, 16)
+	copy(lo, "lo")
+
+	// dport returns the expressions that match TCP to port.
+	dport := func(port uint16) []expr.Any {
+		return []expr.Any{
+			// meta l4proto tcp
+			&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_TCP}},
+			// th dport port
+			&expr.Payload{
+				DestRegister: 1,
+				Base:         expr.PayloadBaseTransportHeader,
+				Offset:       2,
+				Len:          2,
+			},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.BigEndian.PutUint16(port)},
+		}
+	}
+
+	// wantAccept returns the expressions of the rule of the mangle
+	// PREROUTING chain for port.
+	wantAccept := func(port uint16) []expr.Any {
+		return slices.Concat(
+			[]expr.Any{
+				// meta mark & 0x2 == 0
+				&expr.Meta{Key: expr.MetaKeyMARK, Register: 1},
+				&expr.Bitwise{
+					SourceRegister: 1,
+					DestRegister:   1,
+					Len:            4,
+					Mask:           binaryutil.NativeEndian.PutUint32(0x2),
+					Xor:            make([]byte, 4),
+				},
+				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.NativeEndian.PutUint32(0)},
+				// iifname != "lo"
+				&expr.Meta{Key: expr.MetaKeyIIFNAME, Register: 1},
+				&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: lo},
+			},
+			dport(port),
+			[]expr.Any{&expr.Verdict{Kind: expr.VerdictAccept}},
+		)
+	}
+
+	// wantDrop returns the expressions of the rule of the INPUT
+	// chain for port.
+	wantDrop := func(port uint16) []expr.Any {
+		return slices.Concat(
+			dport(port),
+			[]expr.Any{
+				// ct status & dnat == 0
+				&expr.Ct{Key: expr.CtKeySTATUS, Register: 1},
+				&expr.Bitwise{
+					SourceRegister: 1,
+					DestRegister:   1,
+					Len:            4,
+					Mask:           binaryutil.NativeEndian.PutUint32(0x20),
+					Xor:            make([]byte, 4),
+				},
+				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.NativeEndian.PutUint32(0)},
+				// drop
+				&expr.Verdict{Kind: expr.VerdictDrop},
+			},
+		)
+	}
+
+	open := func(ports ...config.Port) *[]config.EgressRule {
+		return egressRules(config.EgressRule{ToPorts: []config.PortRule{{Ports: ports}}})
+	}
+
+	const cidrCatchAll = uint16(config.CIDRCatchAllPort)
+
+	tcs := map[string]struct {
+		egress *[]config.EgressRule
+		uids   firewall.UIDs
+		// want holds the ports that the chains must guard, in rule
+		// order. The container mode has neither forwarded traffic
+		// nor an INPUT chain, so it does not guard a port.
+		want []uint16
+		// notWant holds the ports that the rules of the two chains
+		// must not match.
+		notWant []uint16
+	}{
+		"VM TCP ports": {
+			egress: open(
+				config.Port{Port: "8080", Protocol: "TCP"},
+				config.Port{Port: "2525", Protocol: "TCP"},
+			),
+			uids: testVMUIDs,
+			want: []uint16{cidrCatchAll, 17525, 23080},
+		},
+		"VM port without a protocol": {
+			egress: open(config.Port{Port: "8080"}),
+			uids:   testVMUIDs,
+			want:   []uint16{cidrCatchAll, 23080},
+		},
+		"VM port 443": {
+			egress: open(config.Port{Port: "443", Protocol: "TCP"}),
+			uids:   testVMUIDs,
+			want:   []uint16{cidrCatchAll, 15443},
+		},
+		// The listener of port 80 reads HTTP and does not forward
+		// to the original destination.
+		"VM port 80": {
+			egress:  open(config.Port{Port: "80", Protocol: "TCP"}),
+			uids:    testVMUIDs,
+			want:    []uint16{cidrCatchAll},
+			notWant: []uint16{15080},
+		},
+		"VM UDP port": {
+			egress:  open(config.Port{Port: "5353", Protocol: "UDP"}),
+			uids:    testVMUIDs,
+			want:    []uint16{cidrCatchAll},
+			notWant: []uint16{20353},
+		},
+		"VM port range": {
+			egress:  open(config.Port{Port: "9000", EndPort: 9010, Protocol: "TCP"}),
+			uids:    testVMUIDs,
+			want:    []uint16{cidrCatchAll},
+			notWant: []uint16{24000},
+		},
+		// The listener of a port of an FQDN rule forwards by server
+		// name and not to the original destination.
+		"VM port of an FQDN rule": {
+			egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "8080", Protocol: "TCP"}}}},
+			}),
+			uids:    testVMUIDs,
+			want:    []uint16{cidrCatchAll},
+			notWant: []uint16{23080},
+		},
+		"container TCP ports": {
+			egress: open(
+				config.Port{Port: "8080", Protocol: "TCP"},
+				config.Port{Port: "2525", Protocol: "TCP"},
+			),
+			uids:    testUIDs,
+			notWant: []uint16{cidrCatchAll, 17525, 23080},
+		},
+	}
+
+	for name, tc := range tcs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			rec := &ruleRecorder{}
+			cfg := &config.Config{Egress: tc.egress}
+
+			err := firewall.ApplyRules(t.Context(), rec, cfg, tc.uids)
+			require.NoError(t, err)
+
+			mangle := rec.rulesForChain("mangle_prerouting")
+			require.Greater(t, len(mangle), len(tc.want))
+
+			// The accept rules open the chain, so no rule marks the
+			// TCP before them.
+			for i, port := range tc.want {
+				assert.Equal(t, wantAccept(port), mangle[i].Exprs,
+					"mangle_prerouting: rule %d must accept forwarded TCP to port %d", i, port)
+			}
+
+			if tc.uids.VMMode {
+				assert.True(t, ruleHasSocketTransparent(mangle[len(tc.want)]),
+					"the socket transparent rule must come right after the accept rules")
+			}
+
+			input := rec.rulesForChain("input")
+			if !tc.uids.VMMode {
+				assert.NotContains(t, rec.chainNames(), "input")
+			} else {
+				// The last rule of the chain sends forwarded UDP
+				// through the policy chain.
+				require.Len(t, input, len(tc.want)+1)
+			}
+
+			for i, port := range tc.want {
+				assert.Equal(t, wantDrop(port), input[i].Exprs,
+					"input: rule %d must drop TCP to port %d that no NAT chain rewrote", i, port)
+			}
+
+			// No other rule of the two chains matches a port of
+			// want, and no rule matches a port of notWant.
+			for i, r := range mangle {
+				for _, port := range slices.Concat(tc.want, tc.notWant) {
+					if i < len(tc.want) && port == tc.want[i] {
+						continue
+					}
+
+					assert.False(t, ruleHasDstPort(r, port),
+						"mangle_prerouting: rule %d must not match port %d", i, port)
+				}
+			}
+
+			for i, r := range input {
+				for _, port := range slices.Concat(tc.want, tc.notWant) {
+					if i < len(tc.want) && port == tc.want[i] {
+						continue
+					}
+
+					assert.False(t, ruleHasDstPort(r, port),
+						"input: rule %d must not match port %d", i, port)
+				}
+			}
+		})
+	}
+}
+
+// TestApplyRules_OpenPortListenerSkipsHostAddresses checks the NAT
+// rules that send TCP to the listener of each TCP port that a rule
+// with toPorts and no L3 selector opens. That listener forwards each
+// connection to its original destination. So the REDIRECT rule and
+// the DNAT rule of the port match only TCP to an address that the
+// host does not own. The listener of a port of another kind does not
+// forward to the original destination, so the rules of that port
+// match every address.
+func TestApplyRules_OpenPortListenerSkipsHostAddresses(t *testing.T) {
+	t.Parallel()
+
+	open := func(ports ...config.Port) config.EgressRule {
+		return config.EgressRule{ToPorts: []config.PortRule{{Ports: ports}}}
+	}
+
+	fqdn := func(ports ...config.Port) config.EgressRule {
+		return config.EgressRule{
+			ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+			ToPorts: []config.PortRule{{Ports: ports}},
+		}
+	}
+
+	// natRule returns the one rule of rules that rewrites the
+	// destination of TCP to port.
+	natRule := func(t *testing.T, rules []*nftables.Rule, port uint16) *nftables.Rule {
+		t.Helper()
+
+		var found []*nftables.Rule
+
+		for _, r := range rules {
+			if ruleHasDstPort(r, port) && (ruleHasRedir(r) || ruleHasNAT(r)) {
+				found = append(found, r)
+			}
+		}
+
+		require.Len(t, found, 1, "one rule must rewrite the destination of TCP to port %d", port)
+
+		return found[0]
+	}
+
+	// dnatPort returns the port of the DNAT of a rule.
+	dnatPort := func(t *testing.T, r *nftables.Rule) int {
+		t.Helper()
+
+		for _, e := range r.Exprs {
+			nat, ok := e.(*expr.NAT)
+			if !ok {
+				continue
+			}
+
+			for _, e := range r.Exprs {
+				imm, ok := e.(*expr.Immediate)
+				if ok && imm.Register == nat.RegProtoMin && len(imm.Data) == 2 {
+					return int(binaryutil.BigEndian.Uint16(imm.Data))
+				}
+			}
+		}
+
+		require.Fail(t, "the rule has no DNAT to a port")
+
+		return 0
+	}
+
+	tcs := map[string]struct {
+		egress *[]config.EgressRule
+		uids   firewall.UIDs
+		// want maps each port to whether the NAT rules of the port
+		// must match only an address that the host does not own.
+		want map[uint16]bool
+	}{
+		"container TCP ports": {
+			egress: egressRules(open(
+				config.Port{Port: "8080", Protocol: "TCP"},
+				config.Port{Port: "2525", Protocol: "TCP"},
+			)),
+			uids: testUIDs,
+			want: map[uint16]bool{2525: true, 8080: true},
+		},
+		"VM TCP ports": {
+			egress: egressRules(open(
+				config.Port{Port: "8080", Protocol: "TCP"},
+				config.Port{Port: "2525", Protocol: "TCP"},
+			)),
+			uids: testVMUIDs,
+			want: map[uint16]bool{2525: true, 8080: true},
+		},
+		"container port without a protocol": {
+			egress: egressRules(open(config.Port{Port: "8080"})),
+			uids:   testUIDs,
+			want:   map[uint16]bool{8080: true},
+		},
+		"VM port 443": {
+			egress: egressRules(open(config.Port{Port: "443", Protocol: "TCP"})),
+			uids:   testVMUIDs,
+			want:   map[uint16]bool{443: true},
+		},
+		// The listener of port 80 reads HTTP and forwards each
+		// request to the server that its Host header names.
+		"VM port 80": {
+			egress: egressRules(open(config.Port{Port: "80", Protocol: "TCP"})),
+			uids:   testVMUIDs,
+			want:   map[uint16]bool{80: false},
+		},
+		// The listener of a port of an FQDN rule forwards each
+		// connection to the server that its server name names.
+		"container port of an FQDN rule": {
+			egress: egressRules(fqdn(config.Port{Port: "8080", Protocol: "TCP"})),
+			uids:   testUIDs,
+			want:   map[uint16]bool{8080: false},
+		},
+		"VM port of an FQDN rule": {
+			egress: egressRules(fqdn(config.Port{Port: "8080", Protocol: "TCP"})),
+			uids:   testVMUIDs,
+			want:   map[uint16]bool{8080: false},
+		},
+		"VM port of an FQDN rule that another rule opens": {
+			egress: egressRules(
+				fqdn(config.Port{Port: "8080", Protocol: "TCP"}),
+				open(config.Port{Port: "8080", Protocol: "TCP"}),
+			),
+			uids: testVMUIDs,
+			want: map[uint16]bool{8080: true},
+		},
+		"VM open port and port of an FQDN rule": {
+			egress: egressRules(
+				fqdn(config.Port{Port: "8080", Protocol: "TCP"}),
+				open(config.Port{Port: "2525", Protocol: "TCP"}),
+			),
+			uids: testVMUIDs,
+			want: map[uint16]bool{2525: true, 8080: false},
+		},
+	}
+
+	for name, tc := range tcs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			rec := &ruleRecorder{}
+			cfg := &config.Config{Egress: tc.egress}
+
+			err := firewall.ApplyRules(t.Context(), rec, cfg, tc.uids)
+			require.NoError(t, err)
+
+			if !tc.uids.VMMode {
+				assert.NotContains(t, rec.chainNames(), "nat_prerouting")
+			}
+
+			for port, want := range tc.want {
+				listener := config.ProxyPortBase + int(port)
+
+				redirect := natRule(t, rec.rulesForChain("nat_output"), port)
+
+				got, ok := ruleRedirPort(redirect)
+				require.True(t, ok, "nat_output: the rule of port %d must be a REDIRECT", port)
+				assert.Equal(t, listener, got, "nat_output: REDIRECT of port %d", port)
+				assert.Equal(t, want, ruleMatchesNotLocalDst(redirect),
+					"nat_output: REDIRECT of port %d and an address of the host", port)
+
+				// The REDIRECT ends the rule, so every match of the
+				// rule comes before it.
+				assert.IsType(t, &expr.Redir{}, redirect.Exprs[len(redirect.Exprs)-1])
+
+				if !tc.uids.VMMode {
+					continue
+				}
+
+				dnat := natRule(t, rec.rulesForChain("nat_prerouting"), port)
+
+				assert.Equal(t, listener, dnatPort(t, dnat), "nat_prerouting: DNAT of port %d", port)
+				assert.Equal(t, want, ruleMatchesNotLocalDst(dnat),
+					"nat_prerouting: DNAT of port %d and an address of the VM", port)
+				assert.IsType(t, &expr.NAT{}, dnat.Exprs[len(dnat.Exprs)-1])
+			}
+		})
+	}
+}
+
 // ruleHasNAT reports whether a rule contains a NAT expression.
 func ruleHasNAT(r *nftables.Rule) bool {
 	for _, e := range r.Exprs {

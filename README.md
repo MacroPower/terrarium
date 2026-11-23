@@ -739,7 +739,7 @@ graph TD
     udp -- "other ports" --> filter
     nat -- "deny CIDR, deny port\n(ACCEPT, no redirect)" --> filter
     nat -- "CIDR TCP,\nFQDN TCP without ports" --> envoy_cidr --> upstream
-    nat -- "FQDN TCP with ports" --> envoy_fqdn --> upstream
+    nat -- "FQDN TCP with ports,\nopen TCP ports" --> envoy_fqdn --> upstream
     nat -- "non-policy TCP" --> envoy_fqdn
     filter -- "denied" --> drop
     filter -- "UDP allowed" --> mangle_out
@@ -776,6 +776,10 @@ order:
    port has `serverNames`. TCP to an address of the host skips this chain too,
    even when a DNS answer holds such an address.
 5. Per-port FQDN rules REDIRECT to the listener of the port.
+   Per-port rules also REDIRECT TCP to each open TCP port to the listener of
+   the port. On such a port other than 80, TCP to an address of the host skips
+   the rule of the port and goes on to the catch-all rule. See
+   [Open TCP ports](#open-tcp-ports).
 6. TCP forward rules REDIRECT to the listener of the port.
 7. A catch-all rule REDIRECTs the remaining TCP to port 15001.
 
@@ -819,6 +823,35 @@ SNI visibility in access logs. The TLS inspector waits at most one second for
 the first bytes from the client. So in a protocol where the server sends first,
 such as SMTP or MySQL, Envoy connects to the server one second after the client
 connects to Envoy.
+
+#### Open TCP ports
+
+A rule with `toPorts` and no L3 selector opens each TCP port that it lists as
+`port`, without `endPort`. Envoy does not apply a policy to the TCP of an open
+port. This table lists how Envoy and the per-port rule of the NAT chain handle
+that TCP:
+
+| Open TCP port    | Envoy listener                                            | Envoy forwards                                      | The per-port rule matches TCP to        |
+| ---------------- | --------------------------------------------------------- | --------------------------------------------------- | --------------------------------------- |
+| 80               | HTTP forward, on port 15080                               | Each HTTP request, to the server of its Host header | Every address                           |
+| Every other port | The listener of the port, on ProxyPortBase (15000) + port | Each connection, to its original destination        | Each address that the host does not own |
+
+On an open TCP port other than 80, the listener forwards each connection via
+the `original_dst` cluster, whether or not the connection is TLS. It runs the
+TLS inspector of the CIDR catch-all listener with the same wait of one second.
+On port 443, it replaces the TLS passthrough listener on port 15443.
+
+The addresses of the host include `127.0.0.0/8`, `::1`, and the addresses of
+the VM or of the container. On an open TCP port other than 80, TCP to an
+address of the host goes on to the catch-all rule, and Envoy rejects it. The
+listener of such a port forwards to every destination, and the firewall does
+not filter the connections of Envoy. So a REDIRECT of TCP to an address of the
+host opens a path through Envoy to every local service on the port. Each
+listener of Envoy is such a service.
+
+On port 80, the server of the Host header can listen on an address of the host.
+So an open port 80 allows HTTP to a local service. See
+[Rules without an L3 selector](docs/cnp-compatibility.md#rules-without-an-l3-selector).
 
 #### UDP (TPROXY)
 
@@ -1307,6 +1340,18 @@ deny rules drop it. TCP to an address of the VM never reaches the `forward`
 chain, so the ACCEPT rules leave that TCP to the DNAT rules. An ACCEPT for it
 opens a direct path from a container to the services of the VM.
 
+The listener of an [open TCP port](#open-tcp-ports) other than 80 forwards each
+connection to its original destination. So a DNAT of TCP to an address of the
+VM opens a path through Envoy from a container to the services of the VM on
+that port. The DNAT rule of an open TCP port matches TCP to these addresses:
+
+- On port 80, every address. The HTTP forward listener forwards each request to
+  the server that its Host header names. That server can listen on an address
+  of the VM.
+- On every other open TCP port, each address that the VM does not own. TCP to
+  an address of the VM keeps its destination, as on a port without a rule. That
+  TCP reaches the INPUT hook, where the host firewall filters it.
+
 The non-loopback interface check prevents the DNAT rules from matching
 locally-generated TPROXY traffic re-entering PREROUTING on loopback. Per-port
 matching avoids intercepting SSH (port 22).
@@ -1350,7 +1395,7 @@ without a policy check:
 - Marked UDP to port 53, which is the IPv6 DNS that the DNS proxy receives.
 - Marked TCP. It includes the IPv6 TCP to port 53 that the DNS proxy receives.
   It also includes the forwarded TCP to the port of a transparent listener of
-  Envoy or of the DNS proxy, such as port 15443 of any address.
+  Envoy or of the DNS proxy, such as port 15080 of any address.
 - Packets from the loopback interface, which are the local UDP that the
   `output` chain evaluated.
 - Packets without the mark, such as inbound traffic for the VM.
@@ -1363,6 +1408,14 @@ when the `nat_output` chain did not redirect it. That TCP includes the TCP of a
 container to an address of the VM on port 15003. Envoy forwards such a
 connection to its own listener, and each forwarded connection makes Envoy
 connect to the listener again.
+
+The listener of each [open TCP port](#open-tcp-ports) other than 80 also
+forwards each connection to its original destination. It also listens on its
+port of every address. So the two chains handle TCP to the port of such a
+listener as they handle TCP to port 15003. For forwarded TCP, the DNAT of the
+`nat_prerouting` chain rewrites the destination to that listener. The `input`
+chain therefore drops TCP to the port only when neither NAT chain rewrote its
+destination.
 
 #### Bridge table
 
@@ -1581,8 +1634,11 @@ Terrarium is an egress filter, and it leaves inbound traffic to the host
 firewall. In daemon mode with a filtered policy, its `input` chain evaluates the
 forwarded UDP that TPROXY delivers to Envoy. It also drops the TCP to port 15003
 that the `nat_output` chain did not redirect, so that Envoy does not connect to
-its own CIDR catch-all listener. The chain accepts every other packet. Inbound
-filtering is the responsibility of the host firewall, such as the NixOS
+its own CIDR catch-all listener. For the same reason, it drops the TCP to the
+listener of an [open TCP port](#open-tcp-ports) other than 80 when no NAT chain
+rewrote its destination. The chain accepts every other packet.
+
+Inbound filtering is the responsibility of the host firewall, such as the NixOS
 firewall or iptables. In container mode, it is the responsibility of the
 container runtime's bridge and port-mapping rules.
 

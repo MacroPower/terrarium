@@ -585,23 +585,32 @@ func addFilterRules(
 		Exprs: flatExprs(verdictExprs(expr.VerdictDrop)),
 	})
 
+	// The TCP ports whose per-port listener of Envoy forwards each
+	// connection to its original destination.
+	openPortListeners := cfg.ResolveOpenPortListeners(ctx)
+
 	// NAT chain.
-	addNATRules(conn, table, cfg, resolvedPorts, cidr4, cidr6, allDenyCIDRs, denyPortOnly,
-		catchAllFQDNRules, catchAllSets, uids)
+	addNATRules(conn, table, cfg, resolvedPorts, openPortListeners, cidr4, cidr6,
+		allDenyCIDRs, denyPortOnly, catchAllFQDNRules, catchAllSets, uids)
 
 	// The CIDR catch-all listener of Envoy forwards each connection
-	// to its original destination. In VM mode it listens on its port
-	// of every address. Forwarded TCP to that port keeps its
-	// destination, so the FORWARD chain evaluates it. The INPUT chain
-	// drops the TCP to the port that the NAT output chain did not
-	// redirect. Envoy forwards such TCP to an address of the VM back
-	// to itself.
+	// to its original destination. So does the listener of each TCP
+	// port that a rule with toPorts and no L3 selector opens. In VM
+	// mode each of these listeners listens on its port of every
+	// address. Forwarded TCP to that port keeps its destination, so
+	// the FORWARD chain evaluates it. The INPUT chain drops the TCP
+	// to the port that the NAT chains did not redirect. Envoy
+	// forwards such TCP to an address of the VM back to itself.
 	originalDstPorts := []uint16{port16(config.CIDRCatchAllPort)}
+	for _, p := range openPortListeners {
+		originalDstPorts = append(originalDstPorts, port16(config.ProxyPortBase+p))
+	}
 
 	// VM mode: NAT PREROUTING, FORWARD, and INPUT for forwarded
 	// container traffic.
 	if uids.VMMode {
-		addNATPreRouting(conn, table, resolvedPorts, cfg.TCPForwards, deny4, denyPortOnly, uids)
+		addNATPreRouting(conn, table, resolvedPorts, openPortListeners, cfg.TCPForwards,
+			deny4, denyPortOnly, uids)
 		addForwardChain(conn, table, terrariumChain)
 		addInputChain(conn, table, terrariumChain, originalDstPorts)
 	}

@@ -253,6 +253,80 @@ func TestBuildCIDRCatchAllListener_ListenerFiltersTimeout(t *testing.T) {
 	}
 }
 
+func TestBuildOpenPortListener(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		wantAddress    string
+		wantAdditional []string
+		transparent    bool
+	}{
+		"not transparent": {
+			wantAddress: "127.0.0.1",
+		},
+		"transparent": {
+			transparent:    true,
+			wantAddress:    "0.0.0.0",
+			wantAdditional: []string{"::"},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			accessLog := envoy.BuildTCPGrpcAccessLog("open_port_8080", 16384, 1000)
+			l := envoy.BuildOpenPortListener("open_port_8080", 23080, accessLog, tt.transparent)
+
+			assert.Equal(t, "open_port_8080", l.Name)
+			assert.Equal(t, tt.wantAddress, l.Address.SocketAddress.Address)
+			assert.Equal(t, 23080, l.Address.SocketAddress.PortValue)
+			assert.Equal(t, tt.transparent, l.Transparent)
+
+			additional := make([]string, 0, len(l.AdditionalAddresses))
+			for _, a := range l.AdditionalAddresses {
+				assert.Equal(t, 23080, a.Address.SocketAddress.PortValue)
+
+				additional = append(additional, a.Address.SocketAddress.Address)
+			}
+
+			assert.ElementsMatch(t, tt.wantAdditional, additional)
+
+			// The original_dst filter gives the TCP proxy the
+			// destination that the client chose. The listener stops
+			// the wait of the tls_inspector, so that a server can
+			// send first.
+			filters := make([]string, 0, len(l.ListenerFilters))
+			for _, f := range l.ListenerFilters {
+				filters = append(filters, f.Name)
+			}
+
+			assert.Equal(t, []string{
+				"envoy.filters.listener.original_dst",
+				"envoy.filters.listener.tls_inspector",
+			}, filters)
+			assert.Equal(t, "1s", l.ListenerFiltersTimeout)
+			assert.True(t, l.ContinueOnListenerFiltersTimeout)
+
+			// One chain takes every connection, whether or not the
+			// connection is TLS.
+			assert.Nil(t, l.FilterChainMatcher)
+			assert.Nil(t, l.DefaultFilterChain)
+			require.Len(t, l.FilterChains, 1)
+
+			out, err := yaml.Marshal(l)
+			require.NoError(t, err)
+
+			y := string(out)
+			assert.Contains(t, y, "stat_prefix: open_port_8080")
+			assert.Contains(t, y, "cluster: original_dst")
+			assert.Contains(t, y, "log_name: open_port_8080")
+			assert.NotContains(t, y, "missing_sni_blackhole")
+			assert.NotContains(t, y, "dynamic_forward_proxy")
+		})
+	}
+}
+
 func TestBuildCatchAllUDPListener_Transparent(t *testing.T) {
 	t.Parallel()
 

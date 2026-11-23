@@ -682,7 +682,7 @@ func addFQDNPortRules(
 // listener.
 func addNATRules(
 	conn Conn, table *nftables.Table, cfg *config.Config,
-	resolvedPorts []int, cidr4, cidr6, denyCIDRs []config.ResolvedCIDR,
+	resolvedPorts, openPortListeners []int, cidr4, cidr6, denyCIDRs []config.ResolvedCIDR,
 	denyPorts []config.ResolvedDenyPort,
 	catchAllFQDNRules []config.CatchAllFQDNRule, catchAllSets map[int]setRef,
 	uids UIDs,
@@ -729,7 +729,11 @@ func addNATRules(
 	// catch-all).
 	addCatchAllFQDNNATRedirect(conn, table, natChain, catchAllFQDNRules, catchAllSets, uids)
 
-	// 5. Per-port FQDN REDIRECT rules.
+	// 5. Per-port REDIRECT rules. The rule of each port of
+	// openPortListeners leaves TCP to an address of the host to the
+	// catch-all rule. See [openPortNotLocalDst].
+	notLocalDst := openPortNotLocalDst(openPortListeners)
+
 	for _, p := range resolvedPorts {
 		conn.AddRule(&nftables.Rule{
 			Table: table, Chain: natChain,
@@ -737,6 +741,7 @@ func addNATRules(
 				matchFilteredTraffic(uids),
 				matchL4Proto(unix.IPPROTO_TCP),
 				matchDstPort(port16(p)),
+				notLocalDst[p],
 				redirectToPort(port16(config.ProxyPortBase+p)),
 			),
 		})
@@ -1347,13 +1352,19 @@ func addMangleOutputChain(conn Conn, table *nftables.Table, uids UIDs) {
 // port of originalDstPorts without a mark, before any other rule.
 // Each of those ports belongs to a transparent listener of Envoy that
 // forwards every connection to its original destination without a
-// policy check, such as the listener on [config.CIDRCatchAllPort].
-// The kernel forwards that TCP to another host, so the FORWARD chain
-// evaluates it as other forwarded TCP. The INPUT chain
-// ([addInputChain]) drops that TCP to an address of the VM. Local TCP
-// reaches such a listener through a REDIRECT of the NAT output chain.
-// That TCP arrives on the loopback interface, so these rules do not
-// match it.
+// policy check. These listeners are the listener on
+// [config.CIDRCatchAllPort] and the listener of each port of
+// [config.Config.ResolveOpenPortListeners]. The kernel forwards that
+// TCP to another host, so the FORWARD chain evaluates it as other
+// forwarded TCP. The INPUT chain ([addInputChain]) drops that TCP to
+// an address of the VM.
+//
+// These rules do not match the TCP that such a listener serves. Local
+// TCP reaches the listener through a REDIRECT of the NAT output
+// chain, and that TCP arrives on the loopback interface. Forwarded
+// TCP reaches the listener of an open port through a DNAT of the NAT
+// prerouting chain ([addNATPreRouting]). This chain sees that TCP
+// before the DNAT, with the port that the sender chose.
 func addManglePreRoutingChain(
 	conn Conn, table *nftables.Table,
 	udpPort uint16, originalDstPorts []uint16,
@@ -2068,6 +2079,9 @@ func dnsGuardExprs() []expr.Any {
 // prevents these rules from matching locally-generated TPROXY traffic
 // re-entering PREROUTING on loopback.
 //
+// The DNAT rule of each port of openPortListeners matches only TCP to
+// an address that the host does not own. See [openPortNotLocalDst].
+//
 // Before the per-port DNAT rules, the chain accepts forwarded TCP to
 // the IPv4 CIDRs of deny rules ([addDenyCIDRNATPreRoutingAccept]) and
 // to the ports of port-only deny rules ([denyPortNATMatches]). That
@@ -2081,7 +2095,7 @@ func dnsGuardExprs() []expr.Any {
 // of the host.
 func addNATPreRouting(
 	conn Conn, table *nftables.Table,
-	resolvedPorts []int, tcpForwards []config.TCPForward,
+	resolvedPorts, openPortListeners []int, tcpForwards []config.TCPForward,
 	denyCIDR4 []config.ResolvedCIDR, denyPorts []config.ResolvedDenyPort, uids UIDs,
 ) {
 	chain := conn.AddChain(&nftables.Chain{
@@ -2135,12 +2149,17 @@ func addNATPreRouting(
 		matchL4Proto(unix.IPPROTO_TCP),
 	)
 
+	// The rule of each port of openPortListeners leaves TCP to an
+	// address of the VM without a DNAT. See [openPortNotLocalDst].
+	notLocalDst := openPortNotLocalDst(openPortListeners)
+
 	for _, port := range resolvedPorts {
 		conn.AddRule(&nftables.Rule{
 			Table: table, Chain: chain,
 			Exprs: flatExprs(
 				bridgeGuard,
 				matchDstPort(port16(port)),
+				notLocalDst[port],
 				dnatToLocal(port16(config.ProxyPortBase+port)),
 			),
 		})
@@ -2156,6 +2175,40 @@ func addNATPreRouting(
 			),
 		})
 	}
+}
+
+// openPortNotLocalDst returns, for each port of openPortListeners, a
+// match for the packets to an address that the host does not own.
+// Those ports are the ports of [config.Config.ResolveOpenPortListeners].
+// The addresses of the host include 127.0.0.0/8, ::1, and the
+// addresses of the VM or of the container. A lookup of another port
+// returns nil, which matches every packet.
+//
+// The per-port rules of the NAT output chain and of the NAT
+// prerouting chain send the TCP of such a port to the listener of
+// the port. That listener forwards each connection to its original
+// destination, and Envoy connects with its own UID, which the
+// firewall does not filter. Without the match, the workload reaches
+// each local service on the port through Envoy, and each listener of
+// Envoy is such a service. An egressDeny rule does not stop that TCP.
+// The deny rules of the NAT output chain leave TCP to 127.0.0.0/8 and
+// ::1 to the REDIRECT rules. The deny rules of the NAT prerouting
+// chain leave TCP to an address of the VM to the DNAT rules.
+//
+// With the match, the TCP of the workload to an address of the host
+// goes on to the catch-all rule of the NAT output chain. Envoy
+// rejects the TCP that this rule redirects. The NAT prerouting chain
+// leaves the TCP of a container to an address of the VM without a
+// DNAT. The chain does the same for a port without a rule. The TCP
+// of the container reaches the INPUT hook, where the host firewall
+// filters it.
+func openPortNotLocalDst(openPortListeners []int) map[int][]expr.Any {
+	matches := make(map[int][]expr.Any, len(openPortListeners))
+	for _, p := range openPortListeners {
+		matches[p] = matchNotLocalDst()
+	}
+
+	return matches
 }
 
 // addUnrestrictedNATPreRouting creates a NAT PREROUTING chain for
@@ -2414,24 +2467,26 @@ func addForwardChain(conn Conn, table *nftables.Table, terrariumChain *nftables.
 //     VM, which the host firewall filters.
 //
 // Before the jump, the chain drops TCP to each port of
-// originalDstPorts when the NAT output chain did not redirect it.
-// Each of those ports belongs to a transparent listener of Envoy that
-// forwards every connection to its original destination, such as the
-// listener on [config.CIDRCatchAllPort]. The listener listens on its
-// port of every address of the VM. So for TCP to an address of the
-// VM on that port, the original destination is the listener itself.
-// Envoy then connects to itself again for each connection that it
-// forwards.
+// originalDstPorts when no NAT chain rewrote its destination. Each of
+// those ports belongs to a transparent listener of Envoy that
+// forwards every connection to its original destination. These
+// listeners are the listener on [config.CIDRCatchAllPort] and the
+// listener of each port of [config.Config.ResolveOpenPortListeners].
+// Each listener listens on its port of every address of the VM. So
+// for TCP to an address of the VM on that port, the original
+// destination is the listener itself. Envoy then connects to itself
+// again for each connection that it forwards.
 //
-// The REDIRECT of the NAT output chain rewrites the destination of
-// each connection that such a listener serves. Conntrack records the
-// rewrite. Other TCP to the port of the listener reaches the INPUT
-// hook only when its destination is an address of the VM. That TCP
-// includes the TCP of a container or of another host to an address
-// of the VM. It also includes the TCP that Envoy forwards to such an
-// address. The mangle PREROUTING chain leaves forwarded TCP to the
-// port without a mark, so the FORWARD chain evaluates forwarded TCP
-// to another host.
+// A NAT chain rewrites the destination of each connection that such
+// a listener serves, and conntrack records the rewrite. The NAT
+// output chain does so with a REDIRECT, and the NAT prerouting chain
+// ([addNATPreRouting]) does so with a DNAT. Other TCP to the port of
+// the listener reaches the INPUT hook only when its destination is an
+// address of the VM. That TCP includes the TCP of a container or of
+// another host to an address of the VM. It also includes the TCP
+// that Envoy forwards to such an address. The mangle PREROUTING chain
+// leaves forwarded TCP to the port without a mark, so the FORWARD
+// chain evaluates forwarded TCP to another host.
 func addInputChain(
 	conn Conn, table *nftables.Table, terrariumChain *nftables.Chain,
 	originalDstPorts []uint16,

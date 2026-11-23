@@ -22,7 +22,9 @@ const maxFQDNLength = 255
 const maxPorts = 40
 
 // plainHTTPPort is the only port on which Envoy reads plain HTTP. It
-// handles every other port with a TLS listener.
+// handles every other port with a TLS listener, or with a listener
+// that forwards every connection when a rule opens the port. See
+// [Config.ResolveOpenPortListeners].
 const plainHTTPPort = 80
 
 // maxFQDNEndPortRange is the maximum number of ports in an endPort
@@ -1302,9 +1304,9 @@ func validateL7Rules(rule EgressRule, ruleIdx int, hasFQDNs bool) error {
 // validateCIDRL7Ports checks the ports of the L7 HTTP rules of each
 // rule with toCIDR or toCIDRSet. [Config.ResolveRulesForPort] gives
 // such HTTP rules the domain "*". Envoy reads plain HTTP only on port
-// 80 and handles every other port with a TLS listener. That listener
-// terminates TLS only for a server name of the policy, so it cannot
-// apply HTTP rules with the domain "*".
+// 80 and handles every other port of these rules with a TLS listener.
+// That listener terminates TLS only for a server name of the policy,
+// so it cannot apply HTTP rules with the domain "*".
 //
 // It returns [ErrCIDRL7RequiresHTTPPort] for the first port other than 80
 // where the domain "*" keeps its HTTP rules. A port keeps them unless

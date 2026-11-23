@@ -1189,6 +1189,124 @@ func TestResolveOpenPorts(t *testing.T) {
 	}
 }
 
+func TestResolveOpenPortListeners(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		cfg  *config.Config
+		want []int
+	}{
+		"TCP port of a toPorts-only rule": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "8080", Protocol: "TCP"}}}},
+			})},
+			want: []int{8080},
+		},
+		"protocol ANY opens the TCP port": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "8080", Protocol: "ANY"}}}},
+			})},
+			want: []int{8080},
+		},
+		"empty protocol opens the TCP port": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "8080"}}}},
+			})},
+			want: []int{8080},
+		},
+		"UDP port is left out": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "8080", Protocol: "UDP"}}}},
+			})},
+		},
+		"port range is left out": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "8000", EndPort: 8100, Protocol: "TCP"}}}},
+			})},
+		},
+		"single port beside a range that starts at it": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToPorts: []config.PortRule{{Ports: []config.Port{
+					{Port: "8000", EndPort: 8100, Protocol: "TCP"},
+					{Port: "8000", Protocol: "TCP"},
+				}}},
+			})},
+			want: []int{8000},
+		},
+		"port 80 is left out": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "80", Protocol: "TCP"}}}},
+			})},
+		},
+		"port 443 is in the result": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "443", Protocol: "TCP"}}}},
+			})},
+			want: []int{443},
+		},
+		"rule with toFQDNs does not open its ports": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "8080", Protocol: "TCP"}}}},
+			})},
+		},
+		"rule with toCIDR does not open its ports": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToCIDR:  []string{"10.0.0.0/8"},
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "8080", Protocol: "TCP"}}}},
+			})},
+		},
+		"rule with toCIDRSet does not open its ports": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToCIDRSet: []config.CIDRRule{{CIDR: "10.0.0.0/8"}},
+				ToPorts:   []config.PortRule{{Ports: []config.Port{{Port: "8080", Protocol: "TCP"}}}},
+			})},
+		},
+		"ports of several rules in port order, each one time": {
+			cfg: &config.Config{Egress: egressRules(
+				config.EgressRule{
+					ToPorts: []config.PortRule{{Ports: []config.Port{
+						{Port: "9090", Protocol: "TCP"},
+						{Port: "2525", Protocol: "ANY"},
+					}}},
+				},
+				config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "8443", Protocol: "TCP"}}}},
+				},
+				config.EgressRule{
+					ToPorts: []config.PortRule{{Ports: []config.Port{
+						{Port: "2525", Protocol: "TCP"},
+						{Port: "80", Protocol: "TCP"},
+						{Port: "5353", Protocol: "UDP"},
+					}}},
+				},
+			)},
+			want: []int{2525, 9090},
+		},
+		"unrestricted egress": {
+			cfg: &config.Config{},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			got := tt.cfg.ResolveOpenPortListeners(t.Context())
+			if tt.want == nil {
+				assert.Empty(t, got)
+			} else {
+				assert.Equal(t, tt.want, got)
+			}
+
+			// The firewall redirects only the ports of ResolvePorts
+			// to a per-port listener.
+			assert.Subset(t, tt.cfg.ResolvePorts(t.Context()), got)
+		})
+	}
+}
+
 func TestResolveOpenPortRules(t *testing.T) {
 	t.Parallel()
 

@@ -852,6 +852,44 @@ func (c *Config) ResolveOpenPorts(ctx context.Context) []int {
 	return result
 }
 
+// ResolveOpenPortListeners returns the TCP ports whose per-port
+// listener of Envoy forwards every connection to its original
+// destination. A rule with toPorts and no L3 selector opens such a
+// port when it lists the port as a single port, with protocol TCP or
+// ANY and without endPort. The rule allows every TCP connection to
+// the port, to each address that the host does not own. So the
+// listener forwards a connection whether or not it is TLS, and it
+// does not match a server name. The result is in port order and holds
+// each port one time.
+//
+// The firewall sends the TCP of the port to the listener only when
+// the destination is an address that the host does not own. The
+// addresses of the host include 127.0.0.0/8 and ::1. The listener
+// connects with the UID of Envoy, which the firewall does not filter.
+// So TCP to an address of the host does not reach the listener.
+//
+// The result leaves out port 80. The HTTP forward listener of Envoy
+// handles that port, and it allows every HTTP request when a rule
+// opens the port.
+//
+// Each port of the result is also a port of [Config.ResolvePorts].
+// The listener of the port listens on [ProxyPortBase] plus the port.
+func (c *Config) ResolveOpenPortListeners(ctx context.Context) []int {
+	var result []int
+
+	// The entries come in port order, and each port has at most one
+	// TCP entry without an end port.
+	for _, op := range c.ResolveOpenPortRules(ctx) {
+		if op.Protocol != ProtoTCP || op.EndPort != 0 || op.Port == plainHTTPPort {
+			continue
+		}
+
+		result = append(result, op.Port)
+	}
+
+	return result
+}
+
 // ruleHasNonTCPPorts reports whether an egress rule has any ports with
 // a non-TCP protocol (UDP or ANY which expands to UDP).
 func ruleHasNonTCPPorts(rule EgressRule) bool {
