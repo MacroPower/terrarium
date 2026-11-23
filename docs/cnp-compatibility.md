@@ -52,9 +52,13 @@ egress:
               path: "/v1/.*"
               host: "api\\.example\\.com"
               headers:
+                # Each entry is a header name. A name that is not an HTTP
+                # token is rejected, and so is an entry with a value.
                 - "X-Request-Id"
               headerMatches:
                 # Secret references on headerMatches are rejected.
+                # A name that is not an HTTP token is rejected, and so is a
+                # value with a control character other than a tab.
                 - name: "X-Api-Key"
                   value: "expected-value"
                 - name: "X-Trace"
@@ -289,10 +293,59 @@ HTTP path and method regex patterns are capped at 1000 characters. Cilium has
 no explicit length limit. These regexes compile into RE2 matchers in Envoy's
 route config; bounding prevents denial-of-service from pathological regexes.
 
+Terrarium rejects some header names and header values. Cilium accepts every
+name and every value. This table lists what each field of an HTTP rule can hold:
+
+| Field                                  | Content                                                                                             | Maximum length                                                        |
+| -------------------------------------- | --------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| Each entry of `headers`                | An HTTP token, after an optional `:`                                                                | 16384 bytes                                                           |
+| The `name` of a `headerMatches` entry  | An HTTP token, after an optional `:`                                                                | 16384 bytes                                                           |
+| The `value` of a `headerMatches` entry | UTF-8 text without a control character other than a tab, and without a space or a tab at either end | 16384 bytes, and each `%` of an `ADD` or `REPLACE` value counts twice |
+
+An HTTP token holds one or more ASCII letters, digits, and characters of
+``!#$%&'*+-.^_`|~``. The `:` before the token allows a pseudo-header such as
+`:authority`. The control characters are the bytes from 0x00 to 0x1F and the
+byte 0x7F, so a line feed is one of them.
+
+Terrarium rejects the other names and values for these reasons:
+
+- Envoy rejects each request that holds another header name, or a header value
+  with a control character other than a tab. Envoy instead removes a carriage
+  return from a header value of an HTTP/1 request. No request therefore holds
+  such a name or such a value. HTTP rules that require such a header do not
+  match any request. Each entry with a `mismatch` action applies its action to
+  each request that the other conditions of its rule match.
+- Envoy does not load some of these routes, such as a route for an empty
+  `headers` entry or a route that adds a value with a line feed.
+- Envoy does not load a route that adds a header with a longer name or a longer
+  value.
+- The Envoy bootstrap holds only UTF-8 text, so it cannot hold a value that is
+  not valid UTF-8.
+- HTTP does not allow a space or a tab at either end of a header value. Envoy
+  removes them from each header value of an HTTP/1 request, but it keeps them in
+  an HTTP/2 request. A rule with such a value therefore matches HTTP/1 and
+  HTTP/2 requests in different ways.
+
+The YAML block scalar `|` ends the value with a line feed, so write `|-`, which
+removes the line feed.
+
+Terrarium reads each `headers` entry as a header name, and the HTTP rule checks
+only that the request holds the header. Cilium also accepts an entry with a
+name and a value, such as `X-My-Header: true`, and it then compares the value.
+Terrarium rejects that entry, because the entry is not an HTTP token. Write a
+`headerMatches` entry with the `name` and the `value` instead.
+
 A `headerMatches` entry with `mismatch: ADD` works as in Cilium. When the
 request header is missing or holds another value, Terrarium adds the value of
 the entry as one more value of the header. The header keeps each value that
 the client sent, so the upstream receives both.
+
+Terrarium adds the `value` of each entry with `mismatch: ADD` or
+`mismatch: REPLACE` as it is, as Cilium does. Envoy does not read a `%` in the
+value as the start of a command. The upstream receives `50%` for the value
+`50%`, and it receives the text `%DOWNSTREAM_REMOTE_ADDRESS%` for that value.
+The Envoy route holds each `%` of such a value twice, so each `%` counts as two
+bytes toward the maximum length of the value.
 
 A `headerMatches` entry with `mismatch: LOG` allows the request, as in Cilium,
 but the log entry appears in another place. Cilium records the header in the

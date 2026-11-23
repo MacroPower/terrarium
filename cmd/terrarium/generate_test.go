@@ -1177,8 +1177,8 @@ func TestGenerateEnvoyFromConfig(t *testing.T) {
 			want: []string{
 				"restricted_api.example.com",
 				"present_match: true",
-				"name: X-Custom",
-				"name: Authorization",
+				`name: "X-Custom"`,
+				`name: "Authorization"`,
 				"direct_response",
 				"403",
 			},
@@ -1200,11 +1200,11 @@ func TestGenerateEnvoyFromConfig(t *testing.T) {
 				"%CEL(request.headers['x-token'])%",
 				"clear_route_cache: true",
 				"key: terrarium.header_value.x-token",
-				"exact: secret",
+				`exact: "secret"`,
 				"direct_response",
 				"403",
 			},
-			notWant: []string{"present_match", "name: X-Token"},
+			notWant: []string{"present_match", `name: "X-Token"`},
 		},
 		"headers combined with method and path": {
 			cfg: &config.Config{Egress: egressRules(config.EgressRule{
@@ -1223,7 +1223,7 @@ func TestGenerateEnvoyFromConfig(t *testing.T) {
 				":method",
 				"regex: ^GET$",
 				"regex: /v1/",
-				"name: X-Custom",
+				`name: "X-Custom"`,
 				"present_match: true",
 			},
 		},

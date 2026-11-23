@@ -1,6 +1,9 @@
 package envoy
 
-import "net/netip"
+import (
+	"net/netip"
+	"strconv"
+)
 
 // Envoy bootstrap config types. These model the subset of the Envoy v3
 // API used by terrarium's transparent SNI-filtering proxy.
@@ -481,7 +484,7 @@ type route struct {
 	DirectResponse         *directResponseAction `yaml:"direct_response,omitempty"`
 	Match                  routeMatch            `yaml:"match"`
 	RequestHeadersToAdd    []headerValueOption   `yaml:"request_headers_to_add,omitempty"`
-	RequestHeadersToRemove []string              `yaml:"request_headers_to_remove,omitempty"`
+	RequestHeadersToRemove []quotedString        `yaml:"request_headers_to_remove,omitempty"`
 }
 
 // routeMatch models Envoy's route.RouteMatch message.
@@ -541,6 +544,27 @@ type connectMatcher struct{}
 // application/grpc). Mirrors Envoy's route.RouteMatch.GrpcRouteMatchOptions.
 type grpcRouteMatchOptions struct{}
 
+// quotedString is a string that the bootstrap holds as a YAML
+// double-quoted scalar. The YAML encoder writes most strings as plain
+// scalars. The YAML parser of Envoy reads some plain scalars as YAML
+// syntax, and Envoy then does not load the bootstrap. For example, the
+// parser reads "?" as the key of a mapping. It also drops a
+// tab at either end of a plain scalar. Envoy reads each double-quoted
+// scalar as the string that the scalar holds.
+//
+// The bootstrap holds each header name and each header value of a
+// policy in this type, because the policy can hold such a string.
+type quotedString string
+
+// MarshalYAML returns s as a YAML double-quoted scalar. Each escape
+// sequence of [strconv.Quote] is also an escape sequence of a YAML
+// double-quoted scalar. It means the same character there when s is
+// valid UTF-8. [config.Config.Validate] rejects each header name and
+// each header value that is not valid UTF-8.
+func (s quotedString) MarshalYAML() ([]byte, error) {
+	return []byte(strconv.Quote(string(s))), nil
+}
+
 // headerMatcher models Envoy's HeaderMatcher message.
 //
 // A matcher with StringMatch never matches a request that lacks the
@@ -555,14 +579,14 @@ type grpcRouteMatchOptions struct{}
 type headerMatcher struct {
 	StringMatch               *stringMatch `yaml:"string_match,omitempty"`
 	PresentMatch              *bool        `yaml:"present_match,omitempty"`
-	Name                      string       `yaml:"name"`
+	Name                      quotedString `yaml:"name"`
 	InvertMatch               bool         `yaml:"invert_match,omitempty"`
 	TreatMissingHeaderAsEmpty bool         `yaml:"treat_missing_header_as_empty,omitempty"`
 }
 
 type stringMatch struct {
-	SafeRegex *safeRegex `yaml:"safe_regex,omitempty"`
-	Exact     string     `yaml:"exact,omitempty"`
+	SafeRegex *safeRegex   `yaml:"safe_regex,omitempty"`
+	Exact     quotedString `yaml:"exact,omitempty"`
 }
 
 type safeRegex struct {
@@ -605,14 +629,14 @@ type headerValueOption struct {
 
 // headerValue models Envoy's HeaderValue message with a key/value pair.
 type headerValue struct {
-	Key   string `yaml:"key"`
-	Value string `yaml:"value,omitempty"`
+	Key   quotedString `yaml:"key"`
+	Value quotedString `yaml:"value,omitempty"`
 }
 
 // metadata models Envoy's core.v3.Metadata message. FilterMetadata
 // maps each namespace to the keys of that namespace and their values.
 type metadata struct {
-	FilterMetadata map[string]map[string]string `yaml:"filter_metadata"`
+	FilterMetadata map[string]map[string]quotedString `yaml:"filter_metadata"`
 }
 
 // routeAction models the fields of Envoy's RouteAction that the routes

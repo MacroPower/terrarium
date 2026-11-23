@@ -726,13 +726,16 @@ func TestValidateMismatchRulesOfOneVirtualHost(t *testing.T) {
 			{Name: "X-A", Value: "two", Mismatch: config.MismatchREPLACE},
 		}}
 		// apartAddZ and readsD require different values of the header
-		// "a", but sharedAddZ and readsD read the headers "a=b" and "a".
+		// "a", but sharedAddZ and readsD read the headers "ab" and "a".
+		// The name and the value of the first entry join to "abc" in
+		// both rules. The validation rejects a header name with a
+		// separator such as "=", so the names do not hold one.
 		apartAddZ = config.HTTPRule{HeaderMatches: []config.HeaderMatch{
-			{Name: "a", Value: "b=c"},
+			{Name: "a", Value: "bc"},
 			{Name: "z", Value: "1", Mismatch: config.MismatchADD},
 		}}
 		sharedAddZ = config.HTTPRule{HeaderMatches: []config.HeaderMatch{
-			{Name: "a=b", Value: "c"},
+			{Name: "ab", Value: "c"},
 			{Name: "z", Value: "1", Mismatch: config.MismatchADD},
 		}}
 		readsD = config.HTTPRule{HeaderMatches: []config.HeaderMatch{

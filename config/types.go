@@ -520,8 +520,10 @@ type HTTPRule struct {
 	// ".*\\.example\\.com").
 	Host string `yaml:"host,omitempty"`
 	// Headers is a list of header names that must be present in the
-	// request (presence check). Each entry is a header field name;
-	// the value is not inspected.
+	// request (presence check). Each entry is a header field name, and
+	// the rule does not inspect the value of the header. Validation
+	// returns [ErrHeaderNameInvalid] for an entry that is not a valid
+	// header name, such as an empty entry.
 	Headers []string `yaml:"headers,omitempty"`
 	// HeaderMatches specifies header name/value constraints. The
 	// request must contain the named header with the specified value
@@ -552,6 +554,16 @@ type HTTPRule struct {
 // [ErrHeaderMatchMismatchReservedHeader] when such an entry uses ADD,
 // REPLACE, or DELETE with a Value.
 //
+// Validation checks each name and each value. It returns
+// [ErrHeaderNameInvalid] for a Name that is not an HTTP token after an
+// optional ":", or that is longer than 16384 bytes. It returns
+// [ErrHeaderMatchValueInvalid] for a Value that is not valid UTF-8 or
+// that is longer than 16384 bytes. Each "%" of the Value of an ADD or
+// REPLACE entry counts as two bytes. Validation also returns
+// [ErrHeaderMatchValueInvalid] for a Value that holds a control
+// character other than a tab, or that starts or ends with a space or a
+// tab.
+//
 // Each entry compares the request that the client sent, whatever the
 // entries before it change. Cilium applies the entries that have a
 // Mismatch action in their order, so an entry compares the header as
@@ -579,10 +591,12 @@ type HeaderMatch struct {
 	// Mismatch defines the action when the header value does not
 	// match. Valid values are LOG, ADD, DELETE, and REPLACE.
 	Mismatch MismatchAction `yaml:"mismatch,omitempty"`
-	// Name is the header field name to match.
+	// Name is the header field name to match. [ErrHeaderNameInvalid]
+	// describes a valid name.
 	Name string `yaml:"name"`
 	// Value is the expected header value. When Value is empty, the
 	// entry matches on the presence of the header.
+	// [ErrHeaderMatchValueInvalid] describes a valid value.
 	Value string `yaml:"value,omitempty"`
 }
 

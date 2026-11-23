@@ -552,7 +552,7 @@ func TestGenerateProxyEnvoyFromConfigProbe(t *testing.T) {
 			assert.Contains(t, out, "- "+envoy.ProxyProbeHost)
 			assert.Contains(t, out, "path: /"+token)
 			assert.Contains(t, out, "environment_variable: "+envoy.ProxyProbeTokenEnv)
-			assert.Contains(t, out, "exact: "+envoy.ProxyProbeHost)
+			assert.Contains(t, out, `exact: "`+envoy.ProxyProbeHost+`"`)
 			assert.Contains(t, out, "invert_match: true")
 			assert.Contains(t, out, "treat_missing_header_as_empty: true")
 

@@ -509,8 +509,15 @@ func TestHeaderValueFilter(t *testing.T) {
 			}},
 			want: []headerValue{stored(
 				"x-it's)%:\\",
-				`'x-it\U00000027s\U00000029\U00000025\U0000003a\U0000005c'`,
+				`'x-it\x27s\x29\x25\x3a\x5c'`,
 			)},
+		},
+		"header name with a character past ASCII": {
+			domain: "api.example.com",
+			httpRules: []config.ResolvedHTTPRule{{
+				HeaderMatches: []config.HeaderMatch{{Name: "X-Café", Value: "secret"}},
+			}},
+			want: []headerValue{stored("x-café", `'x-caf\U000000e9'`)},
 		},
 		"wildcard domain": {
 			domain: "*.example.com",

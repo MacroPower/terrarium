@@ -53,6 +53,59 @@ var (
 	// empty Name field.
 	ErrHeaderMatchNameEmpty = errors.New("headerMatch name must not be empty")
 
+	// ErrHeaderNameInvalid is returned when an entry of the Headers
+	// list of an [HTTPRule], or the Name of a [HeaderMatch], is not a
+	// valid header name. A valid name is an HTTP token of at most 16384
+	// bytes, as RFC 9110 defines it: one or more ASCII letters, digits,
+	// and characters of "!#$%&'*+-.^_`|~". One ":" can come before the
+	// token, as in ":authority". Cilium does not check header names.
+	// Envoy rejects each request that holds a header with another
+	// name. It does not load a route that adds a header with a longer
+	// name. An empty Name of a [HeaderMatch] gives
+	// [ErrHeaderMatchNameEmpty] instead. The error names the entry, the
+	// first character that is not valid, and the part of the name
+	// before that character. It does not hold the rest of the name,
+	// because an entry in the form "Name: value" holds a header value.
+	// A header value can be a credential.
+	ErrHeaderNameInvalid = errors.New(
+		"header name must be an HTTP token of at most 16384 bytes, after an optional \":\" (terrarium constraint: Envoy rejects a request with another header name and a route that adds a longer one)",
+	)
+
+	// ErrHeaderMatchValueInvalid is returned when the Value of a
+	// [HeaderMatch] is not a valid header value. A valid Value is valid
+	// UTF-8 of at most 16384 bytes. It does not hold a control character
+	// other than a tab, and it does not start or end with a space or a
+	// tab. The control characters are the bytes from 0x00 to 0x1F and
+	// the byte 0x7F. A NUL, a carriage return, and a line
+	// feed are among them. Each "%" of the Value counts as two bytes
+	// when the [HeaderMatch] uses [MismatchADD] or [MismatchREPLACE].
+	// The route of such an entry adds the Value as an Envoy format
+	// string, and that string holds each "%" twice.
+	//
+	// Cilium does not check header values. Envoy rejects each request
+	// that holds one of these control characters in a header value,
+	// except that it removes a carriage return from a header value of
+	// an HTTP/1 request. Envoy does not load a route that adds a header
+	// with a longer value, or with a value that holds a NUL, a carriage
+	// return, or a line feed.
+	// The Envoy bootstrap holds only UTF-8 text, so it cannot hold a
+	// Value that is not valid UTF-8. Values that [ParseConfig] reads
+	// are valid UTF-8.
+	//
+	// HTTP does not allow a space or a tab at either end of a header
+	// value. Envoy removes them from each header value of an HTTP/1
+	// request, but it keeps them in an HTTP/2 request. So only an
+	// HTTP/2 request can hold a Value that starts or ends with a space
+	// or a tab.
+	//
+	// The error names the entry, and it gives the length or the offset
+	// of the first byte that is not valid. It names a control character,
+	// or the space or the tab at either end. It does not hold the value,
+	// because a header value can be a credential.
+	ErrHeaderMatchValueInvalid = errors.New(
+		"headerMatch value must be valid UTF-8 of at most 16384 bytes, with each \"%\" of an ADD or REPLACE value counted twice, must not start or end with a space or a tab, and must not hold a control character other than a tab (terrarium constraint: the Envoy bootstrap holds only UTF-8 text, Envoy removes a space or a tab at either end of an HTTP/1 header value, Envoy rejects a request with such a character in a header value or removes the character, and Envoy rejects a route that adds a longer value)",
+	)
+
 	// ErrHeaderMatchMismatchInvalid is returned when a [HeaderMatch]
 	// sets a Mismatch action that is not one of the recognized values
 	// (LOG, ADD, DELETE, REPLACE).

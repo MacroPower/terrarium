@@ -1037,7 +1037,9 @@ func startHTTPServer(t *testing.T, addr string, handler http.Handler) {
 // the upstream through rules whose headerMatches use the ADD mismatch
 // action. The proxy must append the value of the policy to each header
 // that does not hold it. It must leave every other header as the
-// client sent it.
+// client sent it. The upstream must receive each value of the policy
+// as it is, also a value with a "%". A "%" starts a command in an
+// Envoy format string.
 //
 //nolint:paralleltest // e2e tests bind fixed ports and run envoy subprocesses.
 func TestProxyE2EHeaderMismatchAdd(t *testing.T) {
@@ -1088,7 +1090,15 @@ func TestProxyE2EHeaderMismatchAdd(t *testing.T) {
 		"                  value: one\n" +
 		"                - name: X-Rep\n" +
 		"                  mismatch: REPLACE\n" +
-		"                  value: rep\n"
+		"                  value: rep\n" +
+		"            - path: /percent\n" +
+		"              headerMatches:\n" +
+		"                - name: X-One\n" +
+		"                  mismatch: ADD\n" +
+		"                  value: \"50%\"\n" +
+		"                - name: X-Rep\n" +
+		"                  mismatch: REPLACE\n" +
+		"                  value: \"%DOWNSTREAM_REMOTE_ADDRESS%\"\n"
 
 	proxyURL, _ := startProxy(t, policy, dnsAddr)
 	client := proxyClient(t, proxyURL, x509.NewCertPool())
@@ -1150,6 +1160,23 @@ func TestProxyE2EHeaderMismatchAdd(t *testing.T) {
 			path:    "/mixed",
 			headers: map[string]string{"X-Rep": "rep"},
 			want:    "X-One=one\nX-Two=\nX-Rep=rep\n",
+		},
+		"values with a percent sign reach the upstream as they are": {
+			path: "/percent",
+			want: "X-One=50%\nX-Two=\nX-Rep=%DOWNSTREAM_REMOTE_ADDRESS%\n",
+		},
+		"headers that hold the values with a percent sign match": {
+			path: "/percent",
+			headers: map[string]string{
+				"X-One": "50%",
+				"X-Rep": "%DOWNSTREAM_REMOTE_ADDRESS%",
+			},
+			want: "X-One=50%\nX-Two=\nX-Rep=%DOWNSTREAM_REMOTE_ADDRESS%\n",
+		},
+		"header with another value keeps it and gets the value with a percent sign": {
+			path:    "/percent",
+			headers: map[string]string{"X-One": "user", "X-Rep": "user"},
+			want:    "X-One=user,50%\nX-Two=\nX-Rep=%DOWNSTREAM_REMOTE_ADDRESS%\n",
 		},
 	}
 
@@ -4194,6 +4221,151 @@ func TestProxyBootstrapReservedHeaderMatches(t *testing.T) {
 				"            - method: GET\n"+
 				"              headerMatches:\n"+
 				"                - {"+tt.entry+"}\n")
+
+			requireEnvoyLoadsProxyBootstrap(t, cfg, caPath)
+		})
+	}
+}
+
+// TestProxyBootstrapHeaderNamesAndValues checks that Envoy accepts the
+// proxy bootstrap of header names and header values that the config
+// validation accepts. The rules hold a name with every character of an
+// HTTP token, and a name and a value of the maximum length. One value
+// holds a tab and bytes past ASCII. The validation rejects each name
+// and each value past these limits, because Envoy does not accept them.
+//
+// The bootstrap escapes some characters, and an escape makes the text
+// in the bootstrap longer than the name or the value. Other rules
+// therefore hold a name of the maximum length with characters that the
+// bootstrap escapes, and values of the maximum length with a "%".
+//
+// Other values hold a character that Envoy reads as syntax unless the
+// bootstrap escapes it. Envoy reads the value of a header that a route
+// adds as a format string, where "%" starts a command. The YAML parser
+// of Envoy reads the plain scalar "?" as the key of a mapping.
+func TestProxyBootstrapHeaderNamesAndValues(t *testing.T) {
+	t.Parallel()
+	requireEnvoy(t)
+
+	// The bootstrap of an HTTP rule names the CA bundle that verifies
+	// the upstream certificates, and Envoy reads that file.
+	caPath, _ := e2eCerts(t, "test.example")
+
+	const symbols = "!#$%&'*+-.^_`|~09azAZ"
+
+	longest := strings.Repeat("a", 16384)
+
+	tests := map[string]struct {
+		rule string
+	}{
+		"headers entry with every token character": {
+			rule: `headers: ["` + symbols + `"]`,
+		},
+		"headers entry with a leading colon": {
+			rule: `headers: [":authority"]`,
+		},
+		"headers entry of the maximum length": {
+			rule: `headers: ["` + longest + `"]`,
+		},
+		"headerMatches name with every token character REPLACE": {
+			rule: `headerMatches: [{name: "` + symbols + `", value: v, mismatch: REPLACE}]`,
+		},
+		"headerMatches name with every token character DELETE without value": {
+			rule: `headerMatches: [{name: "` + symbols + `", mismatch: DELETE}]`,
+		},
+		"headerMatches name of the maximum length ADD": {
+			rule: `headerMatches: [{name: "` + longest + `", value: v, mismatch: ADD}]`,
+		},
+		"headerMatches value of the maximum length REPLACE": {
+			rule: `headerMatches: [{name: X-A, value: "` + longest + `", mismatch: REPLACE}]`,
+		},
+		// The YAML escape "\xE9" gives a character that UTF-8 encodes
+		// as two bytes past ASCII.
+		"headerMatches value with a tab and bytes past ASCII ADD": {
+			rule: `headerMatches: [{name: X-A, value: "a\tb \xE9", mismatch: ADD}]`,
+		},
+	}
+
+	// The expression that reads the header of an entry with a value
+	// holds the name of the header. It holds each character of the name
+	// other than a letter, a digit, "-", and "_" as an escape sequence.
+	// The CEL parser of Envoy does not read an expression of more than
+	// 100000 characters.
+	dots := strings.Repeat(".", 16384)
+
+	for _, mismatch := range []string{"", "ADD", "REPLACE", "LOG", "DELETE"} {
+		name := "headerMatches name of the maximum length with escaped characters"
+		rule := `headerMatches: [{name: "` + dots + `", value: v`
+
+		if mismatch != "" {
+			name += " " + mismatch
+			rule += ", mismatch: " + mismatch
+		}
+
+		tests[name] = struct{ rule string }{rule: rule + "}]"}
+	}
+
+	// The route of an ADD or REPLACE entry adds the value as a format
+	// string, which holds each "%" twice. A value with a "%" is
+	// therefore one byte shorter than the maximum length there. An
+	// entry without that action compares the value as it is.
+	percents := []struct{ name, mismatch, value string }{
+		{name: "with a percent sign", value: longest[1:] + "%"},
+		{name: "with a percent sign", mismatch: "ADD", value: longest[2:] + "%"},
+		{name: "with a percent sign", mismatch: "REPLACE", value: longest[2:] + "%"},
+		{name: "with a percent sign", mismatch: "LOG", value: longest[1:] + "%"},
+		{name: "with a percent sign", mismatch: "DELETE", value: longest[1:] + "%"},
+		{name: "of percent signs", mismatch: "ADD", value: strings.Repeat("%", 8192)},
+	}
+
+	for _, p := range percents {
+		name := "headerMatches value of the maximum length " + p.name
+		rule := `headerMatches: [{name: X-A, value: "` + p.value + `"`
+
+		if p.mismatch != "" {
+			name += " " + p.mismatch
+			rule += ", mismatch: " + p.mismatch
+		}
+
+		tests[name] = struct{ rule string }{rule: rule + "}]"}
+	}
+
+	values := map[string]string{
+		"a percent sign":              "50%",
+		"an escaped slash":            "Bearer abc%2Fdef",
+		"a format command":            "%DOWNSTREAM_REMOTE_ADDRESS%",
+		"one percent sign":            "%",
+		"one question mark":           "?",
+		"a question mark and a space": "? a",
+	}
+
+	for name, value := range values {
+		for _, mismatch := range []string{"", "ADD", "REPLACE"} {
+			name := "headerMatches value with " + name
+			rule := "headerMatches: [{name: X-A, value: " + strconv.Quote(value)
+
+			if mismatch != "" {
+				name += " " + mismatch
+				rule += ", mismatch: " + mismatch
+			}
+
+			tests[name] = struct{ rule string }{rule: rule + "}]"}
+		}
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := parseProxyConfig(t, "egress:\n"+
+				"  - toFQDNs:\n"+
+				"      - matchName: test.example\n"+
+				"    toPorts:\n"+
+				"      - ports:\n"+
+				"          - port: \"80\"\n"+
+				"        rules:\n"+
+				"          http:\n"+
+				"            - "+tt.rule+"\n")
 
 			requireEnvoyLoadsProxyBootstrap(t, cfg, caPath)
 		})

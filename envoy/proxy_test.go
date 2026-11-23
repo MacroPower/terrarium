@@ -294,7 +294,7 @@ func TestBuildProxyListener_Probe(t *testing.T) {
 			// The access loggers skip the probe request. They keep
 			// the requests that have no authority.
 			assert.Contains(t, y, "header_filter:")
-			assert.Contains(t, y, "exact: "+envoy.ProxyProbeHost)
+			assert.Contains(t, y, `exact: "`+envoy.ProxyProbeHost+`"`)
 			assert.Contains(t, y, "invert_match: true")
 			assert.Contains(t, y, "treat_missing_header_as_empty: true")
 

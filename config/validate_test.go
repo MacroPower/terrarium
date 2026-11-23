@@ -1223,7 +1223,7 @@ func TestValidate(t *testing.T) {
 				}),
 			},
 		},
-		"HTTP headers empty name accepted": {
+		"HTTP headers empty name rejected": {
 			cfg: &config.Config{
 				Egress: egressRules(config.EgressRule{
 					ToFQDNs: []config.FQDNSelector{{MatchName: "api.example.com"}},
@@ -1235,6 +1235,7 @@ func TestValidate(t *testing.T) {
 					}},
 				}),
 			},
+			err: config.ErrHeaderNameInvalid,
 		},
 		"headerMatches valid": {
 			cfg: &config.Config{
@@ -2457,9 +2458,6 @@ func TestValidateHeaderMatchReservedHeader(t *testing.T) {
 		"name that ends with host REPLACE accepted": {
 			name: "X-Forwarded-Host", value: "other.example", mismatch: config.MismatchREPLACE,
 		},
-		"name with a colon after the first character REPLACE accepted": {
-			name: "x:custom", value: "v", mismatch: config.MismatchREPLACE,
-		},
 	}
 
 	for name, tt := range tests {
@@ -2486,6 +2484,511 @@ func TestValidateHeaderMatchReservedHeader(t *testing.T) {
 				require.ErrorIs(t, err, tt.err)
 				assert.ErrorContains(t, err, fmt.Sprintf(
 					"rule 0 headerMatches[1] name %q mismatch %q", tt.name, tt.mismatch))
+
+				return
+			}
+
+			require.NoError(t, err)
+		})
+	}
+}
+
+// TestValidateHeaderNamesAndValues checks which header names and which
+// header values of an HTTP rule the validation rejects. A valid name is
+// an HTTP token after an optional ":". A valid value is valid UTF-8
+// and does not hold a control character other than a tab. It does not
+// start or end with a space or a tab. Both are at most 16384 bytes
+// long, and each "%" of an ADD or REPLACE value counts as two bytes.
+// Envoy rejects each request that holds another name or a value with a
+// control character, except that it removes a carriage return from a
+// value of an HTTP/1 request. Envoy does not load a route that adds a
+// longer name or a longer value.
+// The Envoy bootstrap holds only UTF-8 text.
+func TestValidateHeaderNamesAndValues(t *testing.T) {
+	t.Parallel()
+
+	const symbols = "!#$%&'*+-.^_`|~09azAZ"
+
+	longest := strings.Repeat("a", 16384)
+
+	headers := func(names ...string) config.HTTPRule {
+		return config.HTTPRule{Headers: names}
+	}
+	matches := func(entries ...config.HeaderMatch) config.HTTPRule {
+		return config.HTTPRule{HeaderMatches: entries}
+	}
+
+	tests := map[string]struct {
+		err error
+		// want is the part of the message that names the entry.
+		want string
+		rule config.HTTPRule
+	}{
+		"headers entry empty rejected": {
+			rule: headers(""),
+			err:  config.ErrHeaderNameInvalid,
+			want: `rule 0 headers[0] ""`,
+		},
+		"headers entry with a NUL rejected": {
+			rule: headers("a\x00b"),
+			err:  config.ErrHeaderNameInvalid,
+			want: `rule 0 headers[0] holds the character 0x00 at byte offset 1 after "a"`,
+		},
+		"headers entry with a carriage return rejected": {
+			rule: headers("a\rb"),
+			err:  config.ErrHeaderNameInvalid,
+			want: `rule 0 headers[0] holds the character 0x0d at byte offset 1 after "a"`,
+		},
+		"headers entry with a line feed rejected": {
+			rule: headers("a\nb"),
+			err:  config.ErrHeaderNameInvalid,
+			want: `rule 0 headers[0] holds the character 0x0a at byte offset 1 after "a"`,
+		},
+		"headers entry with a tab rejected": {
+			rule: headers("a\tb"),
+			err:  config.ErrHeaderNameInvalid,
+			want: `rule 0 headers[0] holds the character 0x09 at byte offset 1 after "a"`,
+		},
+		"headers entry with a space rejected": {
+			rule: headers("a b"),
+			err:  config.ErrHeaderNameInvalid,
+			want: `rule 0 headers[0] holds the character 0x20 at byte offset 1 after "a"`,
+		},
+		"headers entry with a comma rejected": {
+			rule: headers("X-A,X-B"),
+			err:  config.ErrHeaderNameInvalid,
+			want: `rule 0 headers[0] holds the character 0x2c at byte offset 3 after "X-A"`,
+		},
+		"headers entry with a name and a value rejected": {
+			rule: headers("X-My-Header: true"),
+			err:  config.ErrHeaderNameInvalid,
+			want: `rule 0 headers[0] holds the character 0x3a at byte offset 11 after "X-My-Header"`,
+		},
+		// The message ends before the first character that is not
+		// valid, so it does not hold the credential of the entry.
+		"headers entry with a credential rejected": {
+			rule: headers("Authorization: Bearer s3cret"),
+			err:  config.ErrHeaderNameInvalid,
+			want: `rule 0 headers[0] holds the character 0x3a at byte offset 13 after "Authorization"`,
+		},
+		"headers entry with a leading space rejected": {
+			rule: headers(" s3cret"),
+			err:  config.ErrHeaderNameInvalid,
+			want: `rule 0 headers[0] holds the character 0x20 at byte offset 0`,
+		},
+		"headerMatches name with a credential rejected": {
+			rule: matches(config.HeaderMatch{Name: "Authorization: Bearer s3cret"}),
+			err:  config.ErrHeaderNameInvalid,
+			want: `rule 0 headerMatches[0] name holds the character 0x3a at byte offset 13 after "Authorization"`,
+		},
+		"headers entry with a colon after the first character rejected": {
+			rule: headers("x:custom"),
+			err:  config.ErrHeaderNameInvalid,
+			want: `rule 0 headers[0] holds the character 0x3a at byte offset 1 after "x"`,
+		},
+		"headers entry of one colon rejected": {
+			rule: headers(":"),
+			err:  config.ErrHeaderNameInvalid,
+			want: `rule 0 headers[0] ":"`,
+		},
+		"headers entry with two leading colons rejected": {
+			rule: headers("::path"),
+			err:  config.ErrHeaderNameInvalid,
+			want: `rule 0 headers[0] holds the character 0x3a at byte offset 1 after ":"`,
+		},
+		"headers entry with a byte past ASCII rejected": {
+			rule: headers("a\xffb"),
+			err:  config.ErrHeaderNameInvalid,
+			want: `rule 0 headers[0] holds the character 0xff at byte offset 1 after "a"`,
+		},
+		"second headers entry rejected": {
+			rule: headers("X-A", "a b"),
+			err:  config.ErrHeaderNameInvalid,
+			want: `rule 0 headers[1] holds the character 0x20 at byte offset 1 after "a"`,
+		},
+		"headers entry past the maximum length rejected": {
+			rule: headers(longest + "a"),
+			err:  config.ErrHeaderNameInvalid,
+			want: "rule 0 headers[0] too long (16385 > 16384)",
+		},
+		"headers entry with every token character accepted": {
+			rule: headers(symbols),
+		},
+		"headers entry with a leading colon accepted": {
+			rule: headers(":authority"),
+		},
+		"headers entry of the maximum length accepted": {
+			rule: headers(longest),
+		},
+		"headerMatches name with a NUL rejected": {
+			rule: matches(config.HeaderMatch{Name: "a\x00b", Value: "v"}),
+			err:  config.ErrHeaderNameInvalid,
+			want: `rule 0 headerMatches[0] name holds the character 0x00 at byte offset 1 after "a"`,
+		},
+		"headerMatches name with a carriage return LOG rejected": {
+			rule: matches(config.HeaderMatch{Name: "a\rb", Value: "v", Mismatch: config.MismatchLOG}),
+			err:  config.ErrHeaderNameInvalid,
+			want: `rule 0 headerMatches[0] name holds the character 0x0d at byte offset 1 after "a"`,
+		},
+		"headerMatches name with a line feed ADD rejected": {
+			rule: matches(config.HeaderMatch{Name: "a\nb", Value: "v", Mismatch: config.MismatchADD}),
+			err:  config.ErrHeaderNameInvalid,
+			want: `rule 0 headerMatches[0] name holds the character 0x0a at byte offset 1 after "a"`,
+		},
+		"headerMatches name with a line feed DELETE without value rejected": {
+			rule: matches(config.HeaderMatch{Name: "a\nb", Mismatch: config.MismatchDELETE}),
+			err:  config.ErrHeaderNameInvalid,
+			want: `rule 0 headerMatches[0] name holds the character 0x0a at byte offset 1 after "a"`,
+		},
+		"headerMatches name with a space without value rejected": {
+			rule: matches(config.HeaderMatch{Name: "a b"}),
+			err:  config.ErrHeaderNameInvalid,
+			want: `rule 0 headerMatches[0] name holds the character 0x20 at byte offset 1 after "a"`,
+		},
+		"headerMatches name with a colon after the first character REPLACE rejected": {
+			rule: matches(config.HeaderMatch{Name: "x:custom", Value: "v", Mismatch: config.MismatchREPLACE}),
+			err:  config.ErrHeaderNameInvalid,
+			want: `rule 0 headerMatches[0] name holds the character 0x3a at byte offset 1 after "x"`,
+		},
+		"headerMatches name of one colon rejected": {
+			rule: matches(config.HeaderMatch{Name: ":", Value: "v"}),
+			err:  config.ErrHeaderNameInvalid,
+			want: `rule 0 headerMatches[0] name ":"`,
+		},
+		"second headerMatches name rejected": {
+			rule: matches(
+				config.HeaderMatch{Name: "X-A", Value: "v"},
+				config.HeaderMatch{Name: "a=b", Value: "v"},
+			),
+			err:  config.ErrHeaderNameInvalid,
+			want: `rule 0 headerMatches[1] name holds the character 0x3d at byte offset 1 after "a"`,
+		},
+		"headerMatches name past the maximum length rejected": {
+			rule: matches(config.HeaderMatch{Name: longest + "a", Value: "v"}),
+			err:  config.ErrHeaderNameInvalid,
+			want: "rule 0 headerMatches[0] name too long (16385 > 16384)",
+		},
+		"headerMatches empty name rejected as empty": {
+			rule: matches(config.HeaderMatch{Value: "v"}),
+			err:  config.ErrHeaderMatchNameEmpty,
+			want: "rule 0 headerMatches[0]",
+		},
+		"headerMatches name with every token character REPLACE accepted": {
+			rule: matches(config.HeaderMatch{Name: symbols, Value: "v", Mismatch: config.MismatchREPLACE}),
+		},
+		"headerMatches name with a leading colon accepted": {
+			rule: matches(config.HeaderMatch{Name: ":authority", Value: "api.example.com"}),
+		},
+		"headerMatches name of the maximum length ADD accepted": {
+			rule: matches(config.HeaderMatch{Name: longest, Value: "v", Mismatch: config.MismatchADD}),
+		},
+		"headerMatches value with a NUL rejected": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: "s3cret\x00d"}),
+			err:  config.ErrHeaderMatchValueInvalid,
+			want: `rule 0 headerMatches[0] name "X-A" value holds the control character 0x00 at byte offset 6`,
+		},
+		"headerMatches value with a carriage return REPLACE rejected": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: "s3cret\rd", Mismatch: config.MismatchREPLACE}),
+			err:  config.ErrHeaderMatchValueInvalid,
+			want: `rule 0 headerMatches[0] name "X-A" value holds the control character 0x0d at byte offset 6`,
+		},
+		"headerMatches value with a line feed ADD rejected": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: "s3cret\nd", Mismatch: config.MismatchADD}),
+			err:  config.ErrHeaderMatchValueInvalid,
+			want: `rule 0 headerMatches[0] name "X-A" value holds the control character 0x0a at byte offset 6`,
+		},
+		"headerMatches value with a line feed LOG rejected": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: "s3cret\nd", Mismatch: config.MismatchLOG}),
+			err:  config.ErrHeaderMatchValueInvalid,
+			want: `rule 0 headerMatches[0] name "X-A" value holds the control character 0x0a at byte offset 6`,
+		},
+		"headerMatches value with a line feed DELETE rejected": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: "s3cret\nd", Mismatch: config.MismatchDELETE}),
+			err:  config.ErrHeaderMatchValueInvalid,
+			want: `rule 0 headerMatches[0] name "X-A" value holds the control character 0x0a at byte offset 6`,
+		},
+		"headerMatches value that ends with a line feed rejected": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: "s3cret\n"}),
+			err:  config.ErrHeaderMatchValueInvalid,
+			want: `rule 0 headerMatches[0] name "X-A" value holds the control character 0x0a at byte offset 6`,
+		},
+		"headerMatches value with the first control character rejected": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: "\x01s3cret"}),
+			err:  config.ErrHeaderMatchValueInvalid,
+			want: `rule 0 headerMatches[0] name "X-A" value holds the control character 0x01 at byte offset 0`,
+		},
+		"headerMatches value with the control character before the space rejected": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: "s3cret\x1f"}),
+			err:  config.ErrHeaderMatchValueInvalid,
+			want: `rule 0 headerMatches[0] name "X-A" value holds the control character 0x1f at byte offset 6`,
+		},
+		"headerMatches value with a DEL rejected": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: "s3cret\x7f"}),
+			err:  config.ErrHeaderMatchValueInvalid,
+			want: `rule 0 headerMatches[0] name "X-A" value holds the control character 0x7f at byte offset 6`,
+		},
+		"second headerMatches value rejected": {
+			rule: matches(
+				config.HeaderMatch{Name: "X-A", Value: "v"},
+				config.HeaderMatch{Name: "X-B", Value: "s3cret\n"},
+			),
+			err:  config.ErrHeaderMatchValueInvalid,
+			want: `rule 0 headerMatches[1] name "X-B" value holds the control character 0x0a at byte offset 6`,
+		},
+		"headerMatches value past the maximum length rejected": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: longest + "a"}),
+			err:  config.ErrHeaderMatchValueInvalid,
+			want: `rule 0 headerMatches[0] name "X-A" value too long (16385 > 16384)`,
+		},
+		"headerMatches value with a tab accepted": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: "a\tb", Mismatch: config.MismatchADD}),
+		},
+		"headerMatches value with spaces accepted": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: "a b  c", Mismatch: config.MismatchADD}),
+		},
+		// HTTP does not allow a space or a tab at either end of a
+		// header value. Envoy removes them from each header value of an
+		// HTTP/1 request, but it keeps them in an HTTP/2 request.
+		"headerMatches value with a space at each end ADD rejected": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: " s3cret b ", Mismatch: config.MismatchADD}),
+			err:  config.ErrHeaderMatchValueInvalid,
+			want: `rule 0 headerMatches[0] name "X-A" value starts with a space`,
+		},
+		"headerMatches value with a leading space rejected": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: " s3cret"}),
+			err:  config.ErrHeaderMatchValueInvalid,
+			want: `rule 0 headerMatches[0] name "X-A" value starts with a space`,
+		},
+		"headerMatches value with a trailing space REPLACE rejected": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: "s3cret ", Mismatch: config.MismatchREPLACE}),
+			err:  config.ErrHeaderMatchValueInvalid,
+			want: `rule 0 headerMatches[0] name "X-A" value ends with a space`,
+		},
+		"headerMatches value with a leading tab LOG rejected": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: "\ts3cret", Mismatch: config.MismatchLOG}),
+			err:  config.ErrHeaderMatchValueInvalid,
+			want: `rule 0 headerMatches[0] name "X-A" value starts with a tab`,
+		},
+		"headerMatches value with a trailing tab ADD rejected": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: "s3cret\t", Mismatch: config.MismatchADD}),
+			err:  config.ErrHeaderMatchValueInvalid,
+			want: `rule 0 headerMatches[0] name "X-A" value ends with a tab`,
+		},
+		"headerMatches value of one tab DELETE rejected": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: "\t", Mismatch: config.MismatchDELETE}),
+			err:  config.ErrHeaderMatchValueInvalid,
+			want: `rule 0 headerMatches[0] name "X-A" value starts with a tab`,
+		},
+		"headerMatches value of one space rejected": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: " "}),
+			err:  config.ErrHeaderMatchValueInvalid,
+			want: `rule 0 headerMatches[0] name "X-A" value starts with a space`,
+		},
+		// The detail names a control character before a space or a tab
+		// at either end.
+		"headerMatches value with a leading tab and a line feed rejected": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: "\ts3cret\n"}),
+			err:  config.ErrHeaderMatchValueInvalid,
+			want: `rule 0 headerMatches[0] name "X-A" value holds the control character 0x0a at byte offset 7`,
+		},
+		"headerMatches value with UTF-8 past ASCII accepted": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: "caf\xc3\xa9 \xc3\xbf", Mismatch: config.MismatchADD}),
+		},
+		"headerMatches value with the replacement character accepted": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: "a\xef\xbf\xbdb", Mismatch: config.MismatchADD}),
+		},
+		// The Envoy bootstrap holds only UTF-8 text.
+		"headerMatches value with a byte that is not valid UTF-8 rejected": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: "s3cret\xffb"}),
+			err:  config.ErrHeaderMatchValueInvalid,
+			want: `rule 0 headerMatches[0] name "X-A" value holds a byte that is not valid UTF-8 at byte offset 6`,
+		},
+		"headerMatches value with a continuation byte first ADD rejected": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: "\x80s3cret", Mismatch: config.MismatchADD}),
+			err:  config.ErrHeaderMatchValueInvalid,
+			want: `rule 0 headerMatches[0] name "X-A" value holds a byte that is not valid UTF-8 at byte offset 0`,
+		},
+		"headerMatches value that ends in a truncated sequence REPLACE rejected": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: "s3cret caf\xc3", Mismatch: config.MismatchREPLACE}),
+			err:  config.ErrHeaderMatchValueInvalid,
+			want: `rule 0 headerMatches[0] name "X-A" value holds a byte that is not valid UTF-8 at byte offset 10`,
+		},
+		"headerMatches value with an overlong sequence LOG rejected": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: "s3cret\xc0\xaf", Mismatch: config.MismatchLOG}),
+			err:  config.ErrHeaderMatchValueInvalid,
+			want: `rule 0 headerMatches[0] name "X-A" value holds a byte that is not valid UTF-8 at byte offset 6`,
+		},
+		"headerMatches value with a surrogate DELETE rejected": {
+			rule: matches(config.HeaderMatch{
+				Name: "X-A", Value: "s3cret\xed\xa0\x80", Mismatch: config.MismatchDELETE,
+			}),
+			err:  config.ErrHeaderMatchValueInvalid,
+			want: `rule 0 headerMatches[0] name "X-A" value holds a byte that is not valid UTF-8 at byte offset 6`,
+		},
+		"headerMatches value with a byte that is not valid UTF-8 before a control character rejected": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: "s3cret\xc3\n"}),
+			err:  config.ErrHeaderMatchValueInvalid,
+			want: `rule 0 headerMatches[0] name "X-A" value holds a byte that is not valid UTF-8 at byte offset 6`,
+		},
+		"headerMatches value with a control character before a byte that is not valid UTF-8 rejected": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: "s3cret\n\xff"}),
+			err:  config.ErrHeaderMatchValueInvalid,
+			want: `rule 0 headerMatches[0] name "X-A" value holds the control character 0x0a at byte offset 6`,
+		},
+		"headerMatches value with the first and the last printable character accepted": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: "a ~"}),
+		},
+		"headerMatches value of the maximum length REPLACE accepted": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: longest, Mismatch: config.MismatchREPLACE}),
+		},
+		// The route of an ADD or REPLACE entry adds the value as an
+		// Envoy format string, which holds each "%" twice.
+		"headerMatches value with a percent sign past the maximum length ADD rejected": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: longest[1:] + "%", Mismatch: config.MismatchADD}),
+			err:  config.ErrHeaderMatchValueInvalid,
+			want: `rule 0 headerMatches[0] name "X-A" value too long (16385 > 16384, each "%" counts as two bytes)`,
+		},
+		"headerMatches value of percent signs past the maximum length REPLACE rejected": {
+			rule: matches(config.HeaderMatch{
+				Name: "X-A", Value: strings.Repeat("%", 8193), Mismatch: config.MismatchREPLACE,
+			}),
+			err:  config.ErrHeaderMatchValueInvalid,
+			want: `rule 0 headerMatches[0] name "X-A" value too long (16386 > 16384, each "%" counts as two bytes)`,
+		},
+		"headerMatches value with a percent sign of the maximum length ADD accepted": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: longest[2:] + "%", Mismatch: config.MismatchADD}),
+		},
+		"headerMatches value of percent signs of the maximum length REPLACE accepted": {
+			rule: matches(config.HeaderMatch{
+				Name: "X-A", Value: strings.Repeat("%", 8192), Mismatch: config.MismatchREPLACE,
+			}),
+		},
+		"headerMatches value of the maximum length with a percent sign accepted": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: longest[1:] + "%"}),
+		},
+		"headerMatches value of the maximum length with a percent sign LOG accepted": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: longest[1:] + "%", Mismatch: config.MismatchLOG}),
+		},
+		"headerMatches value of the maximum length with a percent sign DELETE accepted": {
+			rule: matches(config.HeaderMatch{Name: "X-A", Value: longest[1:] + "%", Mismatch: config.MismatchDELETE}),
+		},
+		"headerMatches without value accepted": {
+			rule: matches(config.HeaderMatch{Name: "X-A"}),
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "api.example.com"}},
+					ToPorts: []config.PortRule{{
+						Ports: []config.Port{{Port: "443"}},
+						Rules: &config.L7Rules{HTTP: []config.HTTPRule{tt.rule}},
+					}},
+				}),
+			}
+
+			err := cfg.Validate(t.Context())
+			if tt.err != nil {
+				require.ErrorIs(t, err, tt.err)
+				// The message names the entry and the first character
+				// that is not valid. It does not hold a header value,
+				// which can be a credential.
+				require.EqualError(t, err, tt.err.Error()+": "+tt.want)
+				assert.NotContains(t, err.Error(), "s3cret")
+
+				return
+			}
+
+			require.NoError(t, err)
+		})
+	}
+}
+
+// TestParseConfigInvalidHeaders checks that [config.ParseConfig]
+// rejects a policy whose HTTP rule holds a header name or a header
+// value that Envoy does not accept. Envoy does not load the proxy
+// bootstrap of most of these rules.
+func TestParseConfigInvalidHeaders(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		rule string
+		err  error
+	}{
+		"headers entry empty": {
+			rule: `headers: [""]`,
+			err:  config.ErrHeaderNameInvalid,
+		},
+		"headers entry with a line feed": {
+			rule: `headers: ["a\nb"]`,
+			err:  config.ErrHeaderNameInvalid,
+		},
+		"headers entry with a NUL": {
+			rule: `headers: ["a\0b"]`,
+			err:  config.ErrHeaderNameInvalid,
+		},
+		"headerMatches name with a carriage return": {
+			rule: `headerMatches: [{name: "a\rb", mismatch: DELETE}]`,
+			err:  config.ErrHeaderNameInvalid,
+		},
+		"headerMatches value with a line feed ADD": {
+			rule: `headerMatches: [{name: X-A, value: "c\nd", mismatch: ADD}]`,
+			err:  config.ErrHeaderMatchValueInvalid,
+		},
+		"headerMatches value with a NUL": {
+			rule: `headerMatches: [{name: X-A, value: "c\0d"}]`,
+			err:  config.ErrHeaderMatchValueInvalid,
+		},
+		// A literal block scalar keeps the line feed of its last line.
+		"headerMatches value from a literal block scalar": {
+			rule: "headerMatches:\n" +
+				"                - name: X-A\n" +
+				"                  value: |\n" +
+				"                    token\n",
+			err: config.ErrHeaderMatchValueInvalid,
+		},
+		"headerMatches value from a stripped block scalar": {
+			rule: "headerMatches:\n" +
+				"                - name: X-A\n" +
+				"                  value: |-\n" +
+				"                    token\n",
+		},
+		"headerMatches value with a trailing space": {
+			rule: `headerMatches: [{name: X-A, value: "token "}]`,
+			err:  config.ErrHeaderMatchValueInvalid,
+		},
+		"headerMatches value with a leading tab ADD": {
+			rule: `headerMatches: [{name: X-A, value: "\ttoken", mismatch: ADD}]`,
+			err:  config.ErrHeaderMatchValueInvalid,
+		},
+		// YAML reads the escape \xff as the character U+00FF, so the
+		// value is valid UTF-8.
+		"headerMatches value with a YAML escape past ASCII": {
+			rule: `headerMatches: [{name: X-A, value: "a\xffb", mismatch: ADD}]`,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			policy := "egress:\n" +
+				"  - toFQDNs:\n" +
+				"      - matchName: test.example\n" +
+				"    toPorts:\n" +
+				"      - ports:\n" +
+				"          - port: \"80\"\n" +
+				"        rules:\n" +
+				"          http:\n" +
+				"            - " + tt.rule + "\n"
+
+			_, err := config.ParseConfig(t.Context(), []byte(policy))
+			if tt.err != nil {
+				require.ErrorIs(t, err, tt.err)
 
 				return
 			}

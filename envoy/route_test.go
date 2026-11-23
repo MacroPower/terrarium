@@ -79,8 +79,8 @@ func TestMismatchActions(t *testing.T) {
 			}},
 			contains: []string{
 				"request_headers_to_add:",
-				"key: X-Custom",
-				"value: default",
+				`key: "X-Custom"`,
+				`value: "default"`,
 				"append_action: APPEND_IF_EXISTS_OR_ADD",
 			},
 		},
@@ -95,7 +95,7 @@ func TestMismatchActions(t *testing.T) {
 			}},
 			contains: []string{
 				"request_headers_to_remove:",
-				"- X-Bad",
+				`- "X-Bad"`,
 			},
 		},
 		"REPLACE mismatch generates OVERWRITE_IF_EXISTS_OR_ADD": {
@@ -109,8 +109,8 @@ func TestMismatchActions(t *testing.T) {
 			}},
 			contains: []string{
 				"request_headers_to_add:",
-				"key: X-Version",
-				"value: v2",
+				`key: "X-Version"`,
+				`value: "v2"`,
 				"append_action: OVERWRITE_IF_EXISTS_OR_ADD",
 			},
 		},
@@ -126,7 +126,7 @@ func TestMismatchActions(t *testing.T) {
 			contains: []string{
 				"filter_metadata:",
 				"terrarium.header_mismatch:",
-				"log_headers: X-Token",
+				`log_headers: "X-Token"`,
 				"envoy.access_loggers.stderr",
 				"HEADER_MISMATCH",
 			},
@@ -147,7 +147,7 @@ func TestMismatchActions(t *testing.T) {
 			}},
 			contains: []string{
 				"key: terrarium.header_value.x-token",
-				"exact: abc",
+				`exact: "abc"`,
 			},
 			excludes: []string{
 				"request_headers_to_add:",
@@ -169,8 +169,62 @@ func TestMismatchActions(t *testing.T) {
 			contains: []string{
 				"key: terrarium.header_value.x-required",
 				"request_headers_to_add:",
-				"key: X-Custom",
+				`key: "X-Custom"`,
 				"append_action: APPEND_IF_EXISTS_OR_ADD",
+			},
+		},
+		// Envoy reads the value of a header that a route adds as a
+		// substitution format string, where "%%" stands for one "%".
+		"ADD mismatch escapes each percent sign of the value": {
+			rules: []config.ResolvedRule{{
+				Domain: "api.example.com",
+				HTTPRules: []config.ResolvedHTTPRule{{
+					HeaderMatches: []config.HeaderMatch{
+						{Name: "X-Quota", Value: "50%", Mismatch: config.MismatchADD},
+					},
+				}},
+			}},
+			contains: []string{
+				`exact: "50%"`,
+				`key: "X-Quota"`,
+				`value: "50%%"`,
+			},
+		},
+		"REPLACE mismatch escapes a format command in the value": {
+			rules: []config.ResolvedRule{{
+				Domain: "api.example.com",
+				HTTPRules: []config.ResolvedHTTPRule{{
+					HeaderMatches: []config.HeaderMatch{
+						{Name: "X-A", Value: "%DOWNSTREAM_REMOTE_ADDRESS%", Mismatch: config.MismatchREPLACE},
+					},
+				}},
+			}},
+			contains: []string{
+				`exact: "%DOWNSTREAM_REMOTE_ADDRESS%"`,
+				`value: "%%DOWNSTREAM_REMOTE_ADDRESS%%"`,
+			},
+			excludes: []string{
+				`value: "%DOWNSTREAM_REMOTE_ADDRESS%"`,
+			},
+		},
+		// The YAML parser of Envoy reads the plain scalars "?" and
+		// "? a" as the key of a mapping. A double-quoted scalar also
+		// holds a tab as an escape sequence.
+		"header values that a plain scalar does not hold are quoted": {
+			rules: []config.ResolvedRule{{
+				Domain: "api.example.com",
+				HTTPRules: []config.ResolvedHTTPRule{{
+					HeaderMatches: []config.HeaderMatch{
+						{Name: "X-A", Value: "?"},
+						{Name: "X-B", Value: "? a\tb", Mismatch: config.MismatchADD},
+					},
+				}},
+			}},
+			contains: []string{
+				`exact: "?"`,
+				`exact: "? a\tb"`,
+				`key: "X-B"`,
+				`value: "? a\tb"`,
 			},
 		},
 	}

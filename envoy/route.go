@@ -5,6 +5,7 @@ import (
 	"math/bits"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"go.jacobcolvin.com/terrarium/config"
 )
@@ -181,7 +182,7 @@ func httpRuleMatch(hr config.ResolvedHTTPRule) routeMatch {
 
 	for _, hdr := range hr.Headers {
 		match.Headers = append(match.Headers, headerMatcher{
-			Name:         hdr,
+			Name:         quotedString(hdr),
 			PresentMatch: boolPtr(true),
 		})
 	}
@@ -462,7 +463,7 @@ func headerMismatchRoutes(match routeMatch, matches []config.HeaderMatch, cluste
 func withHeaderMatch(match routeMatch, hm config.HeaderMatch) routeMatch {
 	if hm.Value == "" {
 		match.Headers = append(slices.Clone(match.Headers), headerMatcher{
-			Name:         hm.Name,
+			Name:         quotedString(hm.Name),
 			PresentMatch: boolPtr(true),
 		})
 
@@ -471,7 +472,7 @@ func withHeaderMatch(match routeMatch, hm config.HeaderMatch) routeMatch {
 
 	match.FilterState = append(slices.Clone(match.FilterState), filterStateMatcher{
 		Key:         headerValueStateKey(hm.Name),
-		StringMatch: stringMatch{Exact: hm.Value},
+		StringMatch: stringMatch{Exact: quotedString(hm.Value)},
 	})
 
 	return match
@@ -575,6 +576,11 @@ func headerValueFilter(rules []config.ResolvedRule) (filter, bool) {
 // than an ASCII letter, an ASCII digit, "-", and "_" as an escape
 // sequence. The caller can therefore put the literal into an Envoy
 // format string, where "%" and ")" end an operator.
+//
+// The escape sequence of an ASCII character takes four characters, and
+// that of any other character takes ten. The CEL parser of Envoy does
+// not read an expression of more than 100000 characters. The literal of
+// a header name of 16384 ASCII characters stays below that limit.
 func celStringLiteral(s string) string {
 	var b strings.Builder
 
@@ -584,6 +590,8 @@ func celStringLiteral(s string) string {
 		switch {
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
 			b.WriteRune(r)
+		case r < utf8.RuneSelf:
+			fmt.Fprintf(&b, `\x%02x`, r)
 		default:
 			fmt.Fprintf(&b, `\U%08x`, r)
 		}
@@ -605,13 +613,17 @@ func celStringLiteral(s string) string {
 // empty value, so the entry adds the empty header only when the header
 // is absent. A route can apply a REPLACE entry to a request that has
 // the header, and that header keeps its values.
+//
+// Envoy reads the value of each entry as a substitution format string.
+// Each entry holds the result of [headerValueFormat], so Envoy adds the
+// value of the headerMatch as it is, as Cilium does.
 func mismatchHeadersToAdd(matches []config.HeaderMatch) []headerValueOption {
 	var result []headerValueOption
 
 	for _, hm := range matches {
 		if hm.Value == "" && (hm.Mismatch == config.MismatchADD || hm.Mismatch == config.MismatchREPLACE) {
 			result = append(result, headerValueOption{
-				Header:         headerValue{Key: hm.Name},
+				Header:         headerValue{Key: quotedString(hm.Name)},
 				AppendAction:   "ADD_IF_ABSENT",
 				KeepEmptyValue: true,
 			})
@@ -622,13 +634,13 @@ func mismatchHeadersToAdd(matches []config.HeaderMatch) []headerValueOption {
 		switch hm.Mismatch {
 		case config.MismatchADD:
 			result = append(result, headerValueOption{
-				Header:       headerValue{Key: hm.Name, Value: hm.Value},
+				Header:       headerValue{Key: quotedString(hm.Name), Value: headerValueFormat(hm.Value)},
 				AppendAction: "APPEND_IF_EXISTS_OR_ADD",
 			})
 
 		case config.MismatchREPLACE:
 			result = append(result, headerValueOption{
-				Header:       headerValue{Key: hm.Name, Value: hm.Value},
+				Header:       headerValue{Key: quotedString(hm.Name), Value: headerValueFormat(hm.Value)},
 				AppendAction: "OVERWRITE_IF_EXISTS_OR_ADD",
 			})
 
@@ -640,14 +652,26 @@ func mismatchHeadersToAdd(matches []config.HeaderMatch) []headerValueOption {
 	return result
 }
 
+// headerValueFormat returns the substitution format string whose result
+// is value. Envoy reads the value of a header that a route adds as such
+// a format string. A "%" starts a command there, such as the command
+// that writes the address of the client, and "%%" stands for one "%".
+// The result therefore holds each "%" of value twice. Without that
+// escape, Envoy does not load a route that adds the value "50%". It
+// also writes the address of the client for a value that names that
+// command.
+func headerValueFormat(value string) quotedString {
+	return quotedString(strings.ReplaceAll(value, "%", "%%"))
+}
+
 // mismatchHeadersToRemove builds request_headers_to_remove entries for
 // headerMatches with DELETE mismatch actions.
-func mismatchHeadersToRemove(matches []config.HeaderMatch) []string {
-	var result []string
+func mismatchHeadersToRemove(matches []config.HeaderMatch) []quotedString {
+	var result []quotedString
 
 	for _, hm := range matches {
 		if hm.Mismatch == config.MismatchDELETE {
-			result = append(result, hm.Name)
+			result = append(result, quotedString(hm.Name))
 		}
 	}
 
@@ -677,9 +701,9 @@ func mismatchLogMetadata(matches []config.HeaderMatch) *metadata {
 	}
 
 	return &metadata{
-		FilterMetadata: map[string]map[string]string{
+		FilterMetadata: map[string]map[string]quotedString{
 			mismatchMetadataNamespace: {
-				mismatchLogHeadersKey: strings.Join(logHeaders, ","),
+				mismatchLogHeadersKey: quotedString(strings.Join(logHeaders, ",")),
 			},
 		},
 	}

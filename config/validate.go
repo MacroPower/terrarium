@@ -6,7 +6,9 @@ import (
 	"net"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 const maxFQDNLength = 255
@@ -30,6 +32,15 @@ const maxFQDNEndPortRange = 100
 // of 100; extremely long patterns could pass Go validation but
 // fail in RE2.
 const maxRegexLen = 1000
+
+// maxHeaderLen is the maximum length in bytes of a header name and of
+// a header value. Envoy does not load a route that adds a header with
+// a longer name or a longer value.
+const maxHeaderLen = 16384
+
+// headerNameSymbols holds the characters of an HTTP token other than
+// the ASCII letters and digits, see RFC 9110 section 5.6.2.
+const headerNameSymbols = "!#$%&'*+-.^_`|~"
 
 // maxMismatchCombinedHeaders is the maximum number of headerMatches
 // that the Envoy routes of one set of HTTP rules combine, see
@@ -907,19 +918,170 @@ func headerChangedBefore(matches []HeaderMatch, i int) (int, bool) {
 	return 0, false
 }
 
-// validateHTTPRules checks that HTTP rule path and method patterns are
-// valid regular expressions.
+// headerNameFault describes why name is not a valid header name, as
+// the detail of an [ErrHeaderNameInvalid] message. It returns the empty
+// string for a valid name.
+//
+// A valid name is an HTTP token of at most [maxHeaderLen] bytes: one or
+// more ASCII letters, digits, and characters of [headerNameSymbols].
+// One ":" can come before the token, as in the pseudo-header
+// ":authority". Envoy applies the same rule to the header names of a
+// request, so no request holds a header with another name.
+//
+// The detail names the first character that is not valid and its
+// offset, and it quotes only the part of name before that character.
+// A headers entry in the form "Authorization: Bearer abc" therefore
+// gives a detail without the header value, which can be a credential.
+func headerNameFault(name string) string {
+	if len(name) > maxHeaderLen {
+		return fmt.Sprintf("too long (%d > %d)", len(name), maxHeaderLen)
+	}
+
+	start := len(name) - len(strings.TrimPrefix(name, ":"))
+	if start == len(name) {
+		return strconv.Quote(name)
+	}
+
+	for i := start; i < len(name); i++ {
+		c := name[i]
+
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case strings.IndexByte(headerNameSymbols, c) >= 0:
+		case i == 0:
+			return fmt.Sprintf("holds the character 0x%02x at byte offset 0", c)
+		default:
+			return fmt.Sprintf("holds the character 0x%02x at byte offset %d after %q", c, i, name[:i])
+		}
+	}
+
+	return ""
+}
+
+// headerValueFault describes why the Value of hm is not a valid header
+// value, as the detail of an [ErrHeaderMatchValueInvalid] message. It
+// returns the empty string for a valid value.
+//
+// A valid value is valid UTF-8 and does not hold a control character
+// other than a tab. The control characters are the bytes from 0x00 to
+// 0x1F and the byte 0x7F. Envoy rejects each request with such a
+// character in a header value, except that it removes a carriage return
+// from a header value of an HTTP/1 request. So no request holds such a
+// value. The Envoy bootstrap holds only UTF-8 text, so it cannot hold a
+// value that is not valid UTF-8.
+//
+// A valid value also does not start or end with a space or a tab. HTTP
+// does not allow a space or a tab at either end of a header value.
+// Envoy removes them from each header value of an HTTP/1 request, but
+// it keeps them in an HTTP/2 request. So no HTTP/1 request holds such a
+// value, and an HTTP/2 request can hold it.
+//
+// A valid value is also at most [maxHeaderLen] bytes long, and each "%"
+// counts as two bytes when hm uses [MismatchADD] or [MismatchREPLACE].
+// The route of such an entry adds the value as an Envoy format string,
+// which holds each "%" twice. Envoy does not load a route that adds a
+// longer format string.
+//
+// The detail gives the length, or it gives the offset of the first byte
+// that is not valid UTF-8 or of the first control character. It names
+// the control character. For a value that is otherwise valid, it names
+// the space or the tab at the start or at the end. It does not hold the
+// value, because a header value can be a credential.
+func headerValueFault(hm HeaderMatch) string {
+	value := hm.Value
+
+	size := len(value)
+	if hm.Mismatch == MismatchADD || hm.Mismatch == MismatchREPLACE {
+		size += strings.Count(value, "%")
+	}
+
+	if size > maxHeaderLen {
+		if size > len(value) {
+			return fmt.Sprintf(`too long (%d > %d, each "%%" counts as two bytes)`, size, maxHeaderLen)
+		}
+
+		return fmt.Sprintf("too long (%d > %d)", size, maxHeaderLen)
+	}
+
+	for i := 0; i < len(value); {
+		r, size := utf8.DecodeRuneInString(value[i:])
+
+		switch {
+		case r == utf8.RuneError && size == 1:
+			return fmt.Sprintf("holds a byte that is not valid UTF-8 at byte offset %d", i)
+		case r != '\t' && (r < 0x20 || r == 0x7f):
+			return fmt.Sprintf("holds the control character 0x%02x at byte offset %d", r, i)
+		}
+
+		i += size
+	}
+
+	if value == "" {
+		return ""
+	}
+
+	if ws := headerValueWhitespace(value[0]); ws != "" {
+		return "starts with " + ws
+	}
+
+	if ws := headerValueWhitespace(value[len(value)-1]); ws != "" {
+		return "ends with " + ws
+	}
+
+	return ""
+}
+
+// headerValueWhitespace names c for the detail of [headerValueFault]
+// when c is a space or a tab. It returns the empty string for each
+// other byte.
+func headerValueWhitespace(c byte) string {
+	switch c {
+	case ' ':
+		return "a space"
+	case '\t':
+		return "a tab"
+	default:
+		return ""
+	}
+}
+
+// validateHTTPRules checks the HTTP rules of a port rule. Each header
+// name and each header value must be one that Envoy accepts, see
+// [headerNameFault] and [headerValueFault]. The function also checks
+// the Mismatch actions of the headerMatches. Each path pattern and each
+// method pattern must be a valid regular expression of at most
+// [maxRegexLen] bytes.
 func validateHTTPRules(pr PortRule, ruleIdx int) error {
 	if pr.Rules == nil {
 		return nil
 	}
 
 	for _, h := range pr.Rules.HTTP {
+		for i, name := range h.Headers {
+			if fault := headerNameFault(name); fault != "" {
+				return fmt.Errorf("%w: rule %d headers[%d] %s", ErrHeaderNameInvalid, ruleIdx, i, fault)
+			}
+		}
+
 		combined := 0
 
 		for i, hm := range h.HeaderMatches {
 			if hm.Name == "" {
 				return fmt.Errorf("%w: rule %d headerMatches[%d]", ErrHeaderMatchNameEmpty, ruleIdx, i)
+			}
+
+			if fault := headerNameFault(hm.Name); fault != "" {
+				return fmt.Errorf(
+					"%w: rule %d headerMatches[%d] name %s",
+					ErrHeaderNameInvalid, ruleIdx, i, fault,
+				)
+			}
+
+			if fault := headerValueFault(hm); fault != "" {
+				return fmt.Errorf(
+					"%w: rule %d headerMatches[%d] name %q value %s",
+					ErrHeaderMatchValueInvalid, ruleIdx, i, hm.Name, fault,
+				)
 			}
 
 			if combinesMismatchRoutes(hm) {
