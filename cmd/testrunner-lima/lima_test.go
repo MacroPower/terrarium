@@ -200,6 +200,15 @@ func runVMTest(t *testing.T, tc vmTest) {
 		t.Cleanup(func() { d.stopContainerServices(cleanupCtx) })
 	}
 
+	// Build the remote host before its services start. The cleanup
+	// removes it after the cleanup of the services stops them.
+	if hasRemoteService(tc.services) {
+		t.Cleanup(func() { d.stopRemoteHost(cleanupCtx) })
+
+		err := d.startRemoteHost(ctx)
+		require.NoError(t, err, "starting the remote host")
+	}
+
 	// Set up merged DNS entries for both VM and container services.
 	err := d.setupContainerDNS(ctx, tc.services, tc.containerServices)
 	require.NoError(t, err, "setting up DNS")

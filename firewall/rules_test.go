@@ -4,6 +4,7 @@ package firewall_test
 
 import (
 	"bytes"
+	"maps"
 	"net"
 	"slices"
 	"strconv"
@@ -3088,6 +3089,255 @@ func ruleLookupSet(r *nftables.Rule) string {
 	return ""
 }
 
+// localDstReturn returns the expressions of the rule "fib daddr type
+// local return". The rule returns each packet to an address of the
+// host to the calling chain.
+func localDstReturn() []expr.Any {
+	return []expr.Any{
+		&expr.Fib{Register: 1, FlagDADDR: true, ResultADDRTYPE: true},
+		&expr.Cmp{
+			Op:       expr.CmpOpEq,
+			Register: 1,
+			Data:     binaryutil.NativeEndian.PutUint32(unix.RTN_LOCAL),
+		},
+		&expr.Verdict{Kind: expr.VerdictReturn},
+	}
+}
+
+// cidrNATRuleDesc describes rule i of a per-rule CIDR chain of the
+// NAT output chain. The description holds the action of the rule, its
+// destination CIDR, and its destination port when the rule matches
+// one. The action is "redirect" for a REDIRECT to the CIDR catch-all
+// listener and "return" for a RETURN. Every other rule fails the
+// test.
+func cidrNATRuleDesc(t *testing.T, chain string, i int, r *nftables.Rule) string {
+	t.Helper()
+
+	var kind string
+
+	port, redirects := ruleRedirPort(r)
+	verdict, _ := ruleVerdict(r)
+
+	switch {
+	case redirects:
+		require.Equal(t, config.CIDRCatchAllPort, port,
+			"%s: rule %d must REDIRECT to the CIDR catch-all listener", chain, i)
+
+		kind = "redirect"
+
+	case verdict == expr.VerdictReturn:
+		kind = "return"
+	default:
+		require.Failf(t, "unexpected rule", "%s: rule %d has verdict %v and no REDIRECT", chain, i, verdict)
+	}
+
+	desc := kind + " " + ruleDstCIDR(r)
+	if ports := ruleDstPorts(r); ports != "" {
+		desc += " " + ports
+	}
+
+	return desc
+}
+
+func TestApplyRules_CIDR_NATRedirect(t *testing.T) {
+	t.Parallel()
+
+	const chainPrefix = "cidr_nat_"
+
+	tcp := func(port string, endPort int) []config.PortRule {
+		return []config.PortRule{{Ports: []config.Port{{Port: port, EndPort: endPort, Protocol: "TCP"}}}}
+	}
+
+	tests := map[string]struct {
+		// egress returns the egress rules of the policy. Validate
+		// changes the rules in place, so each subtest gets its own
+		// rules.
+		egress func() []config.EgressRule
+		// want holds the rules of each cidr_nat_N chain that follow
+		// the RETURN rule for the addresses of the host, in rule
+		// order. Each rule is its action, its destination CIDR, and
+		// its destination port when it matches one. A policy that
+		// must not create a chain has no entry.
+		want map[string][]string
+	}{
+		"CIDR without ports": {
+			egress: func() []config.EgressRule {
+				return []config.EgressRule{{ToCIDR: []string{"10.0.0.0/8"}}}
+			},
+			want: map[string][]string{"cidr_nat_0": {"redirect 10.0.0.0/8"}},
+		},
+		"every IPv4 address": {
+			egress: func() []config.EgressRule {
+				return []config.EgressRule{{ToCIDR: []string{"0.0.0.0/0"}}}
+			},
+			want: map[string][]string{"cidr_nat_0": {"redirect 0.0.0.0/0"}},
+		},
+		"every IPv6 address": {
+			egress: func() []config.EgressRule {
+				return []config.EgressRule{{ToCIDR: []string{"::/0"}}}
+			},
+			want: map[string][]string{"cidr_nat_0": {"redirect ::/0"}},
+		},
+		"loopback CIDRs": {
+			egress: func() []config.EgressRule {
+				return []config.EgressRule{{ToCIDR: []string{"127.0.0.0/8", "::1/128"}}}
+			},
+			want: map[string][]string{"cidr_nat_0": {"redirect 127.0.0.0/8", "redirect ::1/128"}},
+		},
+		"world entity": {
+			egress: func() []config.EgressRule {
+				return []config.EgressRule{{ToEntities: []string{"world"}}}
+			},
+			want: map[string][]string{"cidr_nat_0": {"redirect 0.0.0.0/0", "redirect ::/0"}},
+		},
+		"CIDR with except": {
+			egress: func() []config.EgressRule {
+				return []config.EgressRule{{
+					ToCIDRSet: []config.CIDRRule{{CIDR: "0.0.0.0/0", Except: []string{"10.0.0.0/8"}}},
+				}}
+			},
+			want: map[string][]string{"cidr_nat_0": {"return 10.0.0.0/8", "redirect 0.0.0.0/0"}},
+		},
+		"CIDR with a TCP port": {
+			egress: func() []config.EgressRule {
+				return []config.EgressRule{{ToCIDR: []string{"0.0.0.0/0"}, ToPorts: tcp("8080", 0)}}
+			},
+			want: map[string][]string{"cidr_nat_0": {"redirect 0.0.0.0/0 8080"}},
+		},
+		"CIDR with a TCP port range": {
+			egress: func() []config.EgressRule {
+				return []config.EgressRule{{ToCIDR: []string{"0.0.0.0/0"}, ToPorts: tcp("8000", 8100)}}
+			},
+			want: map[string][]string{"cidr_nat_0": {"redirect 0.0.0.0/0 8000-8100"}},
+		},
+		"two rules": {
+			egress: func() []config.EgressRule {
+				return []config.EgressRule{
+					{ToCIDR: []string{"0.0.0.0/0"}},
+					{ToCIDRSet: []config.CIDRRule{{CIDR: "172.16.0.0/12", Except: []string{"172.16.1.0/24"}}}},
+				}
+			},
+			want: map[string][]string{
+				"cidr_nat_0": {"redirect 0.0.0.0/0"},
+				"cidr_nat_1": {"return 172.16.1.0/24", "redirect 172.16.0.0/12"},
+			},
+		},
+		"CIDR with a UDP port": {
+			egress: func() []config.EgressRule {
+				return []config.EgressRule{{
+					ToCIDR:  []string{"0.0.0.0/0"},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "5000", Protocol: "UDP"}}}},
+				}}
+			},
+			want: map[string][]string{},
+		},
+		"CIDR with serverNames": {
+			egress: func() []config.EgressRule {
+				return []config.EgressRule{{
+					ToCIDR: []string{"0.0.0.0/0"},
+					ToPorts: []config.PortRule{{
+						Ports:       []config.Port{{Port: "443", Protocol: "TCP"}},
+						ServerNames: []string{"example.com"},
+					}},
+				}}
+			},
+			want: map[string][]string{},
+		},
+	}
+
+	modes := map[string]firewall.UIDs{
+		"container": testUIDs,
+		"VM":        testVMUIDs,
+	}
+
+	for name, tc := range tests {
+		for modeName, uids := range modes {
+			t.Run(name+"/"+modeName, func(t *testing.T) {
+				t.Parallel()
+
+				egress := tc.egress()
+				cfg := &config.Config{Egress: &egress}
+
+				// Validate expands toEntities into CIDRs.
+				require.NoError(t, cfg.Validate(t.Context()))
+
+				rec := &ruleRecorder{}
+
+				err := firewall.ApplyRules(t.Context(), rec, cfg, uids)
+				require.NoError(t, err)
+
+				got := map[string][]string{}
+
+				for _, chain := range rec.chainNames() {
+					if !strings.HasPrefix(chain, chainPrefix) {
+						continue
+					}
+
+					rules := rec.rulesForChain(chain)
+
+					// The chain opens with "fib daddr type local
+					// return". So a CIDR that covers an address of
+					// the host does not open a path through Envoy to
+					// an Envoy listener or to another local service.
+					require.NotEmpty(t, rules, "%s must hold rules", chain)
+					assert.Equal(t, localDstReturn(), rules[0].Exprs,
+						"%s: rule 0 must RETURN TCP to an address of the host", chain)
+
+					got[chain] = []string{}
+
+					for i, r := range rules[1:] {
+						assert.True(t, ruleMatchesL4Proto(r, unix.IPPROTO_TCP),
+							"%s: rule %d must match TCP", chain, 1+i)
+						assert.False(t, ruleHasLog(r), "%s: rule %d must not log", chain, 1+i)
+
+						if uids.VMMode {
+							assert.False(t, ruleHasMetaKey(r, expr.MetaKeySKUID),
+								"%s: rule %d must match every UID", chain, 1+i)
+						} else {
+							assert.True(t, ruleMatchesUID(r, uids.Terrarium),
+								"%s: rule %d must match the Terrarium UID", chain, 1+i)
+						}
+
+						got[chain] = append(got[chain], cidrNATRuleDesc(t, chain, 1+i, r))
+					}
+				}
+
+				assert.Equal(t, tc.want, got,
+					"rules of the %sN chains after the RETURN rule for the addresses of the host", chainPrefix)
+
+				// nat_output jumps to each chain. Its last rule
+				// REDIRECTs the TCP that the chains return to the
+				// catch-all listener, which rejects it.
+				natRules := rec.rulesForChain("nat_output")
+				require.NotEmpty(t, natRules)
+
+				var jumps []string
+
+				for _, r := range natRules[:len(natRules)-1] {
+					if verdict, target := ruleVerdict(r); verdict == expr.VerdictJump &&
+						strings.HasPrefix(target, chainPrefix) {
+						jumps = append(jumps, target)
+					}
+				}
+
+				assert.ElementsMatch(t, slices.Collect(maps.Keys(tc.want)), jumps,
+					"jumps of nat_output to the %sN chains", chainPrefix)
+
+				last := natRules[len(natRules)-1]
+
+				port, ok := ruleRedirPort(last)
+				require.True(t, ok, "the last rule of nat_output must REDIRECT")
+				assert.Equal(t, config.CatchAllProxyPort, port,
+					"the last rule of nat_output must REDIRECT to the catch-all listener")
+				assert.True(t, ruleMatchesL4Proto(last, unix.IPPROTO_TCP),
+					"the last rule of nat_output must match TCP")
+				assert.Empty(t, ruleDstCIDR(last), "the last rule of nat_output must match every address")
+				assert.Empty(t, ruleDstPorts(last), "the last rule of nat_output must match every port")
+			})
+		}
+	}
+}
+
 func TestApplyRules_CatchAllFQDN_NATRedirect(t *testing.T) {
 	t.Parallel()
 
@@ -3290,15 +3540,8 @@ func TestApplyRules_CatchAllFQDN_NATRedirect(t *testing.T) {
 				const returns = 1
 
 				require.Len(t, rules, returns+len(tc.want))
-				assert.Equal(t, []expr.Any{
-					&expr.Fib{Register: 1, FlagDADDR: true, ResultADDRTYPE: true},
-					&expr.Cmp{
-						Op:       expr.CmpOpEq,
-						Register: 1,
-						Data:     binaryutil.NativeEndian.PutUint32(unix.RTN_LOCAL),
-					},
-					&expr.Verdict{Kind: expr.VerdictReturn},
-				}, rules[0].Exprs, "%s: rule 0 must RETURN TCP to an address of the host", chainName)
+				assert.Equal(t, localDstReturn(), rules[0].Exprs,
+					"%s: rule 0 must RETURN TCP to an address of the host", chainName)
 
 				// Each rule has one REDIRECT for its IPv4 set and one
 				// for its IPv6 set.

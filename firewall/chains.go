@@ -676,8 +676,10 @@ func addFQDNPortRules(
 // leaves the packet unchanged, and the deny rules of the filter chain
 // DROP it. The allow CIDR chains and the catch-all FQDN chain
 // redirect matching TCP to the CIDR catch-all listener for forwarding
-// via original_dst. The catch-all sends remaining non-policy-port
-// traffic to Envoy's blackhole listener.
+// via original_dst. Those chains leave TCP to an address of the host
+// to the rules after them. See [addLocalDstReturn]. The catch-all
+// sends remaining non-policy-port traffic to Envoy's blackhole
+// listener.
 func addNATRules(
 	conn Conn, table *nftables.Table, cfg *config.Config,
 	resolvedPorts []int, cidr4, cidr6, denyCIDRs []config.ResolvedCIDR,
@@ -1012,11 +1014,18 @@ func denyPortNATMatches(ports []config.ResolvedDenyPort) [][]expr.Any {
 // has no NAT rules and implicitly returns from the chain (UDP is
 // handled by TPROXY in the mangle chain instead).
 //
+// Each chain returns TCP to an address of the host to the parent
+// chain before its other rules. See [addLocalDstReturn]. So a CIDR
+// that covers such an address, such as 0.0.0.0/0 or 127.0.0.0/8,
+// does not open a path through Envoy to an Envoy listener or to
+// another local service. That TCP goes on to the next REDIRECT rules
+// of the parent chain.
+//
 // Rules with serverNames are skipped entirely (they already fall to
 // per-port REDIRECT for SNI inspection). Individual L7 port entries
 // are also skipped (they fall to per-port REDIRECT for HTTP filtering).
-// Only TCP protocol entries emit REDIRECT rules; UDP uses TPROXY
-// (not NAT REDIRECT).
+// Only TCP protocol entries emit REDIRECT rules. UDP uses TPROXY, not
+// NAT REDIRECT.
 func addCIDRNATRedirect(
 	conn Conn, table *nftables.Table, parentChain *nftables.Chain,
 	cidrs []config.ResolvedCIDR, uids UIDs,
@@ -1035,6 +1044,10 @@ func addCIDRNATRedirect(
 			Name:  chainName,
 			Table: table,
 		})
+
+		// Local RETURN: TCP to an address of the host skips this
+		// rule's redirect.
+		addLocalDstReturn(conn, table, chain)
 
 		// Except RETURNs: excepted subnets skip this rule's
 		// redirect.
@@ -1074,6 +1087,29 @@ func addCIDRNATRedirect(
 			Exprs: flatExprs(verdictExprs(expr.VerdictJump, chainName)),
 		})
 	}
+}
+
+// addLocalDstReturn adds a rule to chain that returns each packet to
+// an address of the host to the calling chain. Those addresses
+// include 127.0.0.0/8, ::1, and the addresses of the VM or of the
+// container.
+//
+// Each NAT chain that redirects TCP to the listener on
+// [config.CIDRCatchAllPort] opens with this rule. That listener
+// forwards each connection to its original destination, and Envoy
+// connects with its own UID, which the firewall does not filter.
+// Without the rule, a redirect of TCP to an address of the host lets
+// the workload reach each local service through Envoy. A redirect of
+// TCP to the port of the listener on such an address makes Envoy
+// connect to itself again for each connection that it forwards.
+func addLocalDstReturn(conn Conn, table *nftables.Table, chain *nftables.Chain) {
+	conn.AddRule(&nftables.Rule{
+		Table: table, Chain: chain,
+		Exprs: flatExprs(
+			matchLocalDst(),
+			verdictExprs(expr.VerdictReturn),
+		),
+	})
 }
 
 // cidrNeedsTCPRedirect reports whether a resolved CIDR rule has TCP
@@ -1155,11 +1191,10 @@ func emitCIDRTCPRules(
 // blackhole listener.
 //
 // The chain returns TCP to an address of the host to the NAT output
-// chain before its REDIRECT rules. Those addresses include
-// 127.0.0.0/8, ::1, and the addresses of the VM or of the container.
-// The ipsets hold the addresses of DNS answers. So a DNS answer with
-// an address of the host never opens a path through Envoy to an
-// Envoy listener or to another local service.
+// chain before its REDIRECT rules. See [addLocalDstReturn]. The
+// ipsets hold the addresses of DNS answers. So a DNS answer with an
+// address of the host never opens a path through Envoy to an Envoy
+// listener or to another local service.
 //
 // The function does not add a chain when no rule has TCP set. The NAT
 // rules do not log. Envoy logs the connections that it forwards.
@@ -1176,13 +1211,7 @@ func addCatchAllFQDNNATRedirect(
 		Table: table,
 	})
 
-	conn.AddRule(&nftables.Rule{
-		Table: table, Chain: chain,
-		Exprs: flatExprs(
-			matchLocalDst(),
-			verdictExprs(expr.VerdictReturn),
-		),
-	})
+	addLocalDstReturn(conn, table, chain)
 
 	redirect := redirectToPort(port16(config.CIDRCatchAllPort))
 

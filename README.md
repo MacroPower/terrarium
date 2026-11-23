@@ -760,17 +760,21 @@ order:
 2. Deny port rules ACCEPT the TCP to each port of an `egressDeny` rule that has
    ports and no destination. TCP to `127.0.0.0/8` and `::1` skips these rules
    and goes on to the REDIRECT rules.
-3. Allow CIDR chains REDIRECT to the CIDR catch-all listener (port 15003).
+3. Allow CIDR chains REDIRECT the TCP of each CIDR rule to the CIDR catch-all
+   listener (port 15003). The chains skip the ports with HTTP rules and the
+   rules with `serverNames`, whose TCP goes on to the per-port rules. TCP to an
+   address of the host skips these chains and goes on to the next REDIRECT
+   rules, even when a CIDR such as `0.0.0.0/0` or `127.0.0.0/8` covers the
+   address. Those addresses include `127.0.0.0/8`, `::1`, and the addresses of
+   the VM or of the container.
 4. The FQDN chain REDIRECTs the TCP of each FQDN rule without ports to the
    same listener. Its rules match every port of the addresses that the DNS
    proxy resolved for the domains of the rule. A rule whose ports all have the
    protocol UDP does not allow TCP, so the chain does not hold a REDIRECT rule
    for it. The listener does not check the server name, so the chain also
    skips a rule when each `toPorts` entry of the rule that opens every TCP
-   port has `serverNames`. TCP to an address of the host skips this chain and
-   goes on to the next REDIRECT rules, even when a DNS answer holds such an
-   address. Those addresses include `127.0.0.0/8`, `::1`, and the addresses of
-   the VM or of the container.
+   port has `serverNames`. TCP to an address of the host skips this chain too,
+   even when a DNS answer holds such an address.
 5. Per-port FQDN rules REDIRECT to the listener of the port.
 6. TCP forward rules REDIRECT to the listener of the port.
 7. A catch-all rule REDIRECTs the remaining TCP to port 15001.
@@ -786,6 +790,21 @@ to the NAT chain before they accept any TCP. Accepted TCP keeps its
 destination, and the filter chain accepts loopback traffic before it evaluates
 the deny rules. So an ACCEPT for loopback TCP opens a direct path to the Envoy
 listeners and to every other local service.
+
+The allow CIDR chains and the FQDN chain return TCP to an address of the host
+to the NAT chain before they redirect any TCP. The CIDR catch-all listener
+forwards each connection to its original destination, and the firewall does
+not filter the connections of Envoy. So a REDIRECT of that TCP opens a path
+through Envoy to every local service. On port 15003 of such an address, the
+REDIRECT also makes Envoy connect to its own listener again for each
+connection that it forwards. Rules such as `toEntities: [world]` and
+`toCIDR: ["127.0.0.0/8"]` therefore do not allow TCP to a local service on a
+port without HTTP rules or `serverNames`.
+
+The HTTP listener of a port with HTTP rules forwards each request to the server
+that the Host header of the request names. That server can listen on an address
+of the host. See
+[Addresses of the host](docs/cnp-compatibility.md#addresses-of-the-host).
 
 Specialized listeners handle ports 443 (TLS passthrough, port 15443) and 80
 (HTTP forward, port 15080). Per-rule port restrictions get dedicated listeners

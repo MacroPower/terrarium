@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 )
 
@@ -13,11 +14,50 @@ type serviceSpec struct {
 	nginxConf string
 	socat     string // "tcp" or "udp" for socat echo services
 	port      int    // port for socat services
+
+	// Runs the service in the network namespace of [remoteHostScript],
+	// which stands for another host, instead of on the VM.
+	remote bool
 }
 
 // nginxService creates a serviceSpec for an nginx target.
 func nginxService(hostname, conf string) serviceSpec {
 	return serviceSpec{hostname: hostname, nginxConf: conf}
+}
+
+// remoteNginxService creates a serviceSpec for an nginx target on the
+// remote host of [remoteHostScript]. The hostname resolves to
+// [remoteHostAddress].
+//
+// The firewall does not redirect TCP to an address of the VM to the
+// CIDR catch-all listener of Envoy. That listener forwards the TCP of
+// CIDR rules and of FQDN rules without ports. So a case whose TCP
+// must reach the listener runs its services on the remote host.
+//
+//nolint:unparam // parameterized for consistency with nginxService.
+func remoteNginxService(hostname, conf string) serviceSpec {
+	return serviceSpec{hostname: hostname, nginxConf: conf, remote: true}
+}
+
+// serviceAddress returns the address that the hostname of svc resolves
+// to.
+func (d *driver) serviceAddress(svc serviceSpec) string {
+	if svc.remote {
+		return remoteHostAddress
+	}
+
+	return d.ip
+}
+
+// serviceCommand returns the arguments of a [driver.shell] call that
+// runs args as root on the host of svc. The command of a remote
+// service runs in [remoteHostNamespace].
+func serviceCommand(svc serviceSpec, args ...string) []string {
+	if svc.remote {
+		args = slices.Insert(args, 0, "ip", "netns", "exec", remoteHostNamespace)
+	}
+
+	return slices.Insert(args, 0, "sudo")
 }
 
 // nginxServiceOnPort creates a serviceSpec for nginx on a single custom port.
@@ -122,12 +162,13 @@ func (d *driver) startNginx(ctx context.Context, svc serviceSpec) error {
 	}
 
 	// Start nginx (each instance has its own config and pid file).
-	out, err := d.shell(ctx, "sudo", "nginx", "-c", confPath,
-		"-g", fmt.Sprintf("daemon on; pid %s; error_log %s;", pidPath, logPath))
+	out, err := d.shell(ctx, serviceCommand(svc, "nginx", "-c", confPath,
+		"-g", fmt.Sprintf("daemon on; pid %s; error_log %s;", pidPath, logPath))...)
 	if err != nil {
-		// If the port is already bound by a previous service's nginx,
+		// If the nginx of a previous service already holds the port,
 		// skip silently. Multiple services using defaultNginxConf share
-		// ports 80/443 and only need one nginx instance.
+		// ports 80/443 and only need one nginx instance. The VM and
+		// the remote host each hold their own ports.
 		if strings.Contains(out, "Address already in use") {
 			return nil
 		}
@@ -154,7 +195,7 @@ func (d *driver) startSocat(ctx context.Context, svc serviceSpec) error {
 			svc.port)
 	}
 
-	_, err := d.shell(ctx, "sudo", "sh", "-c", cmd)
+	_, err := d.shell(ctx, serviceCommand(svc, "sh", "-c", cmd)...)
 	if err != nil {
 		return fmt.Errorf("starting socat %s:%d: %w", svc.socat, svc.port, err)
 	}

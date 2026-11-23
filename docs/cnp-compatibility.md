@@ -604,6 +604,24 @@ concept not visible at the nftables stage; serverNames on deny rules would be
 silently ignored. Cilium's EgressDenyRule does not structurally have
 serverNames, so the scenario does not arise there.
 
+### Addresses of the host
+
+On a port of a `toCIDR`, `toCIDRSet`, or `toEntities` rule that has neither
+HTTP rules nor `serverNames`, Terrarium does not forward TCP to an address of
+the host. A CIDR of the rule that covers the address does not change that
+result. Those addresses include `127.0.0.0/8`, `::1`, and the addresses of the
+VM or of the container. So a rule such as `toCIDR: ["127.0.0.0/8"]` without
+HTTP rules does not allow TCP to a local service.
+
+The TCP of a port with HTTP rules goes to the HTTP listener of the port. That
+listener forwards each request to the server that the Host header of the
+request names. That server can listen on an address of the host.
+
+In Cilium, `toCIDR`, `toCIDRSet`, and the `world` entities do not select the
+host on any port. The `all` entity of Cilium also selects the host. Terrarium
+expands `all` to the CIDRs of `world`. So on a port without HTTP rules or
+`serverNames`, `all` does not allow TCP to an address of the host.
+
 ### ICMP address families
 
 Terrarium logs a warning for a rule whose ICMP fields all have an address

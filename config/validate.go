@@ -89,8 +89,10 @@ var (
 	// Maps each supported toEntities value to the CIDRs
 	// it expands into. "world" and "all" expand to dual-stack CIDRs
 	// (0.0.0.0/0 and ::/0). "world-ipv4" and "world-ipv6" expand to
-	// a single address family. In Cilium's non-Kubernetes context,
-	// "all" is functionally identical to "world".
+	// a single address family. Cilium's "all" also selects the host,
+	// so Terrarium's result for "all" differs from Cilium's on the
+	// addresses of the host. See "Addresses of the host" in
+	// docs/cnp-compatibility.md.
 	entityCIDRs = map[string][]string{
 		"world":      {cidrAllIPv4, cidrAllIPv6},
 		"all":        {cidrAllIPv4, cidrAllIPv6},

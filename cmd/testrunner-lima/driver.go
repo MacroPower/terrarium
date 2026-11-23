@@ -440,7 +440,8 @@ type vmTest struct {
 	// Assertions that run as root inside the VM.
 	rootAssertions []assertion
 
-	// The nginx/socat targets started on the VM host.
+	// The nginx/socat targets started on the VM host. Each remote
+	// target runs on the remote host of [remoteHostScript] instead.
 	services []serviceSpec
 
 	// The nginx targets started as bridge-networked containers with
@@ -719,12 +720,14 @@ func (d *driver) stopContainerServices(ctx context.Context) {
 
 // setupContainerDNS writes dnsmasq host entries mapping all service
 // hostnames to the VM's IP. Container services run with host
-// networking so they listen on the VM's IP alongside VM services.
+// networking so they listen on the VM's IP alongside VM services. The
+// hostname of each remote service maps to [remoteHostAddress]
+// instead.
 func (d *driver) setupContainerDNS(ctx context.Context, vmServices, containerServices []serviceSpec) error {
 	var lines []string
 
 	for _, svc := range vmServices {
-		lines = append(lines, fmt.Sprintf("%s %s", d.ip, svc.hostname))
+		lines = append(lines, fmt.Sprintf("%s %s", d.serviceAddress(svc), svc.hostname))
 	}
 
 	for _, svc := range containerServices {

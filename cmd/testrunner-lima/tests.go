@@ -417,7 +417,9 @@ var vmTests = []vmTest{
 	// per-port REDIRECT for port 80 or for port 443. The firewall
 	// redirects the TCP to the CIDR catch-all listener of Envoy, which
 	// forwards it via original_dst. The DNS proxy does not resolve
-	// target-deny, so each request to target-deny fails.
+	// target-deny, so each request to target-deny fails. The services
+	// run on the remote host, because the firewall does not redirect
+	// TCP to an address of the VM to that listener.
 	{
 		name: "vm-fqdn-no-ports",
 		config: `egress:
@@ -425,8 +427,8 @@ var vmTests = []vmTest{
       - matchName: "target-allow"
 `,
 		services: []serviceSpec{
-			nginxService("target-allow", defaultNginxConf),
-			nginxService("target-deny", defaultNginxConf),
+			remoteNginxService("target-allow", defaultNginxConf),
+			remoteNginxService("target-deny", defaultNginxConf),
 		},
 		assertions: []assertion{
 			httpAllowed("http://target-allow:80/", "fqdn-no-ports: HTTP to target-allow"),
@@ -457,6 +459,10 @@ var vmTests = []vmTest{
 			networkDenied("https://target-c:443/", "fqdn-multiple: HTTPS to target-c denied"),
 		},
 	},
+	// The CIDR catch-all listener of Envoy forwards the TCP of the
+	// CIDR rule via original_dst. The firewall does not redirect TCP
+	// to an address of the VM to that listener, so the services run on
+	// the remote host. See [remoteNginxService].
 	{
 		name: "vm-cidr-allow",
 		config: `egress:
@@ -468,8 +474,8 @@ var vmTests = []vmTest{
             protocol: TCP
 `,
 		services: []serviceSpec{
-			nginxService("target-allow", defaultNginxConf),
-			nginxService("target-deny", defaultNginxConf),
+			remoteNginxService("target-allow", defaultNginxConf),
+			remoteNginxService("target-deny", defaultNginxConf),
 		},
 		assertions: []assertion{
 			httpAllowed("http://target-allow:80/", "cidr-allow: HTTP to target-allow"),
@@ -493,10 +499,32 @@ egress:
             protocol: TCP
 `,
 		services: []serviceSpec{
-			nginxService("target-cidr", defaultNginxConf),
+			remoteNginxService("target-cidr", defaultNginxConf),
 		},
 		assertions: []assertion{
 			httpAllowed("http://target-cidr:80/", "cidr-logging: HTTP to target-cidr"),
+		},
+	},
+	// A CIDR that covers an address of the VM does not allow TCP to
+	// that address. The firewall does not redirect that TCP to the
+	// CIDR catch-all listener of Envoy, and the catch-all TCP listener
+	// rejects it. So the workload does not reach a local service
+	// through Envoy. The world entity covers the address of the VM,
+	// the loopback addresses, and the address of the remote host.
+	{
+		name: "vm-cidr-host-address",
+		config: `egress:
+  - toEntities:
+      - world
+`,
+		services: []serviceSpec{
+			remoteNginxService("target-remote", defaultNginxConf),
+			nginxService("target-local", defaultNginxConf),
+		},
+		assertions: []assertion{
+			httpAllowed("http://target-remote:80/", "cidr-host-address: HTTP to the remote host"),
+			networkDenied("http://target-local:80/", "cidr-host-address: HTTP to the address of the VM denied"),
+			networkDenied("http://127.0.0.1:80/", "cidr-host-address: HTTP to loopback denied"),
 		},
 	},
 	{
@@ -1029,8 +1057,8 @@ egressDeny:
             protocol: TCP
 `,
 		services: []serviceSpec{
-			nginxService("target-allow", defaultNginxConf),
-			nginxService("target-deny", defaultNginxConf),
+			remoteNginxService("target-allow", defaultNginxConf),
+			remoteNginxService("target-deny", defaultNginxConf),
 		},
 		assertions: []assertion{
 			httpAllowed("http://target-allow:80/", "egress-deny: HTTP port 80 allowed"),
@@ -1073,7 +1101,7 @@ egressDeny:
             protocol: TCP
 `,
 		services: []serviceSpec{
-			nginxService("target-allow", defaultNginxConf),
+			remoteNginxService("target-allow", defaultNginxConf),
 		},
 		assertions: []assertion{
 			httpAllowed("http://target-allow:80/", "entity-world-ipv4: HTTP port 80 allowed"),
@@ -1127,10 +1155,14 @@ egressDeny:
 	},
 	// A rule with icmps and toCIDR allows only its ICMP types to the
 	// CIDR. No rule opens a TCP port, so HTTP and HTTPS to target-allow
-	// must fail. Every service name resolves to the address of the VM,
-	// which the suite does not know in advance, so the CIDR is
-	// 0.0.0.0/0. The policy then allows a ping to every IPv4 address,
-	// so the case does not assert a denied ping.
+	// must fail. The service runs on the remote host, because the
+	// firewall does not redirect TCP to an address of the VM to the
+	// CIDR catch-all listener of Envoy. So a request to a service on
+	// the VM fails even when the rule opens a TCP port. Only a remote
+	// service shows that the rule does not open a TCP port. The CIDR
+	// 0.0.0.0/0 covers the address of the remote host. The policy then
+	// allows a ping to every IPv4 address, so the case does not assert
+	// a denied ping.
 	{
 		name: "vm-icmp-cidr",
 		config: `egress:
@@ -1142,7 +1174,7 @@ egressDeny:
             family: IPv4
 `,
 		services: []serviceSpec{
-			nginxService("target-allow", defaultNginxConf),
+			remoteNginxService("target-allow", defaultNginxConf),
 		},
 		assertions: []assertion{
 			httpDenied("http://target-allow:80/", "icmp-cidr: HTTP port 80 to target-allow denied"),
