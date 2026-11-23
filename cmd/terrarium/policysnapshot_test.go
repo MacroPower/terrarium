@@ -140,6 +140,19 @@ func TestRecordPolicySnapshot(t *testing.T) {
 			policy: snapshotSecretPolicy,
 			want:   eventstore.SecurityFiltered,
 		},
+		"filtered with a tab and a carriage return": {
+			policy: "egress:\n" +
+				"  - toFQDNs:\n" +
+				"      - matchName: test.example\n" +
+				"    toPorts:\n" +
+				"      - ports:\n" +
+				"          - port: \"80\"\n" +
+				"        rules:\n" +
+				"          http:\n" +
+				"            - host: \"a\\tb\"\n" +
+				"              path: \"/a\\r\"\n",
+			want: eventstore.SecurityFiltered,
+		},
 	}
 
 	for name, tc := range tcs {

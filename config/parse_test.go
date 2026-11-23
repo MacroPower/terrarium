@@ -3,6 +3,7 @@ package config_test
 import (
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -415,6 +416,236 @@ func TestMarshalConfigRoundtrip(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantUnrestricted, cfg2.IsEgressUnrestricted())
 			assert.Equal(t, tt.wantBlocked, cfg2.IsEgressBlocked())
+		})
+	}
+}
+
+// httpRuleConfig returns a config whose one egress rule holds rule as
+// its one HTTP rule.
+func httpRuleConfig(rule config.HTTPRule) *config.Config {
+	return &config.Config{
+		Egress: egressRules(config.EgressRule{
+			ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+			ToPorts: []config.PortRule{{
+				Ports: []config.Port{{Port: "443", Protocol: "TCP"}},
+				Rules: &config.L7Rules{HTTP: []config.HTTPRule{rule}},
+			}},
+		}),
+	}
+}
+
+// TestMarshalConfigStrings checks the scalar that
+// [config.MarshalConfig] writes for one string of a config. It also
+// checks that [config.ParseConfig] reads the config back from the
+// document.
+func TestMarshalConfigStrings(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		cfg *config.Config
+		// want is one line of the document without its indentation.
+		want string
+	}{
+		"tabs in a host": {
+			cfg:  httpRuleConfig(config.HTTPRule{Host: "a\tb\tc"}),
+			want: `host: "a\tb\tc"`,
+		},
+		"tab at the end of a path": {
+			cfg:  httpRuleConfig(config.HTTPRule{Path: "/a\t"}),
+			want: `path: "/a\t"`,
+		},
+		"NUL and tab in a path": {
+			cfg:  httpRuleConfig(config.HTTPRule{Path: "/a\x00b\t"}),
+			want: `path: "/a\x00b\t"`,
+		},
+		"carriage return at the end of a path": {
+			cfg:  httpRuleConfig(config.HTTPRule{Path: "/a\r"}),
+			want: `path: "/a\r"`,
+		},
+		"carriage return in a path": {
+			cfg:  httpRuleConfig(config.HTTPRule{Path: "/a\rb"}),
+			want: `path: "/a\rb"`,
+		},
+		"carriage return and line feed in a path": {
+			cfg:  httpRuleConfig(config.HTTPRule{Path: "/a\r\nb"}),
+			want: `path: "/a\r\nb"`,
+		},
+		"line feed in a path": {
+			cfg:  httpRuleConfig(config.HTTPRule{Path: "/a\nb"}),
+			want: `path: "/a\nb"`,
+		},
+		"line feed as a method": {
+			cfg:  httpRuleConfig(config.HTTPRule{Method: "\n"}),
+			want: `method: "\n"`,
+		},
+		"line feed before a space in a method": {
+			cfg:  httpRuleConfig(config.HTTPRule{Method: "\n a"}),
+			want: `method: "\n a"`,
+		},
+		"tab in a headers entry": {
+			cfg:  httpRuleConfig(config.HTTPRule{Headers: []string{"X-A a\tb"}}),
+			want: `- "X-A a\tb"`,
+		},
+		"tab in a header match value": {
+			cfg: httpRuleConfig(config.HTTPRule{
+				HeaderMatches: []config.HeaderMatch{{Name: "X-A", Value: "a\tb"}},
+			}),
+			want: `value: "a\tb"`,
+		},
+		"tab in a TCP forward host": {
+			cfg:  &config.Config{TCPForwards: []config.TCPForward{{Port: 1234, Host: "a\tb"}}},
+			want: `host: "a\tb"`,
+		},
+		"tab in a stats path": {
+			cfg:  &config.Config{Stats: &config.Stats{Path: "/a\tb"}},
+			want: `path: "/a\tb"`,
+		},
+		"DEL in a host": {
+			cfg:  httpRuleConfig(config.HTTPRule{Host: "a\x7fb"}),
+			want: `host: "a\x7fb"`,
+		},
+		"next line character in a host": {
+			cfg:  httpRuleConfig(config.HTTPRule{Host: "a\u0085b"}),
+			want: `host: "a\u0085b"`,
+		},
+		"no-break space in a host": {
+			cfg:  httpRuleConfig(config.HTTPRule{Host: "a\u00a0b"}),
+			want: `host: "a\u00a0b"`,
+		},
+		"line separator in a host": {
+			cfg:  httpRuleConfig(config.HTTPRule{Host: "a\u2028b"}),
+			want: `host: "a\u2028b"`,
+		},
+		"byte order mark in a host": {
+			cfg:  httpRuleConfig(config.HTTPRule{Host: "\ufeffa"}),
+			want: `host: "\ufeffa"`,
+		},
+		"question mark and space at the start of a header match value": {
+			cfg: httpRuleConfig(config.HTTPRule{
+				HeaderMatches: []config.HeaderMatch{{Name: "X-A", Value: "? a"}},
+			}),
+			want: `value: "? a"`,
+		},
+		"question mark and space at the start of a TCP forward host": {
+			cfg:  &config.Config{TCPForwards: []config.TCPForward{{Port: 1234, Host: "? a"}}},
+			want: `host: "? a"`,
+		},
+		"infinity keyword as a host": {
+			cfg:  httpRuleConfig(config.HTTPRule{Host: ".inf"}),
+			want: `host: ".inf"`,
+		},
+		"negative infinity keyword as a TCP forward host": {
+			cfg:  &config.Config{TCPForwards: []config.TCPForward{{Port: 1234, Host: "-.INF"}}},
+			want: `host: "-.INF"`,
+		},
+		"not a number keyword as a header match value": {
+			cfg: httpRuleConfig(config.HTTPRule{
+				HeaderMatches: []config.HeaderMatch{{Name: "X-A", Value: ".NaN"}},
+			}),
+			want: `value: ".NaN"`,
+		},
+		"printable path stays a plain scalar": {
+			cfg:  httpRuleConfig(config.HTTPRule{Path: "/v1/[a-z]+"}),
+			want: `path: /v1/[a-z]+`,
+		},
+		"question mark alone stays a plain scalar": {
+			cfg:  &config.Config{TCPForwards: []config.TCPForward{{Port: 1234, Host: "?"}}},
+			want: `host: ?`,
+		},
+		"tab in a path that the YAML encoder quotes": {
+			cfg:  httpRuleConfig(config.HTTPRule{Path: "/a\t#"}),
+			want: `path: "/a\t#"`,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			// Validate normalizes the config, as ParseConfig does.
+			require.NoError(t, tt.cfg.Validate(t.Context()))
+
+			data, err := config.MarshalConfig(tt.cfg)
+			require.NoError(t, err)
+			assert.Contains(t, string(data), tt.want+"\n")
+
+			got, err := config.ParseConfig(t.Context(), data)
+			require.NoError(t, err, "document:\n%s", data)
+			assert.Equal(t, tt.cfg, got)
+		})
+	}
+}
+
+// TestMarshalConfigUnprintableCharacters checks that
+// [config.ParseConfig] reads a config back from the document of
+// [config.MarshalConfig] when a string of the config holds a control
+// character or another character that [strconv.IsPrint] rejects.
+func TestMarshalConfigUnprintableCharacters(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		// cfg returns a config that holds s and that validation
+		// accepts for every s of the test.
+		cfg func(s string) *config.Config
+	}{
+		"path": {
+			cfg: func(s string) *config.Config { return httpRuleConfig(config.HTTPRule{Path: s}) },
+		},
+		"method": {
+			cfg: func(s string) *config.Config { return httpRuleConfig(config.HTTPRule{Method: s}) },
+		},
+		"host": {
+			cfg: func(s string) *config.Config { return httpRuleConfig(config.HTTPRule{Host: s}) },
+		},
+		"TCP forward host": {
+			cfg: func(s string) *config.Config {
+				return &config.Config{TCPForwards: []config.TCPForward{{Port: 1234, Host: s}}}
+			},
+		},
+		"stats path": {
+			cfg: func(s string) *config.Config {
+				return &config.Config{Stats: &config.Stats{Path: "/" + s}}
+			},
+		},
+	}
+
+	chars := []rune{
+		0x00a0,  // No-break space.
+		0x00ad,  // Soft hyphen.
+		0x200b,  // Zero width space.
+		0x2028,  // Line separator.
+		0x2029,  // Paragraph separator.
+		0x3000,  // Ideographic space.
+		0xe000,  // Private use.
+		0xfeff,  // Byte order mark.
+		0xe0001, // Language tag.
+	}
+
+	for r := range rune(unicode.MaxLatin1) {
+		if unicode.IsControl(r) {
+			chars = append(chars, r)
+		}
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			for _, r := range chars {
+				c := string(r)
+
+				for _, s := range []string{c, c + "a", "a" + c, "a" + c + "b", "a" + c + c + "b", "a" + c + "\nb", "a\n" + c} {
+					cfg := tt.cfg(s)
+					require.NoError(t, cfg.Validate(t.Context()), "string %q", s)
+
+					data, err := config.MarshalConfig(cfg)
+					require.NoError(t, err, "string %q", s)
+
+					got, err := config.ParseConfig(t.Context(), data)
+					require.NoError(t, err, "string %q", s)
+					require.Equal(t, cfg, got, "string %q", s)
+				}
+			}
 		})
 	}
 }

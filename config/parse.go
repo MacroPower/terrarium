@@ -1,11 +1,14 @@
 package config
 
 import (
-	"bytes"
 	"context"
 	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/goccy/go-yaml"
+	"github.com/goccy/go-yaml/ast"
+	"github.com/goccy/go-yaml/token"
 	"go.jacobcolvin.com/niceyaml"
 
 	_ "embed"
@@ -25,15 +28,93 @@ func DefaultConfig() *Config {
 }
 
 // MarshalConfig returns the given config as YAML bytes.
+//
+// The document holds each string of cfg exactly when that string is
+// valid UTF-8, so [ParseConfig] reads the same string from it.
+// MarshalConfig therefore writes these strings as double-quoted
+// scalars with escape sequences:
+//
+//   - Each string with a character that [strconv.IsPrint] rejects,
+//     such as a tab, a carriage return, or a line feed.
+//   - Each string that starts with "? ".
+//   - Each YAML keyword for an infinity or for a value that is not a
+//     number, such as ".inf" and ".nan".
+//
+// It writes every other string as the YAML encoder writes it, which
+// is a plain scalar for most strings.
 func MarshalConfig(cfg *Config) ([]byte, error) {
-	var buf bytes.Buffer
-
-	err := niceyaml.NewEncoder(&buf).Encode(cfg)
+	node, err := yaml.ValueToNode(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("marshaling config: %w", err)
 	}
 
-	return buf.Bytes(), nil
+	ast.Walk(scalarQuoter{}, node)
+
+	// The YAML encoder also writes a node as its text and a line feed.
+	return []byte(node.String() + "\n"), nil
+}
+
+// scalarQuoter is an [ast.Visitor] that gives a double-quoted token to
+// each string node that [MarshalConfig] writes as a double-quoted
+// scalar. A string node with that token writes its value as
+// [strconv.Quote] does. Each escape sequence of [strconv.Quote] is
+// also an escape sequence of a YAML double-quoted scalar. It means
+// the same character there when the value is valid UTF-8.
+//
+// The YAML encoder quotes some strings itself, such as a string that
+// starts with a space. The value of such a node is the quoted text,
+// and its token is a string token. [needsEscapes] does not name that
+// text, so scalarQuoter does not quote it a second time.
+type scalarQuoter struct{}
+
+// Visit implements [ast.Visitor].
+func (q scalarQuoter) Visit(node ast.Node) ast.Visitor {
+	s, ok := node.(*ast.StringNode)
+	if !ok {
+		return q
+	}
+
+	// The encoder gives a YAML keyword for a float, such as ".inf",
+	// the token of that float. It writes the keyword as a plain
+	// scalar, which the parser reads as a float. A string field then
+	// holds the Go text of the float, such as "+Inf".
+	if s.Token.Type != token.StringType || needsEscapes(s.Value) {
+		s.Token = token.DoubleQuote(s.Value, strconv.Quote(s.Value), s.Token.Position)
+	}
+
+	return q
+}
+
+// needsEscapes reports whether s holds a character that
+// [strconv.IsPrint] rejects, or starts with "? ". Besides the double
+// quote and the backslash, [strconv.Quote] escapes exactly the
+// characters that [strconv.IsPrint] rejects.
+//
+// The YAML encoder writes most such strings as a plain scalar or as
+// a block scalar. The YAML parser then changes or rejects some of
+// these strings:
+//
+//   - The parser removes each tab from a plain scalar.
+//   - The parser reads a carriage return before a line feed in a
+//     block scalar as part of the line break.
+//   - For a string with a carriage return and without a line feed,
+//     the encoder ends each line of the block scalar with a carriage
+//     return. The parser rejects that document.
+//   - The parser changes or rejects some block scalars whose lines
+//     end with a line feed, such as the block scalar of "\n".
+//   - The parser reads "? " at the start of a plain scalar as the
+//     start of a mapping key, and it rejects the document.
+//
+// The YAML specification also requires an escape sequence for most
+// control characters and for the byte order mark.
+func needsEscapes(s string) bool {
+	if strings.HasPrefix(s, "? ") {
+		return true
+	}
+
+	return strings.ContainsFunc(s, func(r rune) bool {
+		return !strconv.IsPrint(r)
+	})
 }
 
 // MarshalDefaultConfig returns the default config as YAML bytes.
