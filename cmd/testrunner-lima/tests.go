@@ -1115,6 +1115,16 @@ egressDeny:
 	// that the domain of the rule with icmps is not among the domains
 	// of that port. Without the third rule, Envoy rejects each
 	// connection to port 80 before it reads the domain.
+	//
+	// The firewall redirects the TCP of a toFQDNs rule without toPorts
+	// to the CIDR catch-all listener of Envoy, on every port. The
+	// denied request also shows that the rule with icmps does not get
+	// that redirect. The services run on the remote host, because the
+	// firewall does not redirect TCP to an address of the VM to that
+	// listener. A request on port 80 to a service on the VM reaches
+	// the listener of port 80 even when the rule with icmps gets the
+	// redirect. The listener of port 80 denies the request. Only a
+	// remote service shows that the rule does not open a TCP port.
 	{
 		name: "vm-icmp-fqdn",
 		config: `egress:
@@ -1138,9 +1148,9 @@ egressDeny:
             protocol: TCP
 `,
 		services: []serviceSpec{
-			nginxService("target-allow", defaultNginxConf),
-			nginxService("target-deny", defaultNginxConf),
-			nginxService("target-b", defaultNginxConf),
+			remoteNginxService("target-allow", defaultNginxConf),
+			remoteNginxService("target-deny", defaultNginxConf),
+			remoteNginxService("target-b", defaultNginxConf),
 		},
 		assertions: []assertion{
 			httpsPassthrough("https://target-allow:443/", "OK", "icmp-fqdn: HTTPS passthrough"),
