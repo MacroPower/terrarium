@@ -852,6 +852,37 @@ A Unix socket path holds at most 103 bytes on macOS and 107 bytes on Linux.
 For a longer `socket`, terrarium logs a warning that names the limit and
 records no Envoy events. Set `socket` to a shorter path.
 
+Envoy sends its events one time in each `flushIntervalMs`, and it does not
+send the events that it still holds when it stops. Terrarium therefore keeps
+an Envoy that records events running for `flushIntervalMs` plus 250
+milliseconds before it stops that Envoy. The wait is 1.25 seconds with the
+default interval. The store then holds an event for each request that Envoy
+completed before the wait began. The table gives the moment at which the
+wait begins for each stop of Envoy.
+
+| Stop of Envoy              | Start of the wait                                 |
+| -------------------------- | ------------------------------------------------- |
+| `terrarium init` exits     | The user command exits.                           |
+| `terrarium daemon` stops   | The daemon begins its shutdown.                   |
+| `terrarium daemon` reloads | The daemon has read and validated the new config. |
+| `terrarium proxy` stops    | The proxy receives SIGINT, SIGTERM, or SIGHUP.    |
+
+Envoy still answers requests during the wait, and the store might not hold
+the events of those requests. An init exit, a daemon stop, and a daemon
+reload each take longer by the time of the wait.
+
+A reload waits before it changes the installed CA certificate, the rules,
+the DNS proxy, or Envoy. During the wait, the daemon therefore runs the
+previous config unchanged. After the wait, the reload installs the new CA
+certificate and replaces the rules and the DNS proxy. It then stops the old
+Envoy. The store might not hold the events of the requests that the old
+Envoy completes between the end of the wait and its stop.
+
+The wait is at most `envoy.drainTimeout`, which defaults to 5 seconds. With
+a longer flush interval, the store might not hold the events of the last
+interval before the wait. With `stats.enabled: false`, Envoy does not send
+events, and terrarium does not wait.
+
 The store also records the policy that decides the events. `terrarium init`,
 `terrarium daemon`, and `terrarium proxy` each record one policy snapshot
 after they apply the config at their start. The daemon records another
@@ -864,11 +895,12 @@ snapshot is the policy that decided the event, except in these cases:
 
 - `terrarium init` and `terrarium daemon` record their first snapshot at the
   end of their setup. An event from the setup maps to no snapshot.
-- A reload replaces the firewall rules and the DNS proxy first. It then stops
-  the old Envoy, which drains its connections, and starts the new Envoy. The
-  daemon records the snapshot of the reload after the new Envoy starts. A
-  firewall or DNS event during the reload can come from the new policy, but
-  it maps to the previous snapshot.
+- A reload first waits for the last events of the old Envoy. It then
+  replaces the firewall rules and the DNS proxy. It stops the old Envoy, which
+  drains its connections, and it starts the new Envoy after that. The daemon
+  records the snapshot of the reload after the new Envoy starts. A firewall or
+  DNS event during the reload can come from the new policy, but it maps to the
+  previous snapshot.
 
 Each snapshot holds these values:
 
@@ -1737,7 +1769,7 @@ explicitly turned off via sysctl on all interfaces as defense-in-depth. The
 8. Create ready-file if configured (signals all infrastructure is up)
 9. Drop privileges, exec user command
 10. Forward signals to user command, reap zombies
-11. On exit: drain Envoy, stop DNS proxy, remove policy routes, flush nftables
+11. On exit: wait for the last stats events of Envoy (if stats is enabled), drain Envoy, stop DNS proxy, remove policy routes, flush nftables
 
 Init exits with the exit code of the user command. When a signal ends
 the user command, init logs the signal and exits with 128 plus the

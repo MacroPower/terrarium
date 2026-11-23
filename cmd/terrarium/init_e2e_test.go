@@ -3,8 +3,10 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +18,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"go.jacobcolvin.com/terrarium/config"
+	"go.jacobcolvin.com/terrarium/eventstore"
+	"go.jacobcolvin.com/terrarium/firewall"
 )
 
 // requireTransparentSockets skips the test when the process cannot set
@@ -50,6 +54,42 @@ func requireFreeListenerPorts(t *testing.T, ports ...int) {
 			t.Skipf("envoy listener port in use: %v", err)
 		}
 	}
+}
+
+// startContainerEnvoy runs Envoy with the container-mode bootstrap at
+// bootstrapPath as init does, without the privilege drop. It waits
+// until that Envoy answers on its ready socket, as
+// [startEnvoyAndWait] does. Envoy writes its log to logPath.
+func startContainerEnvoy(
+	t *testing.T, bootstrapPath, logPath string, startupTimeout time.Duration,
+) (*exec.Cmd, *envoyProcess, error) {
+	t.Helper()
+
+	ctx := t.Context()
+
+	socket, err := newReadySocket(ctx, shortTempDir(t), os.Getgid())
+	require.NoError(t, err)
+
+	overlay, err := readyOverlayYAML(socket)
+	require.NoError(t, err)
+
+	cmd := exec.CommandContext(ctx, "envoy",
+		"-c", bootstrapPath,
+		"--config-yaml", overlay,
+		"--log-path", logPath,
+		"--concurrency", "2",
+		// Hot restart uses a shared-memory region keyed by
+		// base-id, which the Envoys of other tests also use.
+		"--disable-hot-restart")
+
+	settings := config.EnvoySettings{
+		StartupTimeout: config.Duration{Duration: startupTimeout},
+		DrainTimeout:   config.Duration{Duration: 15 * time.Second},
+	}
+
+	proc, err := startEnvoyAndWait(ctx, cmd, socket, settings)
+
+	return cmd, proc, err
 }
 
 // TestInitE2EEnvoyReady checks the readiness wait of container mode
@@ -100,31 +140,8 @@ func TestInitE2EEnvoyReady(t *testing.T) {
 		}
 	})
 
-	// start runs Envoy as init does, without the privilege drop.
 	start := func(startupTimeout time.Duration) (*exec.Cmd, *envoyProcess, error) {
-		socket, err := newReadySocket(ctx, shortTempDir(t), os.Getgid())
-		require.NoError(t, err)
-
-		overlay, err := readyOverlayYAML(socket)
-		require.NoError(t, err)
-
-		cmd := exec.CommandContext(ctx, "envoy",
-			"-c", bootstrapPath,
-			"--config-yaml", overlay,
-			"--log-path", logPath,
-			"--concurrency", "2",
-			// Hot restart uses a shared-memory region keyed by
-			// base-id, which the Envoys of other tests also use.
-			"--disable-hot-restart")
-
-		settings := config.EnvoySettings{
-			StartupTimeout: config.Duration{Duration: startupTimeout},
-			DrainTimeout:   config.Duration{Duration: 15 * time.Second},
-		}
-
-		proc, err := startEnvoyAndWait(ctx, cmd, socket, settings)
-
-		return cmd, proc, err
+		return startContainerEnvoy(t, bootstrapPath, logPath, startupTimeout)
 	}
 
 	dial := func(port int) error {
@@ -182,4 +199,172 @@ func TestInitE2EEnvoyReady(t *testing.T) {
 	// A connection to the port succeeds, so the port does not show
 	// whose listener accepts the connection.
 	require.NoError(t, dial(15080))
+}
+
+// TestInitE2EStatsEventsAtStop checks the stop of Envoy at an init
+// exit, at a daemon stop, and at a daemon reload. After each stop, the
+// store must hold the events of the requests that Envoy served
+// immediately before it. Envoy sends its events one time in each flush
+// interval, so each stop must come after that flush.
+//
+// The reload runs [replaceInfrastructure] up to the install of the CA
+// certificate, which fails in this test. It then stops Envoy with
+// [replaceEnvoy], as a complete reload does after its other steps.
+//
+//nolint:paralleltest // e2e tests run envoy subprocesses on fixed ports.
+func TestInitE2EStatsEventsAtStop(t *testing.T) {
+	requireEnvoy(t)
+	requireTransparentSockets(t)
+	requireFreeListenerPorts(t, 15443, 15080, config.CatchAllProxyPort)
+
+	stops := map[string]func(t *testing.T, inf *infra){
+		"init exit": func(t *testing.T, inf *infra) {
+			t.Helper()
+
+			shutdown(t.Context(), inf)
+		},
+		"daemon stop": func(t *testing.T, inf *infra) {
+			t.Helper()
+
+			daemonShutdown(t.Context(), inf)
+		},
+		"daemon reload": func(t *testing.T, inf *infra) {
+			t.Helper()
+
+			// The reload waits for the last events of Envoy before
+			// its first change, the install of the CA certificate.
+			// That install fails here, so the reload ends before the
+			// steps that need root and nftables. The old Envoy still
+			// runs.
+			err := replaceInfrastructure(t.Context(), caInstallFailingUser(t), firewall.UIDs{}, inf,
+				&reloadInputs{cfg: &config.Config{}})
+			require.ErrorContains(t, err, "installing CA")
+			require.False(t, envoyExited(inf.envoyProc), "envoy must run until the reload stops it")
+
+			// A complete reload stops the old Envoy with
+			// replaceEnvoy, which does not wait. A nil start stands
+			// for a new config that does not need Envoy, so
+			// replaceEnvoy only stops the Envoy of inf.
+			require.NoError(t, replaceEnvoy(t.Context(), inf, &config.Config{}, 15*time.Second, nil))
+
+			// The daemon keeps its access log server and its store
+			// through a reload. Their shutdown writes the events
+			// that the server received.
+			daemonShutdown(t.Context(), inf)
+		},
+	}
+
+	for name, stop := range stops {
+		//nolint:paralleltest // the subtests bind the same fixed ports.
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+
+			dir := t.TempDir()
+			dbPath := filepath.Join(dir, "stats.db")
+			bootstrapPath := filepath.Join(dir, "envoy.yaml")
+			logPath := filepath.Join(dir, "envoy.log")
+
+			// The config keeps the default flush interval of one
+			// second. The test stops Envoy a few milliseconds after
+			// the last response, so Envoy still holds the events at
+			// that moment.
+			cfg, err := config.ParseConfig(ctx, []byte("stats:\n"+
+				"  enabled: true\n"+
+				"  path: "+dbPath+"\n"+
+				"  socket: "+filepath.Join(shortTempDir(t), "accesslog.sock")+"\n"+
+				"egress:\n"+
+				"  - toFQDNs:\n"+
+				"      - matchName: api.example.com\n"+
+				"    toPorts:\n"+
+				"      - ports:\n"+
+				"          - port: \"80\"\n"))
+			require.NoError(t, err)
+
+			bootstrap, err := GenerateEnvoyFromConfig(ctx, cfg, "", "", false)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(bootstrapPath, []byte(bootstrap), 0o644))
+
+			t.Cleanup(func() {
+				if !t.Failed() {
+					return
+				}
+
+				envoyLog, readErr := os.ReadFile(logPath)
+				if readErr == nil {
+					t.Logf("envoy log:\n%s", envoyLog)
+				}
+			})
+
+			store, err := eventstore.Open(ctx, dbPath)
+			require.NoError(t, err)
+
+			t.Cleanup(func() {
+				assert.NoError(t, store.Close())
+			})
+
+			// The setup of init and of the daemon opens the access
+			// log socket before it starts Envoy.
+			accessLogSrv := openAccessLog(ctx, cfg, store, uint32(os.Getuid()))
+			require.NotNil(t, accessLogSrv)
+
+			t.Cleanup(func() {
+				shutdownAccessLog(context.WithoutCancel(ctx), accessLogSrv)
+			})
+
+			_, proc, err := startContainerEnvoy(t, bootstrapPath, logPath, 30*time.Second)
+			require.NoError(t, err)
+
+			// The setup of init and of the daemon records its Envoy
+			// in the same way.
+			inf := &infra{
+				eventStore: store,
+				accessLog:  accessLogSrv,
+				boundStats: boundStats{
+					enabled: true,
+					socket:  cfg.StatsSocket(config.DefaultStatsSocket),
+				},
+			}
+			inf.setEnvoy(proc, cfg, 15*time.Second)
+
+			client := &http.Client{
+				Timeout:   10 * time.Second,
+				Transport: &http.Transport{DisableKeepAlives: true},
+			}
+
+			paths := []string{"/last-1", "/last-2", "/last-3"}
+			want := make([]proxyEvent, 0, len(paths))
+
+			// The policy does not name the host of the requests, so
+			// Envoy has no route for them. It answers each one with
+			// 404 and does not connect to an upstream.
+			for _, path := range paths {
+				url := "http://" + net.JoinHostPort(loopbackIPv4, "15080") + path
+
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
+				require.NoError(t, err)
+
+				req.Host = "denied.example.com"
+
+				resp, err := client.Do(req)
+				require.NoError(t, err)
+				require.NoError(t, resp.Body.Close())
+				require.Equal(t, http.StatusNotFound, resp.StatusCode)
+
+				want = append(want, proxyEvent{
+					Decision: eventstore.DecisionError,
+					Protocol: eventstore.ProtocolHTTP,
+					Domain:   "denied.example.com",
+					Method:   "GET",
+					Path:     path,
+					Status:   http.StatusNotFound,
+					Port:     80,
+				})
+			}
+
+			stop(t, inf)
+
+			require.True(t, envoyExited(proc), "envoy must have exited")
+			assert.ElementsMatch(t, want, envoyEvents(t, dbPath))
+		})
+	}
 }

@@ -272,8 +272,9 @@ type reloadInputs struct {
 //     runs the rules, the DNS proxy, and the Envoy that it ran before
 //     the reload, and the trust store still holds the CA certificate
 //     of that Envoy, so the caller keeps running.
-//   - [replaceInfrastructure] installs the new CA certificate and
-//     replaces the running parts. Every other error comes from that
+//   - [replaceInfrastructure] waits for the last events of the
+//     running Envoy, installs the new CA certificate, and replaces
+//     the running parts. Every other error comes from that
 //     phase. The daemon is then between the two configs, so the
 //     caller must shut down. The nftables rules or the guard table
 //     keep the VM fail-closed.
@@ -453,6 +454,14 @@ func prepareReload(
 // then replaces the DNS proxy and Envoy of inf with ones that run the
 // config of in.
 //
+// Before the first of these steps, replaceInfrastructure waits for
+// the last events of the running Envoy with
+// [infra.waitForEnvoyFlush]. The daemon runs the previous config
+// unchanged during that wait. The running Envoy therefore serves
+// certificates that the installed CA certificate signed, and it
+// listens on each port that the rules send to Envoy. [replaceEnvoy]
+// stops that Envoy without another wait.
+//
 // It stops at the first step that does not succeed and returns the
 // error of that step. The daemon is then between the two configs. The
 // trust store can hold a CA certificate that did not sign the
@@ -466,6 +475,13 @@ func replaceInfrastructure(
 	ctx context.Context, usr *config.User, uids firewall.UIDs, inf *infra, in *reloadInputs,
 ) error {
 	cfg := in.cfg
+
+	// Envoy drops the events that it still holds when it stops, so
+	// the reload waits for them first. The running Envoy matches only
+	// the CA certificate and the rules of the previous config. During
+	// a wait after the CA install, clients that trust only the new CA
+	// certificate reject the certificates of that Envoy.
+	inf.waitForEnvoyFlush(ctx)
 
 	// Install the CA cert if MITM certs were generated. Until this
 	// function replaces Envoy, the running Envoy serves certificates
@@ -575,7 +591,7 @@ func replaceInfrastructure(
 		}
 	}
 
-	err = replaceEnvoy(ctx, inf, envoySettings.DrainTimeout.Duration, start)
+	err = replaceEnvoy(ctx, inf, cfg, envoySettings.DrainTimeout.Duration, start)
 	if err != nil {
 		return err
 	}
@@ -612,20 +628,30 @@ func replaceDNSProxy(ctx context.Context, inf *infra, start func() (*dnsproxy.Pr
 }
 
 // replaceEnvoy stops the Envoy of inf and then calls start to start
-// its replacement, which drains for up to drainTimeout when the
-// daemon stops it. A nil start means that the new config does not
+// its replacement. A nil start means that the new config does not
 // need Envoy, so replaceEnvoy only stops the Envoy of inf.
+//
+// The stop does not wait for the last events of the Envoy of inf.
+// [replaceInfrastructure] waits for them at the start of the reload.
+//
+// The replacement runs the policy cfg, and replaceEnvoy records it
+// with [infra.setEnvoy]. Before the daemon stops the replacement, it
+// waits for the flush wait of cfg. It then gives the replacement
+// drainTimeout to exit.
 //
 // When replaceEnvoy returns, inf names the Envoy that runs. When
 // start returns an error, replaceEnvoy returns that error and no
 // Envoy runs, so inf names none.
 func replaceEnvoy(
-	ctx context.Context, inf *infra, drainTimeout time.Duration, start func() (*envoyProcess, error),
+	ctx context.Context,
+	inf *infra,
+	cfg *config.Config,
+	drainTimeout time.Duration,
+	start func() (*envoyProcess, error),
 ) error {
 	stopEnvoy(ctx, inf.envoyProc, inf.drainTimeout)
 
-	inf.envoyProc = nil
-	inf.drainTimeout = drainTimeout
+	inf.setEnvoy(nil, cfg, drainTimeout)
 
 	if start == nil {
 		return nil
@@ -636,7 +662,7 @@ func replaceEnvoy(
 		return err
 	}
 
-	inf.envoyProc = proc
+	inf.setEnvoy(proc, cfg, drainTimeout)
 
 	return nil
 }

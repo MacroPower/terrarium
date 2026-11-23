@@ -78,6 +78,8 @@ func ParseUpstreamDNS(resolvConf string) string {
 // infra holds the running infrastructure components started by
 // [setupInfrastructure]. The caller owns cleanup via [shutdown].
 type infra struct {
+	// The Envoy that runs, or nil when none runs. [infra.setEnvoy]
+	// sets it together with flushWait and drainTimeout.
 	envoyProc     *envoyProcess
 	dnsProxy      *dnsproxy.Proxy
 	eventStore    *eventstore.Store
@@ -94,7 +96,80 @@ type infra struct {
 	// which require a process restart.
 	boundStats boundStats
 
+	// The time that [infra.waitForEnvoyFlush] keeps the Envoy of
+	// envoyProc running before a stop of that Envoy. See
+	// [infra.flushWaitFor].
+	flushWait time.Duration
+
+	// The time that [stopEnvoy] gives the Envoy of envoyProc to exit
+	// after SIGTERM.
 	drainTimeout time.Duration
+}
+
+// flushWaitFor returns the time that inf keeps an Envoy that runs cfg
+// running before inf stops that Envoy. Within that time, the Envoy
+// sends the events of the requests that it completed before the wait
+// began. See [accessLogFlushWait] for the length of the wait.
+//
+// The wait is zero for an Envoy that does not send events to the
+// access log server of inf. Each of these conditions describes such an
+// Envoy:
+//
+//   - inf does not have an access log server. Stats was disabled when
+//     the process started, or the event store or the socket did not
+//     open.
+//   - cfg disables stats, so the bootstrap of that Envoy does not hold
+//     an access logger.
+//   - cfg names another socket than the one that the server binds. A
+//     reload changes the bootstrap of Envoy but not the socket of the
+//     running server.
+func (inf *infra) flushWaitFor(cfg *config.Config, drainTimeout time.Duration) time.Duration {
+	if inf.accessLog == nil || !cfg.StatsEnabled() ||
+		cfg.StatsSocket(config.DefaultStatsSocket) != inf.boundStats.socket {
+		return 0
+	}
+
+	return accessLogFlushWait(cfg, drainTimeout)
+}
+
+// setEnvoy makes proc the Envoy of inf. A nil proc means that no
+// Envoy runs. The Envoy of proc runs the policy cfg, and a stop of
+// that Envoy gives it drainTimeout to exit after SIGTERM. Before that
+// stop, inf keeps the Envoy running for the wait that
+// [infra.flushWaitFor] returns for cfg.
+//
+// The wait depends on the access log server and on the bound stats
+// config of inf, so the caller sets both before it calls setEnvoy.
+func (inf *infra) setEnvoy(proc *envoyProcess, cfg *config.Config, drainTimeout time.Duration) {
+	inf.envoyProc = proc
+	inf.drainTimeout = drainTimeout
+	inf.flushWait = inf.flushWaitFor(cfg, drainTimeout)
+}
+
+// waitForEnvoyFlush keeps the Envoy of inf running for the flush wait
+// of inf. Within that time, Envoy sends the events of the requests
+// that it completed before the call. Envoy keeps serving during the
+// wait, and it still runs when waitForEnvoyFlush returns.
+//
+// When Envoy exits, the wait ends early. When inf has no Envoy, the
+// call returns immediately.
+func (inf *infra) waitForEnvoyFlush(ctx context.Context) {
+	if inf.envoyProc == nil {
+		return
+	}
+
+	waitForAccessLogFlush(ctx, inf.flushWait, inf.envoyProc.exited)
+}
+
+// flushAndStopEnvoy stops the Envoy of inf after the wait of
+// [infra.waitForEnvoyFlush]. See [stopEnvoy] for the stop.
+//
+// It returns immediately when inf has no Envoy.
+func (inf *infra) flushAndStopEnvoy(ctx context.Context) {
+	// Envoy drops the events that it still holds when it stops, so it
+	// keeps running until it has sent them.
+	inf.waitForEnvoyFlush(ctx)
+	stopEnvoy(ctx, inf.envoyProc, inf.drainTimeout)
 }
 
 // boundStats holds the startup-only fields of the stats config. The
@@ -418,15 +493,13 @@ func setupInfrastructure(ctx context.Context, usr *config.User, uids firewall.UI
 	}
 
 	inf := &infra{
-		envoyProc:    envoyProc,
-		dnsProxy:     dnsProxy,
-		eventStore:   store,
-		accessLog:    accessLogSrv,
-		conn:         conn,
-		dnsCache:     dnsCache,
-		nflogReader:  nflogReader,
-		nflogCancel:  nflogCancel,
-		drainTimeout: envoySettings.DrainTimeout.Duration,
+		dnsProxy:    dnsProxy,
+		eventStore:  store,
+		accessLog:   accessLogSrv,
+		conn:        conn,
+		dnsCache:    dnsCache,
+		nflogReader: nflogReader,
+		nflogCancel: nflogCancel,
 		boundStats: boundStats{
 			enabled:    cfg.StatsEnabled(),
 			path:       cfg.StatsPath(config.StatsDBDefault()),
@@ -434,6 +507,8 @@ func setupInfrastructure(ctx context.Context, usr *config.User, uids firewall.UI
 			nflogGroup: cfg.StatsFirewallNFLogGroup(),
 		},
 	}
+
+	inf.setEnvoy(envoyProc, cfg, envoySettings.DrainTimeout.Duration)
 
 	// Heartbeat is peer-lifetime to the event store and dns cache:
 	// reload does not restart it. The goroutine reads through the
@@ -776,12 +851,17 @@ func endingSignal(exitErr *exec.ExitError) (syscall.Signal, bool) {
 // store so any pending batched writes flush. Stopping Envoy before
 // DNS lets in-flight requests resolve during Envoy's drain period.
 // A nil [*infra] is a no-op.
+//
+// With stats enabled, Envoy keeps running for the wait of
+// [infra.flushAndStopEnvoy] before shutdown stops it. The store then
+// holds the events of the requests that Envoy completed before the
+// call.
 func shutdown(ctx context.Context, inf *infra) {
 	if inf == nil {
 		return
 	}
 
-	stopEnvoy(ctx, inf.envoyProc, inf.drainTimeout)
+	inf.flushAndStopEnvoy(ctx)
 	shutdownAccessLog(ctx, inf.accessLog)
 	stopDNSProxy(ctx, inf.dnsProxy)
 

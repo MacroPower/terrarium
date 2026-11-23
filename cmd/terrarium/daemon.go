@@ -304,12 +304,17 @@ func nextSignal(termCh, hupCh <-chan os.Signal) os.Signal {
 // fail-closed after the daemon exits. The stats event store closes
 // regardless so any final batched writes flush. A nil [*infra] is
 // a no-op.
+//
+// With stats enabled, Envoy keeps running for the wait of
+// [infra.flushAndStopEnvoy] before daemonShutdown stops it. The store
+// then holds the events of the requests that Envoy completed before
+// the call.
 func daemonShutdown(ctx context.Context, inf *infra) {
 	if inf == nil {
 		return
 	}
 
-	stopEnvoy(ctx, inf.envoyProc, inf.drainTimeout)
+	inf.flushAndStopEnvoy(ctx)
 	shutdownAccessLog(ctx, inf.accessLog)
 	stopDNSProxy(ctx, inf.dnsProxy)
 

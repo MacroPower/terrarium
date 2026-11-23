@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"go.jacobcolvin.com/terrarium/accesslog"
 	"go.jacobcolvin.com/terrarium/config"
 	"go.jacobcolvin.com/terrarium/dnsproxy"
 	"go.jacobcolvin.com/terrarium/dnstest"
@@ -782,30 +783,54 @@ func requireDNSAnswer(t *testing.T, addr string) {
 
 // TestReplaceEnvoy checks that the infra names the Envoy that runs
 // after replaceEnvoy returns, and that the previous Envoy has exited
-// before the replacement starts.
+// before the replacement starts. The infra then also holds the drain
+// timeout of the replacement and the flush wait of the new config.
+// The flush wait is zero for a new config that disables stats.
+//
+// replaceEnvoy must not wait for the last events of the previous
+// Envoy, because replaceInfrastructure waits for them at the start of
+// the reload.
 func TestReplaceEnvoy(t *testing.T) {
 	t.Parallel()
 
 	errStart := errors.New("start")
 
+	statsEnabled := &config.Stats{Enabled: true, FlushIntervalMs: 100}
+	statsWait := 100*time.Millisecond + accessLogFlushMargin
+
 	tests := map[string]struct {
-		err        error
-		hasBefore  bool
-		needsEnvoy bool
+		err   error
+		stats *config.Stats
+		// wantFlushWait is the flush wait of the infra after the call.
+		wantFlushWait time.Duration
+		hasBefore     bool
+		needsEnvoy    bool
 	}{
 		"replacement starts": {
-			hasBefore:  true,
-			needsEnvoy: true,
+			stats:         statsEnabled,
+			wantFlushWait: statsWait,
+			hasBefore:     true,
+			needsEnvoy:    true,
 		},
 		"replacement does not start": {
-			hasBefore:  true,
-			needsEnvoy: true,
-			err:        errStart,
+			stats:         statsEnabled,
+			wantFlushWait: statsWait,
+			hasBefore:     true,
+			needsEnvoy:    true,
+			err:           errStart,
 		},
 		"new config needs no envoy": {
-			hasBefore: true,
+			stats:         statsEnabled,
+			wantFlushWait: statsWait,
+			hasBefore:     true,
 		},
 		"no envoy before": {
+			stats:         statsEnabled,
+			wantFlushWait: statsWait,
+			needsEnvoy:    true,
+		},
+		"new config disables stats": {
+			hasBefore:  true,
 			needsEnvoy: true,
 		},
 	}
@@ -814,7 +839,14 @@ func TestReplaceEnvoy(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			inf := &infra{drainTimeout: 30 * time.Second}
+			// The process started with stats enabled, so the infra
+			// has an access log server on the default socket.
+			inf := &infra{
+				accessLog:    &accesslog.Server{},
+				boundStats:   boundStats{enabled: true, socket: config.DefaultStatsSocket},
+				flushWait:    30 * time.Second,
+				drainTimeout: 30 * time.Second,
+			}
 
 			var before *envoyProcess
 
@@ -845,11 +877,16 @@ func TestReplaceEnvoy(t *testing.T) {
 				}
 			}
 
-			err := replaceEnvoy(t.Context(), inf, 20*time.Second, start)
+			begin := time.Now()
+
+			err := replaceEnvoy(t.Context(), inf, &config.Config{Stats: tt.stats}, 20*time.Second, start)
 
 			t.Cleanup(func() {
 				stopEnvoy(t.Context(), after, 30*time.Second)
 			})
+
+			assert.Less(t, time.Since(begin), 15*time.Second,
+				"replaceEnvoy must not wait for the last events of the previous envoy")
 
 			if tt.err != nil {
 				require.ErrorIs(t, err, tt.err)
@@ -864,11 +901,109 @@ func TestReplaceEnvoy(t *testing.T) {
 			// A nil process shows that no Envoy runs, so a shutdown
 			// does not signal a process that has exited.
 			assert.Same(t, after, inf.envoyProc)
+			assert.Equal(t, tt.wantFlushWait, inf.flushWait)
 			assert.Equal(t, 20*time.Second, inf.drainTimeout)
 
 			if after != nil {
 				assert.False(t, envoyExited(after), "the replacement must still run")
 			}
+		})
+	}
+}
+
+// caInstallFailingUser returns a user whose CA directory holds a
+// directory in place of ca.pem. [replaceInfrastructure] cannot read
+// that CA certificate, so it returns an error at the install of the
+// certificate, which is its first change to the daemon. The install
+// writes nothing before the error. The reload therefore does not reach
+// the steps that need root and nftables.
+func caInstallFailingUser(t *testing.T) *config.User {
+	t.Helper()
+
+	usr := config.NewUser()
+	usr.CADir = filepath.Join(t.TempDir(), "ca")
+	require.NoError(t, os.MkdirAll(filepath.Join(usr.CADir, "ca.pem"), 0o755))
+
+	return usr
+}
+
+// TestReplaceInfrastructureFlushWait checks that a reload waits for
+// the last events of the running Envoy before its first change to the
+// daemon. The daemon runs the previous config during the wait, so the
+// running Envoy must still run after the wait. The reload does not
+// wait for an Envoy that has exited.
+//
+// The install of the CA certificate is the first change of a reload,
+// and it fails in this test. A reload that waits after the install
+// therefore returns before the wait.
+func TestReplaceInfrastructureFlushWait(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		flushWait time.Duration
+		// hasEnvoy is true when the infra names an Envoy.
+		hasEnvoy bool
+		// exited is true when that Envoy has exited before the reload.
+		exited bool
+	}{
+		"envoy runs": {
+			flushWait: 400 * time.Millisecond,
+			hasEnvoy:  true,
+		},
+		"envoy has exited": {
+			flushWait: 30 * time.Second,
+			hasEnvoy:  true,
+			exited:    true,
+		},
+		"no envoy": {
+			flushWait: 30 * time.Second,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			usr := caInstallFailingUser(t)
+			inf := &infra{flushWait: tt.flushWait, drainTimeout: 30 * time.Second}
+
+			var proc *envoyProcess
+
+			if tt.hasEnvoy {
+				proc = startEnvoyStub(t, false)
+				inf.envoyProc = proc
+
+				t.Cleanup(func() {
+					stopEnvoy(t.Context(), proc, 30*time.Second)
+				})
+
+				if tt.exited {
+					stopEnvoy(t.Context(), proc, 30*time.Second)
+				}
+			}
+
+			begin := time.Now()
+
+			err := replaceInfrastructure(t.Context(), usr, firewall.UIDs{}, inf,
+				&reloadInputs{cfg: &config.Config{}})
+
+			elapsed := time.Since(begin)
+
+			require.ErrorContains(t, err, "installing CA")
+
+			// The reload ended before it replaced Envoy.
+			assert.Same(t, proc, inf.envoyProc)
+
+			if !tt.hasEnvoy || tt.exited {
+				assert.Less(t, elapsed, tt.flushWait/2,
+					"the reload must not wait for an envoy that does not run")
+
+				return
+			}
+
+			assert.GreaterOrEqual(t, elapsed, tt.flushWait,
+				"the reload must wait before it installs the CA certificate")
+			assert.False(t, envoyExited(proc), "envoy must run until the reload stops it")
 		})
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"go.jacobcolvin.com/terrarium/accesslog"
 	"go.jacobcolvin.com/terrarium/config"
 	"go.jacobcolvin.com/terrarium/dnstest"
 )
@@ -341,4 +342,165 @@ func TestShutdownOrder(t *testing.T) {
 
 	// The shutdown must release the DNS proxy port.
 	requireUDPPortReleased(t, proxy.Addr)
+}
+
+// TestInfraFlushWaitFor checks the time that an infra keeps an Envoy
+// running for its last events. The wait is zero for an Envoy that
+// does not send events to the access log server of the infra.
+func TestInfraFlushWaitFor(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		stats *config.Stats
+		// noServer is true for an infra without an access log server.
+		noServer     bool
+		drainTimeout time.Duration
+		want         time.Duration
+	}{
+		"default flush interval": {
+			stats:        &config.Stats{Enabled: true},
+			drainTimeout: 5 * time.Second,
+			want:         time.Second + accessLogFlushMargin,
+		},
+		"flush interval of the config": {
+			stats:        &config.Stats{Enabled: true, FlushIntervalMs: 100},
+			drainTimeout: 5 * time.Second,
+			want:         100*time.Millisecond + accessLogFlushMargin,
+		},
+		"flush interval longer than the drain timeout": {
+			stats:        &config.Stats{Enabled: true, FlushIntervalMs: 60_000},
+			drainTimeout: 5 * time.Second,
+			want:         5 * time.Second,
+		},
+		"config names the socket of the server": {
+			stats:        &config.Stats{Enabled: true, Socket: config.DefaultStatsSocket},
+			drainTimeout: 5 * time.Second,
+			want:         time.Second + accessLogFlushMargin,
+		},
+		"no access log server": {
+			stats:        &config.Stats{Enabled: true},
+			noServer:     true,
+			drainTimeout: 5 * time.Second,
+		},
+		"config without a stats block": {
+			drainTimeout: 5 * time.Second,
+		},
+		"config disables stats": {
+			stats:        &config.Stats{FlushIntervalMs: 100},
+			drainTimeout: 5 * time.Second,
+		},
+		"config names another socket": {
+			stats:        &config.Stats{Enabled: true, Socket: "/run/terrarium/other.sock"},
+			drainTimeout: 5 * time.Second,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			// The process started with stats enabled and with the
+			// default socket.
+			inf := &infra{
+				boundStats: boundStats{enabled: true, socket: config.DefaultStatsSocket},
+			}
+
+			if !tt.noServer {
+				inf.accessLog = &accesslog.Server{}
+			}
+
+			cfg := &config.Config{Stats: tt.stats}
+
+			assert.Equal(t, tt.want, inf.flushWaitFor(cfg, tt.drainTimeout))
+		})
+	}
+}
+
+// TestEnvoyStopsAfterFlushWait checks the stop of Envoy at an init
+// exit and at a daemon stop. Each stop must come after the flush wait
+// of the infra. Envoy sends its buffered events only at the next flush
+// of the access log, so an earlier stop loses them. A stop does not
+// wait for an Envoy that has exited.
+//
+// [TestReplaceInfrastructureFlushWait] checks the wait of a reload.
+func TestEnvoyStopsAfterFlushWait(t *testing.T) {
+	t.Parallel()
+
+	stops := map[string]func(t *testing.T, inf *infra){
+		"init exit": func(t *testing.T, inf *infra) {
+			t.Helper()
+
+			shutdown(t.Context(), inf)
+		},
+		"daemon stop": func(t *testing.T, inf *infra) {
+			t.Helper()
+
+			daemonShutdown(t.Context(), inf)
+		},
+	}
+
+	tests := map[string]struct {
+		flushWait time.Duration
+		// hasEnvoy is true when the infra names an Envoy.
+		hasEnvoy bool
+		// exited is true when that Envoy has exited before the stop.
+		exited bool
+	}{
+		"envoy runs": {
+			flushWait: 500 * time.Millisecond,
+			hasEnvoy:  true,
+		},
+		"envoy has exited": {
+			flushWait: 30 * time.Second,
+			hasEnvoy:  true,
+			exited:    true,
+		},
+		"no envoy": {
+			flushWait: 30 * time.Second,
+		},
+	}
+
+	for stopName, stop := range stops {
+		for name, tt := range tests {
+			t.Run(stopName+"/"+name, func(t *testing.T) {
+				t.Parallel()
+
+				inf := &infra{flushWait: tt.flushWait, drainTimeout: 30 * time.Second}
+
+				// The channel receives the time at which Envoy exited.
+				exitedAt := make(chan time.Time, 1)
+
+				if tt.hasEnvoy {
+					proc := startEnvoyStub(t, false)
+					inf.envoyProc = proc
+
+					if tt.exited {
+						stopEnvoy(t.Context(), proc, 30*time.Second)
+					}
+
+					go func() {
+						<-proc.exited
+
+						exitedAt <- time.Now()
+					}()
+				}
+
+				begin := time.Now()
+
+				stop(t, inf)
+
+				if !tt.hasEnvoy || tt.exited {
+					assert.Less(t, time.Since(begin), tt.flushWait/2,
+						"the stop must not wait for an envoy that does not run")
+
+					return
+				}
+
+				// Envoy exits when the stop signals it, which the stop
+				// must do only after the flush wait.
+				assert.GreaterOrEqual(t, (<-exitedAt).Sub(begin), tt.flushWait,
+					"envoy must run for the flush wait")
+			})
+		}
+	}
 }

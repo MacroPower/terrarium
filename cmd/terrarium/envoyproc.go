@@ -588,10 +588,12 @@ func probeProxyListener(ctx context.Context, client *http.Client, addr, token st
 	return resp.StatusCode == http.StatusOK && string(body) == token, nil
 }
 
-// accessLogFlushWait returns the time that a proxy with the policy cfg
-// keeps Envoy running after the proxy begins to shut down. Within that
+// accessLogFlushWait returns the time that a caller keeps an Envoy
+// with the policy cfg running before the caller stops it. Within that
 // time, Envoy sends the events of the requests that it completed
-// before the shutdown began.
+// before the wait began. A proxy waits when it begins to shut down.
+// The container modes wait before each stop of their Envoy. A reload
+// waits before it changes the first part of the daemon.
 //
 // Envoy buffers the events of each worker and sends them when a timer
 // fires, once in each stats.flushIntervalMs of the policy. Envoy does
@@ -600,7 +602,7 @@ func probeProxyListener(ctx context.Context, client *http.Client, addr, token st
 // a fixed margin for a late timer and for the transfer of the events.
 //
 // The wait is at most drainTimeout, so a long flush interval does not
-// hold up the shutdown. With a flush interval that is longer than
+// hold up the stop. With a flush interval that is longer than
 // drainTimeout minus the margin, the store can still miss the events of
 // the last flush interval.
 func accessLogFlushWait(cfg *config.Config, drainTimeout time.Duration) time.Duration {
@@ -621,7 +623,7 @@ func waitForAccessLogFlush(ctx context.Context, wait time.Duration, exited <-cha
 		return
 	}
 
-	slog.InfoContext(ctx, "proxy: waiting for the last stats events of envoy",
+	slog.InfoContext(ctx, "waiting for the last stats events of envoy",
 		slog.Duration("wait", wait))
 
 	timer := time.NewTimer(wait)
