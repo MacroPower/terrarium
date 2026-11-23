@@ -2782,6 +2782,119 @@ func TestProxyE2EPlainHTTPHost(t *testing.T) {
 	}
 }
 
+// TestProxyE2EHTTPRuleControlCharacters checks HTTP rules whose method,
+// path, or host holds a NUL or a tab. The proxy must match each request
+// against the regular expression that the policy holds. A request does
+// not hold a NUL or a tab in its method, in its path, or in its Host
+// header. So a rule that requires one of them does not match any
+// request.
+//
+// The YAML parser of Envoy changes some plain scalars. It reads a NUL,
+// "x", and two hexadecimal digits as the character of that code. It
+// drops a tab at either end of the scalar. With the regular expressions
+// of this policy as plain scalars, Envoy forwards each request that the
+// proxy must deny.
+//
+//nolint:paralleltest // e2e tests bind fixed ports and run envoy subprocesses.
+func TestProxyE2EHTTPRuleControlCharacters(t *testing.T) {
+	requireEnvoy(t)
+	requireUDPLoopback(t)
+
+	// The proxy forwards plain HTTP to port 80 only. Binding port 80
+	// needs CAP_NET_BIND_SERVICE or a permissive
+	// ip_unprivileged_port_start.
+	lc := net.ListenConfig{}
+
+	probe, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:80")
+	if err != nil {
+		t.Skipf("cannot bind 127.0.0.1:80: %v", err)
+	}
+
+	require.NoError(t, probe.Close())
+
+	startHTTPServer(t, "127.0.0.1:80", fixedBodyHandler(t, "upstream"))
+
+	dnsAddr := dnstest.StartServer(t, "127.0.0.1")
+
+	// In a YAML double-quoted scalar, "\0" is a NUL and "\t" is a tab.
+	// The code of "." is 2e, and the code of "O" is 4f. The last rule
+	// matches a request, because each of its classes excludes only a
+	// NUL and a tab.
+	policy := "egress:\n" +
+		"  - toFQDNs:\n" +
+		"      - matchName: test.example\n" +
+		"    toPorts:\n" +
+		"      - ports:\n" +
+		"          - port: \"80\"\n" +
+		"        rules:\n" +
+		"          http:\n" +
+		"            - path: \"/path/\\0x2e*\"\n" +
+		"            - path: \"\\t/tab\\t\"\n" +
+		"            - path: \"/method/.*\"\n" +
+		"              method: \"P\\0x4fST\"\n" +
+		"            - path: \"/host/.*\"\n" +
+		"              host: \"test\\0x2eexample\"\n" +
+		"            - path: \"/class/[^\\0\\t]+\"\n" +
+		"              method: \"[^\\0\\t]+\"\n" +
+		"              host: \"[^\\0\\t]+\"\n"
+
+	tests := map[string]struct {
+		method string
+		path   string
+		want   int
+	}{
+		"a path with a NUL before hexadecimal digits denies a path without the NUL": {
+			method: http.MethodGet,
+			path:   "/path/abc",
+			want:   http.StatusForbidden,
+		},
+		"a path with a tab at each end denies the path without the tabs": {
+			method: http.MethodGet,
+			path:   "/tab",
+			want:   http.StatusForbidden,
+		},
+		"a method with a NUL before hexadecimal digits denies a method without the NUL": {
+			method: http.MethodPost,
+			path:   "/method/a",
+			want:   http.StatusForbidden,
+		},
+		"a host with a NUL before hexadecimal digits denies a host without the NUL": {
+			method: http.MethodGet,
+			path:   "/host/a",
+			want:   http.StatusForbidden,
+		},
+		"classes that exclude a NUL and a tab forward a request": {
+			method: http.MethodGet,
+			path:   "/class/abc",
+			want:   http.StatusOK,
+		},
+	}
+
+	proxyURL, _ := startProxy(t, policy, dnsAddr)
+	client := proxyClient(t, proxyURL, x509.NewCertPool())
+
+	//nolint:paralleltest // The subtests share the proxy of the parent test.
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			req, err := http.NewRequestWithContext(
+				t.Context(), tt.method, "http://test.example"+tt.path, http.NoBody)
+			require.NoError(t, err)
+
+			resp, err := client.Do(req)
+			require.NoError(t, err)
+
+			defer func() {
+				assert.NoError(t, resp.Body.Close())
+			}()
+
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+
+			assert.Equal(t, tt.want, resp.StatusCode, string(body))
+		})
+	}
+}
+
 //nolint:paralleltest // e2e tests run envoy subprocesses.
 func TestProxyE2EBlocked(t *testing.T) {
 	requireEnvoy(t)
@@ -4559,6 +4672,57 @@ func TestProxyBootstrapHeaderNamesAndValues(t *testing.T) {
 
 			requireEnvoyLoadsProxyBootstrap(t, cfg, caPath)
 		})
+	}
+}
+
+// TestProxyBootstrapHTTPRuleControlCharacters checks that Envoy accepts
+// the proxy bootstrap of HTTP rules whose method, path, or host holds a
+// control character. The config validation accepts each control
+// character there, because each is a literal of a regular expression.
+//
+// The YAML parser of Envoy reads a NUL in a plain scalar as the start
+// of an escape sequence. It does not read a plain scalar that holds a
+// NUL before a character that no escape sequence starts with, such as
+// "T", "]", or a second NUL.
+func TestProxyBootstrapHTTPRuleControlCharacters(t *testing.T) {
+	t.Parallel()
+	requireEnvoy(t)
+
+	// The bootstrap of an HTTP rule names the CA bundle that verifies
+	// the upstream certificates, and Envoy reads that file.
+	caPath, _ := e2eCerts(t, "test.example")
+
+	patterns := map[string]string{
+		"a NUL before a letter":             "G\x00T",
+		"a NUL in a character class":        "[^\x00]+",
+		"two NULs":                          "a\x00\x00b",
+		"a NUL at its end":                  "a\x00",
+		"a tab at each end":                 "\ta\t",
+		"a carriage return":                 "a\rb",
+		"a carriage return and a line feed": "a\r\nb",
+		"the other control characters":      "a\x01\x07\x08\x0b\x0c\x1b\x1f\x7fb",
+	}
+
+	for name, pattern := range patterns {
+		for _, field := range []string{"method", "path", "host"} {
+			t.Run(field+" with "+name, func(t *testing.T) {
+				t.Parallel()
+
+				// [strconv.Quote] writes each control character as an
+				// escape sequence of a YAML double-quoted scalar.
+				cfg := parseProxyConfig(t, "egress:\n"+
+					"  - toFQDNs:\n"+
+					"      - matchName: test.example\n"+
+					"    toPorts:\n"+
+					"      - ports:\n"+
+					"          - port: \"80\"\n"+
+					"        rules:\n"+
+					"          http:\n"+
+					"            - "+field+": "+strconv.Quote(pattern)+"\n")
+
+				requireEnvoyLoadsProxyBootstrap(t, cfg, caPath)
+			})
+		}
 	}
 }
 

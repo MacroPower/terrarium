@@ -548,19 +548,34 @@ type grpcRouteMatchOptions struct{}
 // double-quoted scalar. The YAML encoder writes most strings as plain
 // scalars. The YAML parser of Envoy reads some plain scalars as YAML
 // syntax, and Envoy then does not load the bootstrap. For example, the
-// parser reads "?" as the key of a mapping. It also drops a
-// tab at either end of a plain scalar. Envoy reads each double-quoted
-// scalar as the string that the scalar holds.
+// parser reads "?" as the key of a mapping. Envoy reads each
+// double-quoted scalar as the string that the scalar holds.
+//
+// The parser also changes some strings without an error, and Envoy
+// then enforces another string than the policy holds:
+//
+//   - It reads a NUL in a plain scalar as the start of an escape
+//     sequence. It reads the regular expression /a.* from a plain
+//     scalar that holds /a, a NUL, x2e, and *.
+//   - It drops a tab at either end of a plain scalar.
+//   - It does not keep a carriage return. The encoder writes a string
+//     that holds a carriage return as a block scalar, where the
+//     carriage return is a line break. The parser reads each line
+//     break of a block scalar as a line feed.
 //
 // The bootstrap holds each header name and each header value of a
-// policy in this type, because the policy can hold such a string.
+// policy in this type, because the policy can hold such a string. It
+// also holds each regular expression of a [safeRegex] in this type.
 type quotedString string
 
 // MarshalYAML returns s as a YAML double-quoted scalar. Each escape
 // sequence of [strconv.Quote] is also an escape sequence of a YAML
 // double-quoted scalar. It means the same character there when s is
-// valid UTF-8. [config.Config.Validate] rejects each header name and
-// each header value that is not valid UTF-8.
+// valid UTF-8. Each string of a policy that [config.ParseConfig]
+// returns is valid UTF-8, because the YAML decoder replaces each
+// invalid byte with U+FFFD. [config.Config.Validate] also rejects
+// each header name, each header value, each path, and each method
+// that is not valid UTF-8.
 func (s quotedString) MarshalYAML() ([]byte, error) {
 	return []byte(strconv.Quote(string(s))), nil
 }
@@ -589,8 +604,15 @@ type stringMatch struct {
 	Exact     quotedString `yaml:"exact,omitempty"`
 }
 
+// safeRegex models Envoy's RegexMatcher message. Envoy matches the
+// whole input against Regex, as RE2::FullMatch does.
+//
+// The method, the path, and the host of an HTTP rule are regular
+// expressions of the policy, and each can hold every character. Regex
+// is therefore a [quotedString], so Envoy compiles the regular
+// expression that the policy holds.
 type safeRegex struct {
-	Regex string `yaml:"regex"`
+	Regex quotedString `yaml:"regex"`
 }
 
 type rbacConfig struct {

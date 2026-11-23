@@ -67,7 +67,7 @@ func TestBuildProxyListener_Filtered(t *testing.T) {
 
 	// Plain-HTTP forwarding from the deny vhost is constrained to
 	// default-port authorities.
-	assert.Contains(t, y, "regex: ^[^:]+(:80)?$")
+	assert.Contains(t, y, `regex: "^[^:]+(:80)?$"`)
 
 	// The authority port selects the internal listener, so the HCM
 	// must not strip it.
@@ -549,7 +549,7 @@ func TestBuildInternalTLSListener(t *testing.T) {
 	// MITM chain terminates TLS with the per-domain leaf.
 	assert.Contains(t, y, "/certs/restricted.example.com/cert.pem")
 	assert.Contains(t, y, "/certs/restricted.example.com/key.pem")
-	assert.Contains(t, y, "regex: /v1/.*")
+	assert.Contains(t, y, `regex: "/v1/.*"`)
 	assert.Contains(t, y, "cluster: mitm_forward_proxy_cluster")
 
 	// Proxy mode resolves upstream names via the system resolver,

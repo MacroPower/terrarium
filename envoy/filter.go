@@ -41,7 +41,7 @@ func buildWildcardHTTPRBACFilter(wildcardDomains, exactDomains []string) filter 
 				Name: authorityHeader,
 				StringMatch: &stringMatch{
 					SafeRegex: &safeRegex{
-						Regex: WildcardToHostRegex(d),
+						Regex: quotedString(WildcardToHostRegex(d)),
 					},
 				},
 			},
@@ -54,7 +54,7 @@ func buildWildcardHTTPRBACFilter(wildcardDomains, exactDomains []string) filter 
 				Name: authorityHeader,
 				StringMatch: &stringMatch{
 					SafeRegex: &safeRegex{
-						Regex: `^` + regexp.QuoteMeta(d) + `(:\d+)?$`,
+						Regex: quotedString(`^` + regexp.QuoteMeta(d) + `(:\d+)?$`),
 					},
 				},
 			},

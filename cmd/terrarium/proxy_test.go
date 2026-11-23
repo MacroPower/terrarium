@@ -92,7 +92,7 @@ func TestGenerateProxyEnvoyFromConfig(t *testing.T) {
 			caBundlePath: "/etc/ssl/bundle.pem",
 			want: []string{
 				"/state/certs/api.example.com/cert.pem",
-				"regex: /v1/.*",
+				`regex: "/v1/.*"`,
 				"name: mitm_forward_proxy_cluster",
 				"trusted_ca:",
 				"filename: /etc/ssl/bundle.pem",
@@ -129,7 +129,7 @@ func TestGenerateProxyEnvoyFromConfig(t *testing.T) {
 				"plain.example.com:80",
 				"name: http_internal",
 				"server_listener_name: http_internal",
-				"regex: ^[^:]+(:80)?$",
+				`regex: "^[^:]+(:80)?$"`,
 			},
 			wantAbsent: []string{
 				"tls_internal_443",

@@ -169,7 +169,7 @@ func httpRuleMatch(hr config.ResolvedHTTPRule) routeMatch {
 		// the routeMatch doc comment), so the regex must
 		// match the entire path. A path like "/v1/" only
 		// matches the literal string "/v1/", not "/v1/foo".
-		match = routeMatch{SafeRegex: &safeRegex{Regex: hr.Path}}
+		match = routeMatch{SafeRegex: &safeRegex{Regex: quotedString(hr.Path)}}
 	}
 
 	if hr.Method != "" {
@@ -270,10 +270,10 @@ func buildMethodHeaderMatcher(methods []string) []headerMatcher {
 
 	hm := headerMatcher{Name: ":method"}
 	if len(methods) == 1 {
-		hm.StringMatch = &stringMatch{SafeRegex: &safeRegex{Regex: "^" + methods[0] + "$"}}
+		hm.StringMatch = &stringMatch{SafeRegex: &safeRegex{Regex: quotedString("^" + methods[0] + "$")}}
 	} else {
 		regex := "^(" + strings.Join(methods, "|") + ")$"
-		hm.StringMatch = &stringMatch{SafeRegex: &safeRegex{Regex: regex}}
+		hm.StringMatch = &stringMatch{SafeRegex: &safeRegex{Regex: quotedString(regex)}}
 	}
 
 	return []headerMatcher{hm}
@@ -305,7 +305,7 @@ func buildHostHeaderMatcher(host string) []headerMatcher {
 
 	return []headerMatcher{{
 		Name:        authorityHeader,
-		StringMatch: &stringMatch{SafeRegex: &safeRegex{Regex: "^" + host + `(:[0-9]+)?$`}},
+		StringMatch: &stringMatch{SafeRegex: &safeRegex{Regex: quotedString("^" + host + `(:[0-9]+)?$`)}},
 	}}
 }
 

@@ -631,7 +631,7 @@ func TestGenerateEnvoyFromConfig(t *testing.T) {
 			want: []string{
 				"restricted_api.example.com",
 				":method",
-				"regex: ^GET$",
+				`regex: "^GET$"`,
 				"direct_response",
 				"403",
 				"cdn.example.com",
@@ -651,10 +651,10 @@ func TestGenerateEnvoyFromConfig(t *testing.T) {
 			})},
 			want: []string{
 				"restricted_api.example.com",
-				"regex: /v1/",
+				`regex: "/v1/"`,
 				":method",
-				"regex: ^GET$",
-				"regex: ^POST$",
+				`regex: "^GET$"`,
+				`regex: "^POST$"`,
 				"direct_response",
 				"403",
 			},
@@ -703,7 +703,7 @@ func TestGenerateEnvoyFromConfig(t *testing.T) {
 			want: []string{
 				"restricted_api.example.com",
 				":authority",
-				"regex: ^api.example.com(:[0-9]+)?$",
+				`regex: "^api.example.com(:[0-9]+)?$"`,
 				"direct_response",
 				"403",
 			},
@@ -722,9 +722,9 @@ func TestGenerateEnvoyFromConfig(t *testing.T) {
 			})},
 			want: []string{
 				":method",
-				"regex: ^GET$",
+				`regex: "^GET$"`,
 				":authority",
-				"regex: ^api.example.com(:[0-9]+)?$",
+				`regex: "^api.example.com(:[0-9]+)?$"`,
 			},
 		},
 		"no host restriction has no authority header": {
@@ -1245,8 +1245,8 @@ func TestGenerateEnvoyFromConfig(t *testing.T) {
 			want: []string{
 				"restricted_api.example.com",
 				":method",
-				"regex: ^GET$",
-				"regex: /v1/",
+				`regex: "^GET$"`,
+				`regex: "/v1/"`,
 				`name: "X-Custom"`,
 				"present_match: true",
 			},

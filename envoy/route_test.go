@@ -60,6 +60,143 @@ func TestHostHeaderMatcherStripsAnchors(t *testing.T) {
 	}
 }
 
+// TestHTTPRuleRegexScalars checks the scalars that hold the method,
+// the path, and the host of an HTTP rule in the listener. Each must be
+// a double-quoted scalar that escapes each control character. The YAML
+// parser of Envoy reads another string from a plain scalar that holds
+// a NUL or a tab at either end. It also reads another string from a
+// block scalar that holds a carriage return.
+func TestHTTPRuleRegexScalars(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		rule config.ResolvedHTTPRule
+		// scalar is the text of the regex in the YAML document.
+		scalar string
+		// want is the regex that a YAML parser reads from that text.
+		want string
+	}{
+		"method with a NUL": {
+			rule:   config.ResolvedHTTPRule{Method: "G\x00T"},
+			scalar: `regex: "^G\x00T$"`,
+			want:   "^G\x00T$",
+		},
+		"path with a NUL": {
+			rule:   config.ResolvedHTTPRule{Path: "/a\x00b"},
+			scalar: `regex: "/a\x00b"`,
+			want:   "/a\x00b",
+		},
+		"host with a NUL": {
+			rule:   config.ResolvedHTTPRule{Host: "a\x00b"},
+			scalar: `regex: "^a\x00b(:[0-9]+)?$"`,
+			want:   "^a\x00b(:[0-9]+)?$",
+		},
+		// The YAML parser of Envoy reads a NUL and "x2e" in a plain
+		// scalar as ".".
+		"path with a NUL before the digits of an escape sequence": {
+			rule:   config.ResolvedHTTPRule{Path: "/a\x00x2e*"},
+			scalar: `regex: "/a\x00x2e*"`,
+			want:   "/a\x00x2e*",
+		},
+		"path with a NUL in a character class": {
+			rule:   config.ResolvedHTTPRule{Path: "/[^\x00]+"},
+			scalar: `regex: "/[^\x00]+"`,
+			want:   "/[^\x00]+",
+		},
+		"path with a tab at each end": {
+			rule:   config.ResolvedHTTPRule{Path: "\t/a\t"},
+			scalar: `regex: "\t/a\t"`,
+			want:   "\t/a\t",
+		},
+		"method with a tab at each end": {
+			rule:   config.ResolvedHTTPRule{Method: "\tGET\t"},
+			scalar: `regex: "^\tGET\t$"`,
+			want:   "^\tGET\t$",
+		},
+		"path with a carriage return": {
+			rule:   config.ResolvedHTTPRule{Path: "/a\rb"},
+			scalar: `regex: "/a\rb"`,
+			want:   "/a\rb",
+		},
+		"host with a carriage return and a line feed": {
+			rule:   config.ResolvedHTTPRule{Host: "a\r\nb"},
+			scalar: `regex: "^a\r\nb(:[0-9]+)?$"`,
+			want:   "^a\r\nb(:[0-9]+)?$",
+		},
+		"path with a line feed": {
+			rule:   config.ResolvedHTTPRule{Path: "/a\nb"},
+			scalar: `regex: "/a\nb"`,
+			want:   "/a\nb",
+		},
+		"path with other control characters": {
+			rule:   config.ResolvedHTTPRule{Path: "/\x01\x1b\x7f\u0085\u2028"},
+			scalar: `regex: "/\x01\x1b\x7f\u0085\u2028"`,
+			want:   "/\x01\x1b\x7f\u0085\u2028",
+		},
+		"path with a quote and a backslash": {
+			rule:   config.ResolvedHTTPRule{Path: `/"a"\.b`},
+			scalar: `regex: "/\"a\"\\.b"`,
+			want:   `/"a"\.b`,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			rules := []config.ResolvedRule{{
+				Domain:    "api.example.com",
+				HTTPRules: []config.ResolvedHTTPRule{tt.rule},
+			}}
+
+			listener := envoy.BuildHTTPForwardListener(rules, false, nil, false)
+
+			out, err := yaml.Marshal(listener)
+			require.NoError(t, err)
+
+			y := string(out)
+			assert.Contains(t, y, tt.scalar)
+
+			// The document holds each control character of the rule
+			// as an escape sequence.
+			for _, c := range []string{"\x00", "\t", "\r", "\x01", "\x1b", "\x7f", "\u0085", "\u2028"} {
+				assert.NotContains(t, y, c)
+			}
+
+			var doc any
+
+			require.NoError(t, yaml.Unmarshal(out, &doc))
+			assert.Contains(t, regexValues(doc), tt.want)
+		})
+	}
+}
+
+// regexValues returns the value of each regex key of a decoded YAML
+// document.
+func regexValues(doc any) []string {
+	var values []string
+
+	switch v := doc.(type) {
+	case map[string]any:
+		for key, value := range v {
+			if s, ok := value.(string); ok && key == "regex" {
+				values = append(values, s)
+
+				continue
+			}
+
+			values = append(values, regexValues(value)...)
+		}
+
+	case []any:
+		for _, value := range v {
+			values = append(values, regexValues(value)...)
+		}
+	}
+
+	return values
+}
+
 func TestMismatchActions(t *testing.T) {
 	t.Parallel()
 
