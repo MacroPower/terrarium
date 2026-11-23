@@ -504,6 +504,38 @@ var vmTests = []vmTest{
 			networkDenied("https://target-deny:443/", "fqdn-no-ports: HTTPS to target-deny"),
 		},
 	},
+	// A toFQDNs rule with port 0 and the protocol TCP allows only TCP
+	// to its domain. HTTP and HTTPS to target-allow pass on ports that
+	// no rule names, and ping to target-allow fails. The case
+	// vm-icmp-fqdn shows that a ping to the remote host passes when a
+	// rule allows it. The service runs on the remote host, because the
+	// firewall does not redirect TCP to an address of the VM to the
+	// CIDR catch-all listener of Envoy.
+	{
+		name: "vm-fqdn-port-zero-tcp",
+		config: `egress:
+  - toFQDNs:
+      - matchName: "target-allow"
+    toPorts:
+      - ports:
+          - port: "0"
+            protocol: TCP
+`,
+		services: []serviceSpec{
+			remoteNginxService("target-allow", defaultNginxConf),
+		},
+		assertions: []assertion{
+			httpAllowed("http://target-allow:80/", "fqdn-port-zero-tcp: HTTP to target-allow"),
+			httpsPassthrough(
+				"https://target-allow:443/",
+				"OK",
+				"fqdn-port-zero-tcp: HTTPS passthrough to target-allow",
+			),
+		},
+		rootAssertions: []assertion{
+			pingDenied("target-allow", "fqdn-port-zero-tcp: ping to target-allow denied"),
+		},
+	},
 	{
 		name: "vm-fqdn-multiple",
 		config: `egress:

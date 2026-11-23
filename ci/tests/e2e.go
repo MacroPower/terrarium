@@ -67,6 +67,7 @@ var e2eTestFuncs = []struct {
 	{"fqdn-wildcard", (*Tests).TestEgressFqdnWildcard},
 	{"fqdn-port-restrict", (*Tests).TestEgressFqdnPortRestrict},
 	{"fqdn-no-ports", (*Tests).TestEgressFqdnNoPorts},
+	{"fqdn-port-zero-tcp", (*Tests).TestEgressFqdnPortZeroTcp},
 	{"cidr-allow", (*Tests).TestEgressCidrAllow},
 	{"cidr-logging", (*Tests).TestEgressCidrLogging},
 	{"l7-http-path", (*Tests).TestEgressL7HttpPath},
@@ -340,6 +341,43 @@ func (m *Tests) TestEgressFqdnNoPorts(ctx context.Context) error {
 			httpsPassthrough("https://target-allow:443/", "OK", "fqdn-no-ports: HTTPS passthrough to target-allow"),
 			networkDenied("http://target-deny:80/", "fqdn-no-ports: HTTP to target-deny"),
 			networkDenied("https://target-deny:443/", "fqdn-no-ports: HTTPS to target-deny"),
+		),
+	).run(ctx)
+}
+
+// TestEgressFqdnPortZeroTcp verifies that a toFQDNs rule with port 0 and
+// the protocol TCP allows only TCP to its domain. HTTP and HTTPS to
+// target-allow pass on ports that no rule names, and ping to target-allow
+// fails. The second rule has no toPorts, so it allows every protocol to
+// target-b, and ping to target-b passes. The passed ping shows that the
+// policy, not the network of the test, stops the ping to target-allow.
+//
+// The HTTP assertions run as UID 1000, because the firewall of a container
+// applies the policy only to that UID. The ping assertions run as root, and
+// terrarium exec switches each ping to UID 1000.
+//
+//	dagger call -m ci/tests test-egress-fqdn-port-zero-tcp
+func (m *Tests) TestEgressFqdnPortZeroTcp(ctx context.Context) error {
+	return newTestCase("fqdn-port-zero-tcp", `egress:
+  - toFQDNs:
+      - matchName: "target-allow"
+    toPorts:
+      - ports:
+          - port: "0"
+            protocol: TCP
+  - toFQDNs:
+      - matchName: "target-b"
+`,
+		targetService("target-allow", defaultNginxConf),
+		targetService("target-b", defaultNginxConf),
+		withPackages("iputils-ping"),
+		withAssertions(
+			httpAllowed("http://target-allow:80/", "fqdn-port-zero-tcp: HTTP to target-allow"),
+			httpsPassthrough("https://target-allow:443/", "OK", "fqdn-port-zero-tcp: HTTPS passthrough to target-allow"),
+		),
+		withRootAssertions(
+			pingAllowed("target-b", "fqdn-port-zero-tcp: ping to target-b"),
+			pingDenied("target-allow", "fqdn-port-zero-tcp: ping to target-allow denied"),
 		),
 	).run(ctx)
 }

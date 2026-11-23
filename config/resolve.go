@@ -1748,11 +1748,13 @@ func isCatchAllFQDNRule(rule EgressRule) bool {
 
 // ResolveCatchAllFQDNRules returns the FQDN rules that
 // need all-port ipset-based enforcement (no toPorts or wildcard port 0
-// without L7). Each rule gets its own ipset pair. The TCP field of
-// each rule reports whether the firewall also redirects the TCP of
-// the rule to the Envoy listener on [CIDRCatchAllPort]. Returns nil
-// when egress is unrestricted, blocked, or has no catch-all FQDN
-// rules.
+// without L7). Each rule gets its own ipset pair. The Protocols field
+// of each rule lists the protocols that the firewall accepts to the
+// addresses of that pair. It is nil for a rule that allows every
+// protocol. The TCP field of each rule reports whether the firewall
+// also redirects the TCP of the rule to the Envoy listener on
+// [CIDRCatchAllPort]. Returns nil when egress is unrestricted,
+// blocked, or has no catch-all FQDN rules.
 func (c *Config) ResolveCatchAllFQDNRules() []CatchAllFQDNRule {
 	if c.IsEgressUnrestricted() {
 		return nil
@@ -1773,6 +1775,7 @@ func (c *Config) ResolveCatchAllFQDNRules() []CatchAllFQDNRule {
 		}
 
 		result = append(result, CatchAllFQDNRule{
+			Protocols:   catchAllFQDNRuleProtocols(rules[ri]),
 			RuleIndex:   ruleIdx,
 			EgressIndex: ri,
 			TCP:         catchAllFQDNRuleAllowsTCP(rules[ri]),
@@ -1781,6 +1784,54 @@ func (c *Config) ResolveCatchAllFQDNRules() []CatchAllFQDNRule {
 	}
 
 	return result
+}
+
+// catchAllFQDNRuleProtocols returns the transport protocols that the
+// firewall accepts to the domains of a catch-all FQDN rule. It
+// returns nil for a rule that allows every IP protocol. See
+// [isCatchAllFQDNRule] for the rules that it takes.
+//
+// A rule without toPorts allows every protocol, as a rule without
+// toPorts does in Cilium. So does a rule with a toPorts entry
+// without ports. Every other catch-all rule holds only port 0, which
+// allows every port of the protocol of its entry and no other
+// protocol. Protocol ANY and an empty protocol stand for TCP and
+// UDP.
+func catchAllFQDNRuleProtocols(rule EgressRule) []string {
+	var tcp, udp bool
+
+	for _, pr := range rule.ToPorts {
+		if len(pr.Ports) == 0 {
+			return nil
+		}
+
+		for _, p := range pr.Ports {
+			if p.Port != "0" {
+				continue
+			}
+
+			switch normalizeProtocol(p.Protocol) {
+			case ProtoTCP:
+				tcp = true
+			case ProtoUDP:
+				udp = true
+			default:
+				tcp, udp = true, true
+			}
+		}
+	}
+
+	var protocols []string
+
+	if tcp {
+		protocols = append(protocols, ProtoTCP)
+	}
+
+	if udp {
+		protocols = append(protocols, ProtoUDP)
+	}
+
+	return protocols
 }
 
 // catchAllFQDNRuleAllowsTCP reports whether a catch-all FQDN rule

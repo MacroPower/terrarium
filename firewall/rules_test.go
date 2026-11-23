@@ -3587,6 +3587,198 @@ func TestApplyRules_CatchAllFQDN_NATRedirect(t *testing.T) {
 	}
 }
 
+// catchAllFilterRuleDesc describes an accept rule that a catch-all
+// FQDN rule adds to the filter chain. The description opens with the
+// transport protocol that the rule matches, or with "any" for a rule
+// without a protocol match. It ends with "established" for a rule
+// that matches the conntrack state, and with the set of every other
+// rule.
+func catchAllFilterRuleDesc(r *nftables.Rule) string {
+	proto := "any"
+
+	switch {
+	case !ruleHasMetaKey(r, expr.MetaKeyL4PROTO):
+	case ruleMatchesL4Proto(r, unix.IPPROTO_TCP):
+		proto = "TCP"
+	case ruleMatchesL4Proto(r, unix.IPPROTO_UDP):
+		proto = "UDP"
+	default:
+		proto = "other"
+	}
+
+	if ruleHasCtState(r) {
+		return proto + " established"
+	}
+
+	return proto + " " + ruleLookupSet(r)
+}
+
+func TestApplyRules_CatchAllFQDN_FilterProtocols(t *testing.T) {
+	t.Parallel()
+
+	const chainName = "terrarium_output"
+
+	fqdn := func(name string, toPorts ...config.PortRule) config.EgressRule {
+		return config.EgressRule{
+			ToFQDNs: []config.FQDNSelector{{MatchName: name}},
+			ToPorts: toPorts,
+		}
+	}
+
+	ports := func(ports ...config.Port) config.PortRule {
+		return config.PortRule{Ports: ports}
+	}
+
+	// group returns the descriptions of the rules that accept one
+	// protocol to the sets of the catch-all rule with a rule index.
+	group := func(proto string, ruleIndex int) []string {
+		return []string{
+			proto + " established",
+			proto + " " + config.CatchAllFQDNSetName(ruleIndex, false),
+			proto + " " + config.CatchAllFQDNSetName(ruleIndex, true),
+		}
+	}
+
+	tests := map[string]struct {
+		egress []config.EgressRule
+		// want describes each accept rule of terrarium_output, in
+		// rule order. See catchAllFilterRuleDesc.
+		want []string
+	}{
+		"rule without toPorts": {
+			egress: []config.EgressRule{fqdn("example.com")},
+			want:   group("any", 0),
+		},
+		"toPorts entry without ports": {
+			egress: []config.EgressRule{fqdn("example.com", config.PortRule{})},
+			want:   group("any", 0),
+		},
+		"wildcard TCP port": {
+			egress: []config.EgressRule{
+				fqdn("example.com", ports(config.Port{Port: "0", Protocol: "TCP"})),
+			},
+			want: group("TCP", 0),
+		},
+		"wildcard UDP port": {
+			egress: []config.EgressRule{
+				fqdn("example.com", ports(config.Port{Port: "0", Protocol: "UDP"})),
+			},
+			want: group("UDP", 0),
+		},
+		"wildcard ANY port": {
+			egress: []config.EgressRule{
+				fqdn("example.com", ports(config.Port{Port: "0", Protocol: "ANY"})),
+			},
+			want: slices.Concat(group("TCP", 0), group("UDP", 0)),
+		},
+		"wildcard port without a protocol": {
+			egress: []config.EgressRule{fqdn("example.com", ports(config.Port{Port: "0"}))},
+			want:   slices.Concat(group("TCP", 0), group("UDP", 0)),
+		},
+		"wildcard UDP port and wildcard TCP port in two entries": {
+			egress: []config.EgressRule{fqdn("example.com",
+				ports(config.Port{Port: "0", Protocol: "UDP"}),
+				ports(config.Port{Port: "0", Protocol: "TCP"}),
+			)},
+			want: slices.Concat(group("TCP", 0), group("UDP", 0)),
+		},
+		"wildcard TCP port in two entries": {
+			egress: []config.EgressRule{fqdn("example.com",
+				ports(config.Port{Port: "0", Protocol: "TCP"}),
+				ports(config.Port{Port: "0", Protocol: "TCP"}),
+			)},
+			want: group("TCP", 0),
+		},
+		"wildcard TCP port before an entry without ports": {
+			egress: []config.EgressRule{fqdn("example.com",
+				ports(config.Port{Port: "0", Protocol: "TCP"}),
+				config.PortRule{},
+			)},
+			want: group("any", 0),
+		},
+		"wildcard TCP port with serverNames": {
+			egress: []config.EgressRule{fqdn("example.com", config.PortRule{
+				Ports:       []config.Port{{Port: "0", Protocol: "TCP"}},
+				ServerNames: []string{"allowed.example.com"},
+			})},
+			want: group("TCP", 0),
+		},
+		"each rule keeps its own protocols": {
+			egress: []config.EgressRule{
+				fqdn("tcp.example.com", ports(config.Port{Port: "0", Protocol: "TCP"})),
+				fqdn("example.com"),
+				fqdn("udp.example.com", ports(config.Port{Port: "0", Protocol: "UDP"})),
+			},
+			want: slices.Concat(group("TCP", 0), group("any", 1), group("UDP", 2)),
+		},
+	}
+
+	modes := map[string]firewall.UIDs{
+		"container": testUIDs,
+		"VM":        testVMUIDs,
+	}
+
+	for name, tc := range tests {
+		for modeName, uids := range modes {
+			t.Run(name+"/"+modeName, func(t *testing.T) {
+				t.Parallel()
+
+				rec := &ruleRecorder{}
+
+				err := firewall.ApplyRules(t.Context(), rec, &config.Config{Egress: &tc.egress}, uids)
+				require.NoError(t, err)
+
+				rules := rec.rulesForChain(chainName)
+				require.NotEmpty(t, rules)
+
+				// The chain ends with the DROP of every packet that
+				// no rule accepts.
+				last := len(rules) - 1
+				require.True(t, ruleIsBareVerdict(rules[last]), "%s must end with a bare verdict", chainName)
+
+				verdict, _ := ruleVerdict(rules[last])
+				assert.Equal(t, expr.VerdictDrop, verdict, "%s must end with a DROP", chainName)
+
+				var got []string
+
+				for i, r := range rules[:last] {
+					verdict, _ := ruleVerdict(r)
+					require.Equal(t, expr.VerdictAccept, verdict, "%s: rule %d must ACCEPT", chainName, i)
+					assert.Empty(t, ruleDstPorts(r), "%s: rule %d must match every port", chainName, i)
+
+					if uids.VMMode {
+						assert.False(t, ruleHasMetaKey(r, expr.MetaKeySKUID),
+							"%s: rule %d must match every UID", chainName, i)
+					} else {
+						assert.True(t, ruleMatchesUID(r, uids.Terrarium),
+							"%s: rule %d must match the Terrarium UID", chainName, i)
+					}
+
+					// A set lookup matches one address family. The
+					// ESTABLISHED accept matches both.
+					switch set := ruleLookupSet(r); {
+					case set == "":
+						assert.False(t, ruleHasMetaKey(r, expr.MetaKeyNFPROTO),
+							"%s: rule %d must match both address families", chainName, i)
+
+					case strings.Contains(set, "fqdnca4"):
+						assert.True(t, ruleMatchesNFProto(r, unix.NFPROTO_IPV4),
+							"%s: rule %d must match IPv4", chainName, i)
+
+					default:
+						assert.True(t, ruleMatchesNFProto(r, unix.NFPROTO_IPV6),
+							"%s: rule %d must match IPv6", chainName, i)
+					}
+
+					got = append(got, catchAllFilterRuleDesc(r))
+				}
+
+				assert.Equal(t, tc.want, got, "accept rules of %s", chainName)
+			})
+		}
+	}
+}
+
 func TestApplyRules_VMMode_NATPreRouting_DenyCIDR(t *testing.T) {
 	t.Parallel()
 

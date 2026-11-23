@@ -1911,16 +1911,25 @@ func icmpProtos(family string) (byte, byte) {
 }
 
 // addCatchAllFQDNRules adds per-rule FQDN set lookup rules that ACCEPT
-// traffic matching the FQDN ipset on any port and protocol. These rules
-// enforce catch-all FQDN rules (toFQDNs without toPorts) at the IP
-// level, matching how Cilium's datapath handles portless FQDN selectors.
+// traffic to the addresses of the FQDN ipset on every port. These
+// rules enforce catch-all FQDN rules at the IP level, as the datapath
+// of Cilium enforces FQDN selectors without a port.
+//
+// The Protocols field of each rule sets the protocols that the rules
+// accept. See [config.CatchAllFQDNRule] for that field. A rule that
+// allows every protocol gets one group of rules without a protocol
+// match, so the group also accepts ICMP. Every other rule gets one
+// group for each of its protocols, and each rule of the group matches
+// that protocol. A group holds the ESTABLISHED accept, then the set
+// lookup of each address family.
+//
 // The NAT output chain rewrites the destination of local TCP before
 // the filter chain sees it, so these rules never match that TCP.
 // [addCatchAllFQDNNATRedirect] sends the TCP of each rule with the
 // TCP field set to Envoy for forwarding. The NAT output chain sends
 // the TCP of each other rule to the per-port listeners or to the
-// blackhole listener. The emitter logs the first packet of each new flow that a set lookup
-// accepts, with the egress index of the rule.
+// blackhole listener. The emitter logs the first packet of each new
+// flow that a set lookup accepts, with the egress index of the rule.
 func addCatchAllFQDNRules(
 	conn Conn,
 	table *nftables.Table,
@@ -1933,30 +1942,53 @@ func addCatchAllFQDNRules(
 	for _, rule := range rules {
 		ref := sets[rule.RuleIndex]
 
-		// ESTABLISHED first (zombie/CT semantics).
-		conn.AddRule(&nftables.Rule{
-			Table: table, Chain: chain,
-			Exprs: flatExprs(
+		for _, proto := range catchAllFQDNProtoMatches(rule) {
+			// ESTABLISHED first (zombie/CT semantics).
+			conn.AddRule(&nftables.Rule{
+				Table: table, Chain: chain,
+				Exprs: flatExprs(
+					matchFilteredTraffic(uids),
+					proto,
+					matchCtState(expr.CtStateBitESTABLISHED),
+					verdictExprs(expr.VerdictAccept),
+				),
+			})
+
+			// Set lookup (v4), any port.
+			emitter.accept(conn, table, chain, rule.EgressIndex,
+				matchNFProto(unix.NFPROTO_IPV4),
 				matchFilteredTraffic(uids),
-				matchCtState(expr.CtStateBitESTABLISHED),
-				verdictExprs(expr.VerdictAccept),
-			),
-		})
+				proto,
+				setLookupDst(ref.set4),
+			)
 
-		// Set lookup (v4) -- any port, any protocol.
-		emitter.accept(conn, table, chain, rule.EgressIndex,
-			matchNFProto(unix.NFPROTO_IPV4),
-			matchFilteredTraffic(uids),
-			setLookupDst(ref.set4),
-		)
-
-		// Set lookup (v6) -- any port, any protocol.
-		emitter.accept(conn, table, chain, rule.EgressIndex,
-			matchNFProto(unix.NFPROTO_IPV6),
-			matchFilteredTraffic(uids),
-			setLookupDst(ref.set6),
-		)
+			// Set lookup (v6), any port.
+			emitter.accept(conn, table, chain, rule.EgressIndex,
+				matchNFProto(unix.NFPROTO_IPV6),
+				matchFilteredTraffic(uids),
+				proto,
+				setLookupDst(ref.set6),
+			)
+		}
 	}
+}
+
+// catchAllFQDNProtoMatches returns the protocol match of each group
+// of filter rules that [addCatchAllFQDNRules] adds for a rule. A rule
+// that allows every protocol gets one group, and the match of that
+// group is nil. Every other rule gets one match for each protocol of
+// its Protocols field.
+func catchAllFQDNProtoMatches(rule config.CatchAllFQDNRule) [][]expr.Any {
+	if len(rule.Protocols) == 0 {
+		return [][]expr.Any{nil}
+	}
+
+	matches := make([][]expr.Any, 0, len(rule.Protocols))
+	for _, proto := range rule.Protocols {
+		matches = append(matches, matchL4Proto(protoNum(proto)))
+	}
+
+	return matches
 }
 
 // addPostroutingGuard creates a filter-type POSTROUTING chain that

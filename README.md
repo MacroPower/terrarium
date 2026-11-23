@@ -824,6 +824,37 @@ the first bytes from the client. So in a protocol where the server sends first,
 such as SMTP or MySQL, Envoy connects to the server one second after the client
 connects to Envoy.
 
+An FQDN rule without ports allows this traffic to the addresses of its domains
+when none of its `toPorts` entries has `serverNames`:
+
+| Ports of the FQDN rule                               | Allowed traffic                      |
+| ---------------------------------------------------- | ------------------------------------ |
+| No `toPorts` and no `icmps`                          | Every protocol, such as UDP and ICMP |
+| A `toPorts` entry without `ports`                    | Every protocol, such as UDP and ICMP |
+| Port `0` with the protocol TCP                       | TCP on every port                    |
+| Port `0` with the protocol UDP                       | UDP on every port                    |
+| Port `0` with the protocol ANY or without a protocol | TCP and UDP on every port            |
+
+Rules whose `toPorts` entries match several rows allow the traffic of each of
+those rows. FQDN rules whose `toPorts` entries all hold port `0` do not allow
+ICMP. So ping to their domains works only when another rule allows it, such as a
+rule with `icmps`. An FQDN rule with `icmps` allows only its ICMP types to its
+domains.
+
+A `toPorts` entry with `serverNames` allows the traffic of its row except the
+TCP that passes the NAT output chain. The CIDR catch-all listener does not check
+the server name, so the FQDN chain does not redirect TCP for that entry. The NAT
+rules of other rules still redirect that TCP when they match it. For example,
+TCP on a port that another rule names goes to the listener of that port. The
+NAT chain sends the TCP that no other rule redirects to the blackhole listener
+on port 15001.
+
+In [daemon mode](#daemon-mode), forwarded container TCP does not pass the NAT
+output chain. The `nat_prerouting` chain sends forwarded IPv4 TCP to Envoy only
+on the ports that Envoy proxies, such as a port that another rule names. The
+`forward` chain accepts other forwarded TCP to the addresses of the domains of
+an entry with `serverNames` and does not check the server name.
+
 #### Open TCP ports
 
 A rule with `toPorts` and no L3 selector opens each TCP port that it lists as

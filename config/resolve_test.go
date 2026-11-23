@@ -3152,7 +3152,9 @@ func TestResolveCatchAllFQDNRules(t *testing.T) {
 					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0"}}}},
 				}),
 			},
-			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0, TCP: true}},
+			want: []config.CatchAllFQDNRule{
+				{Protocols: []string{"TCP", "UDP"}, RuleIndex: 0, EgressIndex: 0, TCP: true},
+			},
 		},
 		"wildcard port 0 with TCP": {
 			cfg: &config.Config{
@@ -3161,7 +3163,7 @@ func TestResolveCatchAllFQDNRules(t *testing.T) {
 					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "TCP"}}}},
 				}),
 			},
-			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0, TCP: true}},
+			want: []config.CatchAllFQDNRule{{Protocols: []string{"TCP"}, RuleIndex: 0, EgressIndex: 0, TCP: true}},
 		},
 		"wildcard port 0 with UDP": {
 			cfg: &config.Config{
@@ -3170,7 +3172,58 @@ func TestResolveCatchAllFQDNRules(t *testing.T) {
 					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "UDP"}}}},
 				}),
 			},
-			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0}},
+			want: []config.CatchAllFQDNRule{{Protocols: []string{"UDP"}, RuleIndex: 0, EgressIndex: 0}},
+		},
+		"wildcard port 0 with ANY": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "ANY"}}}},
+				}),
+			},
+			want: []config.CatchAllFQDNRule{
+				{Protocols: []string{"TCP", "UDP"}, RuleIndex: 0, EgressIndex: 0, TCP: true},
+			},
+		},
+		"wildcard port 0 with UDP and with TCP in two entries": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{
+						{Ports: []config.Port{{Port: "0", Protocol: "UDP"}}},
+						{Ports: []config.Port{{Port: "0", Protocol: "TCP"}}},
+					},
+				}),
+			},
+			want: []config.CatchAllFQDNRule{
+				{Protocols: []string{"TCP", "UDP"}, RuleIndex: 0, EgressIndex: 0, TCP: true},
+			},
+		},
+		"wildcard port 0 with TCP in two entries": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{
+						{Ports: []config.Port{{Port: "0", Protocol: "TCP"}}},
+						{Ports: []config.Port{{Port: "0", Protocol: "TCP"}}},
+					},
+				}),
+			},
+			want: []config.CatchAllFQDNRule{{Protocols: []string{"TCP"}, RuleIndex: 0, EgressIndex: 0, TCP: true}},
+		},
+		// An entry without ports allows every protocol, so the rule
+		// does not hold a list of protocols.
+		"wildcard port 0 with TCP before a toPorts entry without ports": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{
+						{Ports: []config.Port{{Port: "0", Protocol: "TCP"}}},
+						{},
+					},
+				}),
+			},
+			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0, TCP: true}},
 		},
 		"wildcard port 0 with UDP and with TCP": {
 			cfg: &config.Config{
@@ -3182,7 +3235,9 @@ func TestResolveCatchAllFQDNRules(t *testing.T) {
 					}}},
 				}),
 			},
-			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0, TCP: true}},
+			want: []config.CatchAllFQDNRule{
+				{Protocols: []string{"TCP", "UDP"}, RuleIndex: 0, EgressIndex: 0, TCP: true},
+			},
 		},
 		"wildcard port 0 with serverNames": {
 			cfg: &config.Config{
@@ -3194,7 +3249,7 @@ func TestResolveCatchAllFQDNRules(t *testing.T) {
 					}},
 				}),
 			},
-			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0}},
+			want: []config.CatchAllFQDNRule{{Protocols: []string{"TCP", "UDP"}, RuleIndex: 0, EgressIndex: 0}},
 		},
 		"wildcard port 0 with TCP and serverNames": {
 			cfg: &config.Config{
@@ -3206,7 +3261,7 @@ func TestResolveCatchAllFQDNRules(t *testing.T) {
 					}},
 				}),
 			},
-			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0}},
+			want: []config.CatchAllFQDNRule{{Protocols: []string{"TCP"}, RuleIndex: 0, EgressIndex: 0}},
 		},
 		"serverNames without ports": {
 			cfg: &config.Config{
@@ -3242,7 +3297,9 @@ func TestResolveCatchAllFQDNRules(t *testing.T) {
 					},
 				}),
 			},
-			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0, TCP: true}},
+			want: []config.CatchAllFQDNRule{
+				{Protocols: []string{"TCP", "UDP"}, RuleIndex: 0, EgressIndex: 0, TCP: true},
+			},
 		},
 		"serverNames beside a toPorts entry without ports": {
 			cfg: &config.Config{
@@ -3269,7 +3326,7 @@ func TestResolveCatchAllFQDNRules(t *testing.T) {
 				),
 			},
 			want: []config.CatchAllFQDNRule{
-				{RuleIndex: 0, EgressIndex: 0},
+				{Protocols: []string{"UDP"}, RuleIndex: 0, EgressIndex: 0},
 				{RuleIndex: 1, EgressIndex: 1, TCP: true},
 			},
 		},

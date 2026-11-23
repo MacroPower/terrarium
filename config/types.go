@@ -1139,6 +1139,15 @@ type FQDNRulePorts struct {
 // CatchAllFQDNRule is an FQDN egress rule that the firewall enforces
 // on every port with an ipset pair.
 type CatchAllFQDNRule struct {
+	// Protocols lists the transport protocols that the firewall
+	// accepts to the domains of the rule. It is nil for a rule that
+	// allows every IP protocol, such as ICMP. A rule without toPorts
+	// allows every protocol, and so does a rule with a toPorts entry
+	// without ports. Every other catch-all rule holds only port 0,
+	// and Protocols then holds [ProtoTCP], [ProtoUDP], or both in
+	// that order. Port 0 with protocol ANY or without a protocol
+	// counts as both.
+	Protocols []string
 	// RuleIndex counts the catch-all FQDN rules and names the ipset
 	// pair of the rule. See [CatchAllFQDNSetName].
 	RuleIndex int
