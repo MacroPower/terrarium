@@ -3329,13 +3329,18 @@ func TestValidateHTTPRulePatterns(t *testing.T) {
 			err:  config.ErrHostInvalidRegex,
 			want: `rule 1 host "a\\"`,
 		},
-		// The port suffix that the Envoy route adds to the host closes
-		// this character class and this group, so Envoy loads the
-		// route.
 		"host with an open group and an open class rejected": {
 			rule: config.HTTPRule{Host: "(a["},
 			err:  config.ErrHostInvalidRegex,
 			want: `rule 1 host "(a["`,
+		},
+		// The Envoy route holds the host in a group. The ")" of this
+		// host closes that group, and the ")" of that group closes the
+		// group that this host opens, so Envoy loads the route.
+		"host that closes a group and opens a group rejected": {
+			rule: config.HTTPRule{Host: "a)(b"},
+			err:  config.ErrHostInvalidRegex,
+			want: `rule 1 host "a)(b"`,
 		},
 		"host longer than the limit rejected": {
 			rule: config.HTTPRule{Host: longest + "a"},

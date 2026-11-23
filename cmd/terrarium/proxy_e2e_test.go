@@ -4726,13 +4726,29 @@ func TestProxyBootstrapHTTPRuleControlCharacters(t *testing.T) {
 	}
 }
 
-// TestProxyBootstrapHTTPRuleHostAnchors checks that Envoy accepts the
-// proxy bootstrap of HTTP rules whose host ends with a "$". The route
-// of such a rule leaves out each "$" anchor at the end of the host and
-// keeps each "$" that a backslash escapes. Envoy does not load a route
-// that leaves out an escaped "$", because the backslash then escapes
-// the "(" of the port after the host.
-func TestProxyBootstrapHTTPRuleHostAnchors(t *testing.T) {
+// TestProxyBootstrapHTTPRuleHosts checks that Envoy accepts the proxy
+// bootstrap of HTTP rules whose route does not hold the host as the
+// policy holds it. The route holds the host in a group. It leaves out
+// each "^" and "\A" anchor at the start and each "$" anchor at the end
+// of each top-level alternative of the host. It keeps the anchor before
+// a repetition operator, and it keeps each "$" that a backslash escapes
+// or that a character class holds. It ends a quote that the host
+// leaves open.
+//
+// Envoy does not load a route that leaves out an escaped "$" or that
+// leaves a quote open. The ")" of the group is then a literal, so the
+// group has no end. A route that reads the "[" at the end of a range as
+// the start of a POSIX class name leaves the quote after that class
+// open.
+//
+// Envoy does not load a route that leaves out the anchor before a
+// repetition operator, because the operator then has no operand. It
+// does not load a regex whose RE2 program is larger than 100. The RE2
+// program of the host at the size limit is 100, and a second "^" before
+// the group makes it 101. The RE2 program of the alternatives that
+// share a prefix is 63, and a "^" or a "\A" before the second
+// alternative makes it 104.
+func TestProxyBootstrapHTTPRuleHosts(t *testing.T) {
 	t.Parallel()
 	requireEnvoy(t)
 
@@ -4742,10 +4758,34 @@ func TestProxyBootstrapHTTPRuleHostAnchors(t *testing.T) {
 
 	hosts := map[string]string{
 		"anchors at both ends":                      `^test\.example$`,
+		"repeated anchor":                           `^*test\.example`,
+		"repeated second anchor":                    `^^+test\.example`,
+		"optional anchor before a flag":             `^(?m)?test\.example`,
+		"anchor before a class at the size limit":   `^[a-z]+` + strings.Repeat("x", 78) + `\.example\.com$`,
+		"only an anchor":                            `$`,
 		"escaped dollar sign":                       `a\$`,
 		"escaped dollar sign and an anchor":         `a\$$`,
 		"only an escaped dollar sign and an anchor": `\$$`,
 		"escaped backslash and an anchor":           `a\\$`,
+		"alternatives":                              `test\.example|other\.example`,
+		"alternatives after a flag":                 `(?i)test\.example|other\.example`,
+		"anchored alternatives":                     `^test\.example$|^other\.example$`,
+		"anchors after a flag":                      `(?i)^test\.example$|^other\.example$`,
+		"repeated anchor in a later alternative":    `other\.example|^^+test\.example`,
+		"repeated anchor after an empty quote":      `^\Q\E*test\.example`,
+		"class that holds a dollar sign and a bar":  `[]$|]$|test\.example`,
+		"class that holds a POSIX class":            `[[:alpha:]$|]$|test\.example`,
+		"range that ends with a bracket":            `[A-[:]\Q:]]|test\.example`,
+		"open quote":                                `\Qtest.example`,
+		"open quote that ends with a dollar sign":   `\Qa$`,
+		"open quote that ends with a backslash":     `\Qa\`,
+		"quote that ends after a backslash":         `\Qa\\Eb`,
+		"alternatives that share a prefix": `payments-api-service\.prod\.internal\.example\.com|` +
+			`^payments-api-service\.staging\.internal\.example\.com`,
+		"alternatives that share a prefix after a begin text anchor": `payments-api-service\.prod\.internal\.example\.com|` +
+			`\Apayments-api-service\.staging\.internal\.example\.com`,
+		"repeated begin text anchor":                `\A*test\.example`,
+		"repeated anchor after a begin text anchor": `\A^*test\.example`,
 	}
 
 	for name, host := range hosts {

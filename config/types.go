@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -669,13 +670,62 @@ type ResolvedHTTPRule struct {
 // rule matches against the :authority header. It returns an empty
 // string when the rule has no Host.
 //
-// The expression is "^" and the Host pattern, followed by an optional
-// port and "$". The port is optional because HTTP/1.1 clients can send
-// it in the Host header. Cilium removes the port before it matches the
-// Host pattern. The expression leaves out each "^" at the
-// start of the Host pattern and each "$" anchor at its end. A "$"
-// anchor before the port keeps the port from matching. A "$" after an
-// odd number of backslashes is a literal dollar sign, so it stays.
+// The expression is "^", the Host pattern in a group that does not
+// capture, an optional port, and "$". For the Host pattern "a|b", it
+// is "^(?:a|b)(:[0-9]+)?$". The group makes the port and the "$" apply
+// to each alternative of the Host pattern. Without the group, the port
+// follows only the last alternative, and the expression does not match
+// "a:8443".
+//
+// The port is optional because HTTP/1.1 clients can send it in the
+// Host header. Cilium removes the port before it matches the Host
+// pattern. A "$" anchor before the port keeps the port from matching.
+// The expression therefore leaves out each "$" anchor at the end of
+// each top-level alternative of the Host pattern. For the Host pattern
+// "a$|b$", it is "^(?:a|b)(:[0-9]+)?$". A "$" that a backslash escapes
+// is a literal dollar sign, and so is a "$" in a character class or in
+// a quote. Each of these dollar signs stays. A "$" anchor in a group
+// of the Host pattern also stays, so for the Host pattern "(a$|b)",
+// the expression does not match "a:8443".
+//
+// Envoy matches the expression against the whole :authority value, so
+// each top-level alternative of the Host pattern starts at the start of
+// the value. A "^" or "\A" anchor at the start of such an alternative
+// does not change the match, so the expression leaves it out. For the
+// Host pattern "^a|\Ab", it is "^(?:a|b)(:[0-9]+)?$". Flag groups such
+// as "(?i)" and empty quotes "\Q\E" can come before these anchors, and
+// they stay. An anchor in a group of the Host pattern also stays, as in
+// "a|(?:^b)".
+//
+// Without the anchors, RE2 compiles a smaller program for alternatives
+// that start with the same text, such as
+// "api\.example\.com|^api\.example\.org". Envoy does not load a regex
+// whose RE2 program is larger than 100. An anchor in a group keeps RE2
+// from sharing the text, so the program for
+// "api\.example\.com|(?:^api\.example\.org)" is larger than the program
+// for "api\.example\.com|^api\.example\.org".
+//
+// A repetition operator after the anchors at the start of an
+// alternative, as in "^*a", "\A+a", or "^(?m)?a", repeats the last of
+// them. Without that anchor, the operator has no operand, and
+// [regexp.Compile] rejects the expression. The expression therefore
+// keeps that anchor.
+//
+// When the first alternative starts with a "^" that it keeps, that "^"
+// takes the place of the "^" before the group. For the Host pattern
+// "^^*a", the expression is "(?:^*a)(:[0-9]+)?$". A second "^" before
+// the group adds an instruction to the RE2 program of some patterns,
+// such as "^{2}a". The "^" before the group stays when the first
+// alternative drops a "\A" before the "^" that it keeps. For the Host
+// pattern "\A^*a", the expression is "^(?:^*a)(:[0-9]+)?$", whose RE2
+// program is smaller than the program of "(?:^*a)(:[0-9]+)?$".
+//
+// A Host pattern can end inside a quote, which starts with "\Q" and
+// ends with the next "\E". Each "$" at the end of such a pattern is a
+// literal dollar sign, so it stays. The expression then holds "\E"
+// after the Host pattern, because an open quote also quotes the ")"
+// that closes the group.
+//
 // [regexp.Compile] accepts the expression when it accepts the Host
 // pattern.
 func (r ResolvedHTTPRule) HostRegex() string {
@@ -683,20 +733,315 @@ func (r ResolvedHTTPRule) HostRegex() string {
 		return ""
 	}
 
-	host := strings.TrimLeft(r.Host, "^")
+	start := "^(?:"
 
-	for strings.HasSuffix(host, "$") {
-		rest := host[:len(host)-1]
+	alts, quoted := splitAlternatives(r.Host)
+	for i, alt := range alts {
+		alt, caret := trimStartAnchors(alt)
+		if i == 0 && caret {
+			start = "(?:"
+		}
+
+		// The last alternative of a pattern that ends inside a quote
+		// ends with literals.
+		if !quoted || i < len(alts)-1 {
+			alt = trimEndAnchors(alt)
+		}
+
+		alts[i] = alt
+	}
+
+	end := `)(:[0-9]+)?$`
+	if quoted {
+		end = `\E` + end
+	}
+
+	return start + strings.Join(alts, "|") + end
+}
+
+// splitAlternatives splits the regular expression pattern into its
+// top-level alternatives. It also reports whether the pattern ends
+// inside a quote. A quote starts with "\Q" and ends with the next "\E",
+// and each character between them is a literal. Outside a quote, a
+// backslash escapes the character after it, so the "\Q" in "\\Q" does
+// not start a quote. Each "|" and parenthesis in a character class is a
+// literal.
+func splitAlternatives(pattern string) ([]string, bool) {
+	var (
+		alts   []string
+		depth  int
+		quoted bool
+		// The start variable holds the index of the first character of
+		// the alternative that the loop reads.
+		start int
+	)
+
+	for i := 0; i < len(pattern); i++ {
+		switch c := pattern[i]; {
+		case quoted:
+			if strings.HasPrefix(pattern[i:], `\E`) {
+				quoted = false
+				i++
+			}
+
+		case c == '\\' && i+1 < len(pattern):
+			// The backslash and the next character are one sequence.
+			quoted = pattern[i+1] == 'Q'
+			i++
+
+		case c == '[':
+			i = classEnd(pattern, i) - 1
+
+		case c == '(':
+			depth++
+
+		case c == ')':
+			depth--
+
+		case c == '|' && depth == 0:
+			alts = append(alts, pattern[start:i])
+			start = i + 1
+		}
+	}
+
+	return append(alts, pattern[start:]), quoted
+}
+
+// trimStartAnchors returns the alternative of a regular expression
+// without the "^" and "\A" anchors at its start. Flag groups such as
+// "(?i)" and empty quotes "\Q\E" can come before and between these
+// anchors, and they stay. Flag groups and empty quotes do not hold an
+// operand, so a repetition operator after them repeats the last anchor.
+// That anchor then stays as the operand of the operator.
+//
+// It also reports whether the alternative that it returns starts with a
+// "^" that takes the place of the "^" before the group of the host
+// regex. That holds when it keeps a "^" with nothing before it, and when
+// the anchors that it drops before that "^" do not include a "\A".
+func trimStartAnchors(alt string) (string, bool) {
+	var (
+		// The kept variable holds the flag groups and the empty quotes
+		// at the start of the alternative.
+		kept string
+		// The anchor variable holds the last anchor, and the at
+		// variable holds its index in kept, or -1 before the first
+		// anchor.
+		anchor string
+		at     = -1
+		// The beginText variable reports whether the loop read a "\A".
+		beginText bool
+		rest      = alt
+	)
+
+	for {
+		var n int
+
+		switch {
+		case strings.HasPrefix(rest, "^"):
+			n = len("^")
+
+		case strings.HasPrefix(rest, `\A`):
+			n = len(`\A`)
+			beginText = true
+		}
+
+		if n > 0 {
+			anchor, at = rest[:n], len(kept)
+			rest = rest[n:]
+
+			continue
+		}
+
+		n = emptyTokenLen(rest)
+		if n == 0 {
+			break
+		}
+
+		kept += rest[:n]
+		rest = rest[n:]
+	}
+
+	if at >= 0 && startsRepeat(rest) {
+		// Without a "\A", the anchor that stays is a "^".
+		return kept[:at] + anchor + kept[at:] + rest, at == 0 && !beginText
+	}
+
+	return kept + rest, false
+}
+
+// emptyTokenLen returns the length of the flag group, such as "(?i)" or
+// "(?-m)", or of the empty quote "\Q\E" at the start of the regular
+// expression pattern. It returns 0 when the pattern starts with neither.
+// A group with flags and an expression, such as "(?i:a)", is not a flag
+// group.
+func emptyTokenLen(pattern string) int {
+	if strings.HasPrefix(pattern, `\Q\E`) {
+		return len(`\Q\E`)
+	}
+
+	if !strings.HasPrefix(pattern, "(?") {
+		return 0
+	}
+
+	rest := strings.TrimLeft(pattern[len("(?"):], "imsU-")
+	if !strings.HasPrefix(rest, ")") {
+		return 0
+	}
+
+	return len(pattern) - len(rest) + len(")")
+}
+
+// startsRepeat reports whether a repetition operator can start the
+// regular expression pattern. A "{" that a digit follows can start a
+// repetition such as "{2}". Each other "{" is a literal.
+func startsRepeat(pattern string) bool {
+	if strings.HasPrefix(pattern, "{") {
+		return len(pattern) > 1 && '0' <= pattern[1] && pattern[1] <= '9'
+	}
+
+	return pattern != "" && strings.IndexByte("*+?", pattern[0]) >= 0
+}
+
+// trimEndAnchors returns the alternative of a regular expression
+// without the "$" anchors at its end. A "$" after an odd number of
+// backslashes is a literal dollar sign, so it stays. The alternative
+// must not end inside a quote. A character class ends with "]", so a
+// "$" at the end of the alternative is outside any class.
+func trimEndAnchors(alt string) string {
+	for strings.HasSuffix(alt, "$") {
+		rest := alt[:len(alt)-1]
 
 		backslashes := len(rest) - len(strings.TrimRight(rest, `\`))
 		if backslashes%2 == 1 {
 			break
 		}
 
-		host = rest
+		alt = rest
 	}
 
-	return "^" + host + `(:[0-9]+)?$`
+	return alt
+}
+
+// classEnd returns the index after the "]" that ends the character
+// class that starts at pattern[i], or the length of the pattern when
+// the class does not end. It reads the class item by item, as
+// [regexp/syntax] and RE2 do. Each item is one of these:
+//
+//   - A POSIX class name, such as "[:alpha:]".
+//   - A class escape, such as "\d" or "\p{Greek}".
+//   - A character.
+//   - A range of two characters, such as "a-z".
+//
+// A "]" ends the class only at the start of an item other than the
+// first. So a "]" right after the "[" or the "[^" that starts the class
+// is a literal. The second character of a range is always a character,
+// so the "[" in "[A-[:]" is a literal, and the class ends at the first
+// "]".
+func classEnd(pattern string, i int) int {
+	i++
+	if strings.HasPrefix(pattern[i:], "^") {
+		i++
+	}
+
+	for first := true; i < len(pattern); first = false {
+		item := pattern[i:]
+		if item[0] == ']' && !first {
+			return i + 1
+		}
+
+		if n := classSetLen(item); n > 0 {
+			i += n
+
+			continue
+		}
+
+		n := classCharLen(item)
+
+		// A "-" before the "]" that ends the class is a literal, as in
+		// "[a-]".
+		if rest := item[n:]; len(rest) >= 2 && rest[0] == '-' && rest[1] != ']' {
+			n += len("-") + classCharLen(rest[1:])
+		}
+
+		i += n
+	}
+
+	return len(pattern)
+}
+
+// classSetLen returns the length of the POSIX class name or of the
+// class escape at the start of the item of a character class. A POSIX
+// class name looks like "[:alpha:]", and a class escape looks like
+// "\d", "\pL", or "\p{Greek}". It returns 0 when the item starts with
+// neither. [regexp.Compile] reads the text up to the next ":]" as the
+// name of a POSIX class. It rejects the pattern when the name is not
+// valid. Without a ":]", the "[" of a "[:" is a character.
+func classSetLen(item string) int {
+	if strings.HasPrefix(item, "[:") {
+		end := strings.Index(item[len("[:"):], ":]")
+		if end < 0 {
+			return 0
+		}
+
+		return len("[:") + end + len(":]")
+	}
+
+	if len(item) < len(`\d`) || item[0] != '\\' {
+		return 0
+	}
+
+	switch item[1] {
+	case 'd', 'D', 's', 'S', 'w', 'W':
+		return len(`\d`)
+
+	case 'p', 'P':
+		if strings.HasPrefix(item[2:], "{") {
+			return strings.IndexByte(item, '}') + 1
+		}
+
+		_, size := utf8.DecodeRuneInString(item[2:])
+
+		return len(`\p`) + size
+	}
+
+	return 0
+}
+
+// classCharLen returns the length of the character at the start of the
+// item of a character class. The character is a rune or an escape,
+// such as "\]", "\x5D", "\x{5D}", or the octal "\135".
+func classCharLen(item string) int {
+	if len(item) < len(`\]`) || item[0] != '\\' {
+		_, size := utf8.DecodeRuneInString(item)
+
+		return size
+	}
+
+	switch c := item[1]; {
+	case c == 'x' && strings.HasPrefix(item[2:], "{"):
+		end := strings.IndexByte(item, '}')
+		if end < 0 {
+			return len(item)
+		}
+
+		return end + 1
+
+	case c == 'x':
+		return min(len(`\x5D`), len(item))
+
+	case '0' <= c && c <= '7':
+		// An octal escape holds up to three digits.
+		n := len(`\1`)
+		for n < len(`\135`) && n < len(item) && '0' <= item[n] && item[n] <= '7' {
+			n++
+		}
+
+		return n
+	}
+
+	_, size := utf8.DecodeRuneInString(item[1:])
+
+	return len(`\`) + size
 }
 
 // ResolvedRule bridges between the Cilium-shaped config and Envoy-shaped

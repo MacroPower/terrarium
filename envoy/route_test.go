@@ -14,7 +14,12 @@ import (
 	"go.jacobcolvin.com/terrarium/envoy"
 )
 
-func TestHostHeaderMatcherStripsAnchors(t *testing.T) {
+// TestHostHeaderMatcher checks the regex of the :authority header
+// matcher in the listener of an HTTP rule with a host. The regex is
+// the host regex of the rule, see [config.ResolvedHTTPRule.HostRegex].
+// The want of each case holds the regex as the listener holds it, in a
+// double-quoted YAML scalar that doubles each backslash.
+func TestHostHeaderMatcher(t *testing.T) {
 	t.Parallel()
 
 	tests := map[string]struct {
@@ -23,33 +28,55 @@ func TestHostHeaderMatcherStripsAnchors(t *testing.T) {
 	}{
 		"no anchors": {
 			host: `api\.example\.com`,
-			want: `^api\\.example\\.com(:[0-9]+)?$`,
+			want: `^(?:api\\.example\\.com)(:[0-9]+)?$`,
 		},
 		"trailing dollar": {
 			host: `api\.example\.com$`,
-			want: `^api\\.example\\.com(:[0-9]+)?$`,
+			want: `^(?:api\\.example\\.com)(:[0-9]+)?$`,
 		},
+		// The regex leaves out the "^" of the host.
 		"leading caret": {
 			host: `^api\.example\.com`,
-			want: `^api\\.example\\.com(:[0-9]+)?$`,
+			want: `^(?:api\\.example\\.com)(:[0-9]+)?$`,
 		},
 		"both anchors": {
 			host: `^api\.example\.com$`,
-			want: `^api\\.example\\.com(:[0-9]+)?$`,
+			want: `^(?:api\\.example\\.com)(:[0-9]+)?$`,
 		},
 		// A backslash escapes the "$", so the "$" stays. Without it, the
-		// backslash escapes the "(" of the port.
+		// backslash escapes the ")" of the group.
 		"escaped dollar sign": {
 			host: `a\$`,
-			want: `^a\\$(:[0-9]+)?$`,
+			want: `^(?:a\\$)(:[0-9]+)?$`,
 		},
 		"escaped dollar sign and an anchor": {
 			host: `a\$$`,
-			want: `^a\\$(:[0-9]+)?$`,
+			want: `^(?:a\\$)(:[0-9]+)?$`,
 		},
 		"escaped backslash and an anchor": {
 			host: `a\\$`,
-			want: `^a\\\\(:[0-9]+)?$`,
+			want: `^(?:a\\\\)(:[0-9]+)?$`,
+		},
+		// The regex keeps one "^", which the "*" repeats.
+		"repeated leading caret": {
+			host: `^^*a`,
+			want: `(?:^*a)(:[0-9]+)?$`,
+		},
+		// The group makes the port follow each alternative.
+		"alternatives": {
+			host: `a|b`,
+			want: `^(?:a|b)(:[0-9]+)?$`,
+		},
+		// The regex leaves out the "^" anchor at the start and the "$"
+		// anchor at the end of each alternative.
+		"anchored alternatives": {
+			host: `^a$|^b$`,
+			want: `^(?:a|b)(:[0-9]+)?$`,
+		},
+		// The regex ends the quote before the ")" of the group.
+		"open quote": {
+			host: `\Qa.b`,
+			want: `^(?:\\Qa.b\\E)(:[0-9]+)?$`,
 		},
 	}
 
@@ -102,8 +129,8 @@ func TestHTTPRuleRegexScalars(t *testing.T) {
 		},
 		"host with a NUL": {
 			rule:   config.ResolvedHTTPRule{Host: "a\x00b"},
-			scalar: `regex: "^a\x00b(:[0-9]+)?$"`,
-			want:   "^a\x00b(:[0-9]+)?$",
+			scalar: `regex: "^(?:a\x00b)(:[0-9]+)?$"`,
+			want:   "^(?:a\x00b)(:[0-9]+)?$",
 		},
 		// The YAML parser of Envoy reads a NUL and "x2e" in a plain
 		// scalar as ".".
@@ -134,8 +161,8 @@ func TestHTTPRuleRegexScalars(t *testing.T) {
 		},
 		"host with a carriage return and a line feed": {
 			rule:   config.ResolvedHTTPRule{Host: "a\r\nb"},
-			scalar: `regex: "^a\r\nb(:[0-9]+)?$"`,
-			want:   "^a\r\nb(:[0-9]+)?$",
+			scalar: `regex: "^(?:a\r\nb)(:[0-9]+)?$"`,
+			want:   "^(?:a\r\nb)(:[0-9]+)?$",
 		},
 		"path with a line feed": {
 			rule:   config.ResolvedHTTPRule{Path: "/a\nb"},
@@ -1199,14 +1226,14 @@ func TestHTTPRuleRouteSets(t *testing.T) {
 				{
 					match: []string{
 						":path~/a",
-						":method~^GET$", "X-Req present", `:authority~^api\.example\.com(:[0-9]+)?$`,
+						":method~^GET$", "X-Req present", `:authority~^(?:api\.example\.com)(:[0-9]+)?$`,
 						"x-token=secret", "x-log=log", "x-del=del", "x-c=three",
 					},
 				},
 				{
 					match: []string{
 						":path~/a",
-						":method~^GET$", "X-Req present", `:authority~^api\.example\.com(:[0-9]+)?$`,
+						":method~^GET$", "X-Req present", `:authority~^(?:api\.example\.com)(:[0-9]+)?$`,
 						"x-token=secret", "x-log=log", "x-del=del",
 					},
 					add: []string{"X-C=three"},
@@ -1214,7 +1241,7 @@ func TestHTTPRuleRouteSets(t *testing.T) {
 				{
 					match: []string{
 						":path~/a",
-						":method~^GET$", "X-Req present", `:authority~^api\.example\.com(:[0-9]+)?$`,
+						":method~^GET$", "X-Req present", `:authority~^(?:api\.example\.com)(:[0-9]+)?$`,
 						"x-token=secret", "x-log=log",
 					},
 					add:    []string{"X-C=three"},
@@ -1223,7 +1250,7 @@ func TestHTTPRuleRouteSets(t *testing.T) {
 				{
 					match: []string{
 						":path~/a",
-						":method~^GET$", "X-Req present", `:authority~^api\.example\.com(:[0-9]+)?$`,
+						":method~^GET$", "X-Req present", `:authority~^(?:api\.example\.com)(:[0-9]+)?$`,
 						"x-token=secret", "x-del=del",
 					},
 					add: []string{"X-C=three"},
@@ -1232,7 +1259,7 @@ func TestHTTPRuleRouteSets(t *testing.T) {
 				{
 					match: []string{
 						":path~/a",
-						":method~^GET$", "X-Req present", `:authority~^api\.example\.com(:[0-9]+)?$`,
+						":method~^GET$", "X-Req present", `:authority~^(?:api\.example\.com)(:[0-9]+)?$`,
 						"x-token=secret",
 					},
 					add:    []string{"X-C=three"},
@@ -1244,20 +1271,20 @@ func TestHTTPRuleRouteSets(t *testing.T) {
 				{
 					match: []string{
 						":path~/a",
-						`:authority~^api\.example\.com(:[0-9]+)?$`, "x-token=secret", "x-del=del", "x-c=three",
+						`:authority~^(?:api\.example\.com)(:[0-9]+)?$`, "x-token=secret", "x-del=del", "x-c=three",
 					},
 				},
 				{
 					match: []string{
 						":path~/a",
-						`:authority~^api\.example\.com(:[0-9]+)?$`,
+						`:authority~^(?:api\.example\.com)(:[0-9]+)?$`,
 						"x-token=secret",
 						"x-del=del",
 					},
 					add: []string{"X-C=three"},
 				},
 				{
-					match:  []string{":path~/a", `:authority~^api\.example\.com(:[0-9]+)?$`, "x-token=secret"},
+					match:  []string{":path~/a", `:authority~^(?:api\.example\.com)(:[0-9]+)?$`, "x-token=secret"},
 					add:    []string{"X-C=three"},
 					remove: []string{"X-Del"},
 				},

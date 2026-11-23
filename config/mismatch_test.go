@@ -187,6 +187,30 @@ func TestMismatchRuleSets(t *testing.T) {
 			},
 			want: [][]int{{0, 1}, {0}, {1}},
 		},
+		// The host regex accepts a port after each alternative of a
+		// host pattern, so the first alternative of rule 0 matches
+		// the host of rule 1.
+		"host with a port that the first alternative of the other host matches": {
+			rules: []config.ResolvedHTTPRule{
+				logRule(0, config.ResolvedHTTPRule{Host: `a\.example\.com|b\.example\.com`}),
+				logRule(1, config.ResolvedHTTPRule{Host: `a\.example\.com:8443`}),
+			},
+			want: [][]int{{0, 1}, {0}, {1}},
+		},
+		"host with a port that the last alternative of the other host matches": {
+			rules: []config.ResolvedHTTPRule{
+				logRule(0, config.ResolvedHTTPRule{Host: `a\.example\.com|b\.example\.com`}),
+				logRule(1, config.ResolvedHTTPRule{Host: `b\.example\.com:8443`}),
+			},
+			want: [][]int{{0, 1}, {0}, {1}},
+		},
+		"host that no alternative of the other host matches": {
+			rules: []config.ResolvedHTTPRule{
+				logRule(0, config.ResolvedHTTPRule{Host: `a\.example\.com|b\.example\.com`}),
+				logRule(1, config.ResolvedHTTPRule{Host: `c\.example\.com`}),
+			},
+			want: [][]int{{0}, {1}},
+		},
 		"path patterns that start with a class": {
 			rules: []config.ResolvedHTTPRule{
 				logRule(0, config.ResolvedHTTPRule{Path: "/v[12]/a/.*"}),

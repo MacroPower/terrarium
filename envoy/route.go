@@ -282,9 +282,9 @@ func buildMethodHeaderMatcher(methods []string) []headerMatcher {
 // buildHostHeaderMatcher creates an Envoy header matcher for the
 // :authority pseudo-header from the host regex of an HTTP rule, see
 // [config.ResolvedHTTPRule.HostRegex]. Envoy normalizes the HTTP/1.1
-// Host header into :authority for route matching. The regex starts
-// with "^" and ends with "$", so it uses RE2::FullMatch semantics,
-// which match the extended POSIX regex semantics of Cilium.
+// Host header into :authority for route matching. Envoy matches the
+// regex against the whole :authority value, as RE2::FullMatch does. A
+// full match follows the extended POSIX regex semantics of Cilium.
 func buildHostHeaderMatcher(regex string) headerMatcher {
 	return headerMatcher{
 		Name:        authorityHeader,

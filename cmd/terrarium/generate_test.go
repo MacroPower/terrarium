@@ -796,7 +796,7 @@ func TestGenerateEnvoyFromConfig(t *testing.T) {
 			want: []string{
 				"restricted_api.example.com",
 				":authority",
-				`regex: "^api.example.com(:[0-9]+)?$"`,
+				`regex: "^(?:api.example.com)(:[0-9]+)?$"`,
 				"direct_response",
 				"403",
 			},
@@ -817,7 +817,7 @@ func TestGenerateEnvoyFromConfig(t *testing.T) {
 				":method",
 				`regex: "^GET$"`,
 				":authority",
-				`regex: "^api.example.com(:[0-9]+)?$"`,
+				`regex: "^(?:api.example.com)(:[0-9]+)?$"`,
 			},
 		},
 		"no host restriction has no authority header": {
