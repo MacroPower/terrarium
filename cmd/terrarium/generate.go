@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"go.jacobcolvin.com/niceyaml"
 
@@ -323,10 +324,10 @@ func GenerateEnvoyFromConfig(
 		))
 	}
 
-	// CIDR catch-all listener for forwarding CIDR TCP traffic via
-	// original_dst. Only needed when CIDR allow rules exist; the
-	// NAT chain redirects matching TCP to this listener.
-	if cfg.HasCIDRRules() {
+	// CIDR catch-all listener for forwarding TCP traffic via
+	// original_dst. The NAT chain redirects to this listener the TCP
+	// of CIDR allow rules and the TCP of FQDN rules without ports.
+	if needsCIDRCatchAllListener(cfg) {
 		listeners = append(listeners,
 			envoy.BuildCIDRCatchAllListener(config.CIDRCatchAllPort,
 				als.tcpListenerLog("cidr_catch_all"), vmMode))
@@ -381,6 +382,18 @@ func GenerateEnvoyFromConfig(
 	}
 
 	return buf.String(), nil
+}
+
+// needsCIDRCatchAllListener reports whether the bootstrap needs the
+// CIDR catch-all listener. The firewall redirects TCP to that
+// listener when [config.Config.HasCIDRRules] reports a CIDR allow
+// rule. The firewall also redirects the TCP of each rule of
+// [config.Config.ResolveCatchAllFQDNRules] with the TCP field set.
+func needsCIDRCatchAllListener(cfg *config.Config) bool {
+	return cfg.HasCIDRRules() ||
+		slices.ContainsFunc(cfg.ResolveCatchAllFQDNRules(), func(r config.CatchAllFQDNRule) bool {
+			return r.TCP
+		})
 }
 
 // buildTLSPassthroughListener creates the port 443 TLS listener. When

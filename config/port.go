@@ -29,12 +29,26 @@ const CatchAllProxyPort = 15001
 // destination address in the socket itself.
 const CatchAllUDPProxyPort = 15002
 
-// CIDRCatchAllPort is the Envoy listener port that handles CIDR TCP
-// traffic. Unlike the main catch-all ([CatchAllProxyPort]) which
-// rejects non-policy traffic via a blackhole cluster, this listener
-// forwards to the original destination via the ORIGINAL_DST cluster.
-// The TLS inspector extracts SNI for access log visibility.
+// CIDRCatchAllPort is the Envoy listener port that handles the TCP
+// traffic of CIDR rules and of FQDN rules without ports. Unlike the
+// main catch-all ([CatchAllProxyPort]) which rejects non-policy
+// traffic via a blackhole cluster, this listener forwards to the
+// original destination via the ORIGINAL_DST cluster. The TLS
+// inspector extracts SNI for access log visibility.
 const CIDRCatchAllPort = 15003
+
+// collidesWithBuiltinListener reports whether the proxy port of
+// destination port p is [CatchAllProxyPort] or [CIDRCatchAllPort].
+// The proxy port is [ProxyPortBase] plus p. The bootstrap holds a TCP
+// listener on each of those two ports, and Envoy rejects a bootstrap
+// that holds two listeners on one address. [CatchAllUDPProxyPort]
+// does not count, because a UDP listener and a TCP listener can share
+// a port.
+func collidesWithBuiltinListener(p int) bool {
+	proxyPort := ProxyPortBase + p
+
+	return proxyPort == CatchAllProxyPort || proxyPort == CIDRCatchAllPort
+}
 
 const (
 	// ProtoTCP is the canonical protocol string for TCP.

@@ -408,6 +408,29 @@ var vmTests = []vmTest{
 			httpDenied("http://target-allow:80/", "fqdn-port-restrict: HTTP port 80 denied"),
 		},
 	},
+	// A toFQDNs rule without toPorts allows TCP on every port to its
+	// domain. No rule names a port, so the NAT chain does not hold a
+	// per-port REDIRECT for port 80 or for port 443. The firewall
+	// redirects the TCP to the CIDR catch-all listener of Envoy, which
+	// forwards it via original_dst. The DNS proxy does not resolve
+	// target-deny, so each request to target-deny fails.
+	{
+		name: "vm-fqdn-no-ports",
+		config: `egress:
+  - toFQDNs:
+      - matchName: "target-allow"
+`,
+		services: []serviceSpec{
+			nginxService("target-allow", defaultNginxConf),
+			nginxService("target-deny", defaultNginxConf),
+		},
+		assertions: []assertion{
+			httpAllowed("http://target-allow:80/", "fqdn-no-ports: HTTP to target-allow"),
+			httpsPassthrough("https://target-allow:443/", "OK", "fqdn-no-ports: HTTPS passthrough to target-allow"),
+			networkDenied("http://target-deny:80/", "fqdn-no-ports: HTTP to target-deny"),
+			networkDenied("https://target-deny:443/", "fqdn-no-ports: HTTPS to target-deny"),
+		},
+	},
 	{
 		name: "vm-fqdn-multiple",
 		config: `egress:

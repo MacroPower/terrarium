@@ -53,24 +53,35 @@ type StaticResources struct {
 // closes. The access loggers of the filters of a chain log on their
 // own.
 //
+// ListenerFiltersTimeout limits how long the listener filters of
+// ListenerFilters wait for the client to send data, such as the
+// ClientHello that the TLS inspector reads. An empty value leaves the
+// default of Envoy, which is 15 seconds. When the time runs out, Envoy
+// closes the connection without sending data to the client.
+// ContinueOnListenerFiltersTimeout makes Envoy select a filter chain
+// for the connection instead, with the data that the filters have read
+// so far.
+//
 // FilterChainMatcher selects the chain of FilterChains for each
 // connection by the name of the chain. A connection that the matcher
 // gives no chain uses DefaultFilterChain. When FilterChainMatcher is
 // set, each chain of FilterChains has a name that no other chain of
 // the listener has, and no chain sets a filter_chain_match.
 type Listener struct {
-	DefaultFilterChain  *filterChain          `yaml:"default_filter_chain,omitempty"`
-	FilterChainMatcher  *matcher              `yaml:"filter_chain_matcher,omitempty"`
-	UDPListenerConfig   *udpListenerConfig    `yaml:"udp_listener_config,omitempty"`
-	InternalListener    *internalListenerOpts `yaml:"internal_listener,omitempty"`
-	Address             *address              `yaml:"address,omitempty"`
-	EnableReusePort     *bool                 `yaml:"enable_reuse_port,omitempty"`
-	Name                string                `yaml:"name"`
-	ListenerFilters     []NamedTyped          `yaml:"listener_filters,omitempty"`
-	FilterChains        []filterChain         `yaml:"filter_chains,omitempty"`
-	AccessLog           []AccessLog           `yaml:"access_log,omitempty"`
-	AdditionalAddresses []additionalAddr      `yaml:"additional_addresses,omitempty"`
-	Transparent         bool                  `yaml:"transparent,omitempty"`
+	DefaultFilterChain               *filterChain          `yaml:"default_filter_chain,omitempty"`
+	FilterChainMatcher               *matcher              `yaml:"filter_chain_matcher,omitempty"`
+	UDPListenerConfig                *udpListenerConfig    `yaml:"udp_listener_config,omitempty"`
+	InternalListener                 *internalListenerOpts `yaml:"internal_listener,omitempty"`
+	Address                          *address              `yaml:"address,omitempty"`
+	EnableReusePort                  *bool                 `yaml:"enable_reuse_port,omitempty"`
+	Name                             string                `yaml:"name"`
+	ListenerFiltersTimeout           string                `yaml:"listener_filters_timeout,omitempty"`
+	ListenerFilters                  []NamedTyped          `yaml:"listener_filters,omitempty"`
+	FilterChains                     []filterChain         `yaml:"filter_chains,omitempty"`
+	AccessLog                        []AccessLog           `yaml:"access_log,omitempty"`
+	AdditionalAddresses              []additionalAddr      `yaml:"additional_addresses,omitempty"`
+	Transparent                      bool                  `yaml:"transparent,omitempty"`
+	ContinueOnListenerFiltersTimeout bool                  `yaml:"continue_on_listener_filters_timeout,omitempty"`
 }
 
 // internalListenerOpts marks a [Listener] as internal: it has no

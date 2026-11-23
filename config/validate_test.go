@@ -198,6 +198,98 @@ func TestValidate(t *testing.T) {
 			},
 			err: config.ErrPortExceedsProxyRange,
 		},
+		"FQDN port 3 maps to the CIDR catch-all port": {
+			cfg: &config.Config{
+				Egress: egressRules(
+					config.EgressRule{
+						ToFQDNs: []config.FQDNSelector{{MatchName: "a.example.com"}},
+					},
+					config.EgressRule{
+						ToFQDNs: []config.FQDNSelector{{MatchName: "b.example.com"}},
+						ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "3", Protocol: "TCP"}}}},
+					},
+				),
+			},
+			err: config.ErrPortCollidesWithProxyListener,
+		},
+		"FQDN port 3 without a CIDR catch-all listener": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "3", Protocol: "TCP"}}}},
+				}),
+			},
+			err: config.ErrPortCollidesWithProxyListener,
+		},
+		"FQDN port 1 maps to the catch-all TCP port": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "1", Protocol: "TCP"}}}},
+				}),
+			},
+			err: config.ErrPortCollidesWithProxyListener,
+		},
+		"FQDN port range covers the CIDR catch-all port": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "2", EndPort: 10}}}},
+				}),
+			},
+			err: config.ErrPortCollidesWithProxyListener,
+		},
+		"open port 3 maps to the CIDR catch-all port": {
+			cfg: &config.Config{
+				Egress: egressRules(
+					config.EgressRule{
+						ToCIDR: []string{"10.0.0.0/8"},
+					},
+					config.EgressRule{
+						ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "3"}}}},
+					},
+				),
+			},
+			err: config.ErrPortCollidesWithProxyListener,
+		},
+		"FQDN port 2 beside the catch-all UDP port": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "2", Protocol: "TCP"}}}},
+				}),
+			},
+		},
+		"FQDN UDP port 3": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "3", Protocol: "UDP"}}}},
+				}),
+			},
+		},
+		"open port range over ports 1 and 3": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "1", EndPort: 10, Protocol: "TCP"}}}},
+				}),
+			},
+		},
+		"tcp forward port 3 maps to the CIDR catch-all port": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				}),
+				TCPForwards: []config.TCPForward{{Port: 3, Host: "example.com"}},
+			},
+			err: config.ErrPortCollidesWithProxyListener,
+		},
+		"tcp forward port 1 maps to the catch-all TCP port": {
+			cfg: &config.Config{
+				TCPForwards: []config.TCPForward{{Port: 1, Host: "example.com"}},
+			},
+			err: config.ErrPortCollidesWithProxyListener,
+		},
 		"valid methods": {
 			cfg: &config.Config{
 				Egress: egressRules(config.EgressRule{

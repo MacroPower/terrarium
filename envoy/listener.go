@@ -455,21 +455,38 @@ func BuildCatchAllTCPListener(listenPort int, open bool, accessLog []AccessLog, 
 	}
 }
 
+// cidrCatchAllListenerFiltersTimeout is how long the listener filters
+// of the listener of [BuildCIDRCatchAllListener] wait for the client
+// to send data. A connection in a protocol where the server sends
+// first waits this long before Envoy connects to the server.
+const cidrCatchAllListenerFiltersTimeout = "1s"
+
 // BuildCIDRCatchAllListener creates a TCP proxy [Listener] that
-// handles CIDR-allowed traffic redirected by nftables. Unlike
-// [BuildCatchAllTCPListener] (which rejects non-policy traffic via a
-// blackhole cluster), this listener always forwards to the original
-// destination via the original_dst cluster. The original_dst listener
-// filter recovers the real destination from conntrack; the tls_inspector
-// extracts SNI for access log visibility on TLS connections. When
-// transparent is true, the listener binds to [::] (dual-stack) with
-// IP_TRANSPARENT for TPROXY-delivered traffic in VM mode.
+// handles the TCP that nftables redirects for CIDR rules and for FQDN
+// rules without ports. Unlike [BuildCatchAllTCPListener] (which
+// rejects non-policy traffic via a blackhole cluster), this listener
+// always forwards to the original destination via the original_dst
+// cluster. The original_dst listener filter recovers the real
+// destination from conntrack, and the tls_inspector extracts SNI for
+// access log visibility on TLS connections. When transparent is true,
+// the listener binds to [::] (dual-stack) with IP_TRANSPARENT for
+// TPROXY-delivered traffic in VM mode.
+//
+// The tls_inspector waits for the first bytes from the client. In a
+// protocol where the server sends first, such as SMTP or MySQL, the
+// client sends nothing until the server greets it. So the listener
+// stops the wait after [cidrCatchAllListenerFiltersTimeout] and
+// forwards the connection without the SNI. In a protocol where the
+// client sends first, such as TLS or HTTP, the first bytes of the
+// client end the wait.
 func BuildCIDRCatchAllListener(listenPort int, accessLog []AccessLog, transparent bool) Listener {
 	return Listener{
-		Name:                "cidr_catch_all",
-		Address:             &address{SocketAddress: listenSocketAddr(transparent, listenPort)},
-		AdditionalAddresses: listenAdditionalAddrs(transparent, listenPort),
-		Transparent:         transparent,
+		Name:                             "cidr_catch_all",
+		Address:                          &address{SocketAddress: listenSocketAddr(transparent, listenPort)},
+		AdditionalAddresses:              listenAdditionalAddrs(transparent, listenPort),
+		Transparent:                      transparent,
+		ListenerFiltersTimeout:           cidrCatchAllListenerFiltersTimeout,
+		ContinueOnListenerFiltersTimeout: true,
 		ListenerFilters: []NamedTyped{
 			{
 				Name: "envoy.filters.listener.original_dst",

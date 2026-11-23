@@ -281,7 +281,7 @@ func addUnrestrictedRules(conn Conn, table *nftables.Table, cfg *config.Config, 
 	// Mangle chains for TPROXY of UDP and of forwarded IPv6 TCP DNS.
 	// Forwarded IPv4 TCP to the ports of Envoy uses DNAT in NAT PREROUTING.
 	addMangleOutputChain(conn, table, uids)
-	addManglePreRoutingChain(conn, table, port16(config.CatchAllUDPProxyPort),
+	addManglePreRoutingChain(conn, table, port16(config.CatchAllUDPProxyPort), nil,
 		nil, nil, uids)
 
 	// VM mode: take forwarded UDP away from Linux bridges, so that
@@ -586,21 +586,31 @@ func addFilterRules(
 	})
 
 	// NAT chain.
-	addNATRules(conn, table, cfg, resolvedPorts, cidr4, cidr6, allDenyCIDRs, denyPortOnly, uids)
+	addNATRules(conn, table, cfg, resolvedPorts, cidr4, cidr6, allDenyCIDRs, denyPortOnly,
+		catchAllFQDNRules, catchAllSets, uids)
+
+	// The CIDR catch-all listener of Envoy forwards each connection
+	// to its original destination. In VM mode it listens on its port
+	// of every address. Forwarded TCP to that port keeps its
+	// destination, so the FORWARD chain evaluates it. The INPUT chain
+	// drops the TCP to the port that the NAT output chain did not
+	// redirect. Envoy forwards such TCP to an address of the VM back
+	// to itself.
+	originalDstPorts := []uint16{port16(config.CIDRCatchAllPort)}
 
 	// VM mode: NAT PREROUTING, FORWARD, and INPUT for forwarded
 	// container traffic.
 	if uids.VMMode {
 		addNATPreRouting(conn, table, resolvedPorts, cfg.TCPForwards, deny4, denyPortOnly, uids)
 		addForwardChain(conn, table, terrariumChain)
-		addInputChain(conn, table, terrariumChain)
+		addInputChain(conn, table, terrariumChain, originalDstPorts)
 	}
 
 	// Mangle chains for TPROXY of UDP and of forwarded IPv6 TCP DNS.
 	// Forwarded IPv4 TCP to the ports of Envoy uses DNAT in NAT PREROUTING.
 	addMangleOutputChain(conn, table, uids)
 	addManglePreRoutingChain(conn, table, port16(config.CatchAllUDPProxyPort),
-		deny4, deny6, uids)
+		originalDstPorts, deny4, deny6, uids)
 
 	// VM mode: take forwarded UDP away from Linux bridges, so that
 	// the TPROXY rules of the mangle PREROUTING chain deliver it.

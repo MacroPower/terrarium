@@ -38,6 +38,7 @@ egress:
       # toPorts entries with L7 HTTP rules require a non-empty ports list.
       - ports:
           # Ports above 50535 are rejected on Envoy-proxied rules (proxy port overflow).
+          # Ports 1 and 3 are rejected on Envoy-proxied rules (built-in listener ports).
           - port: "443"
             # Empty protocol on L7 HTTP entries is treated as TCP.
           - port: "8443"
@@ -571,13 +572,20 @@ checks for `/(a|b)/.*` and `/b/.*`, because both patterns match `/b/x`.
 ### Proxy port and range limits
 
 Terrarium allocates Envoy proxy listeners by adding ProxyPortBase (15000) to
-the destination port, which imposes two arithmetic constraints.
+the destination port. The sum limits the destination ports of the rules that
+require an Envoy proxy listener.
 
 Destination ports above 50535 are rejected when they require an Envoy proxy
 listener (toFQDNs rules with TCP ports, rules with L7 or serverNames, and
 tcpForwards). Values above 50535 overflow uint16. Plain CIDR or open-port
 rules that bypass Envoy are not subject to this limit. Cilium does not have
 this constraint since its proxy port allocation works differently.
+
+Terrarium also rejects destination ports 1 and 3 when they require an Envoy
+proxy listener. ProxyPortBase plus port 1 is the port of the catch-all TCP
+listener (15001). ProxyPortBase plus port 3 is the port of the CIDR catch-all
+listener (15003). Envoy does not load a bootstrap that holds two listeners on
+one address. Cilium does not have this constraint.
 
 endPort ranges on toFQDNs rules are limited to 100 ports. Each port in a
 range with L7 rules requires a separate Envoy listener, and large ranges risk
@@ -656,8 +664,8 @@ equivalent. Each entry creates a plain TCP proxy listener in Envoy with
 STRICT_DNS routing to a single upstream host. This is useful for
 non-TLS TCP services (e.g. SSH to github.com) that cannot be expressed
 as FQDN-based egress rules since they lack TLS SNI for destination
-filtering. Ports are subject to the same proxy port ceiling (50535) as
-other Envoy-proxied rules.
+filtering. The proxy port limits of other Envoy-proxied rules apply to these
+ports too, so Terrarium rejects ports 1 and 3 and each port greater than 50535.
 
 ### bridgeUplinks
 

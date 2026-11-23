@@ -212,6 +212,10 @@ func (c *Config) Validate(ctx context.Context) error {
 			return fmt.Errorf("%w: %d", ErrPortExceedsProxyRange, p)
 		}
 
+		if collidesWithBuiltinListener(p) {
+			return fmt.Errorf("%w: %d", ErrPortCollidesWithProxyListener, p)
+		}
+
 		portsSet[p] = true
 	}
 
@@ -228,6 +232,10 @@ func (c *Config) Validate(ctx context.Context) error {
 
 		if fwd.Port > MaxProxyablePort {
 			return fmt.Errorf("%w: %d", ErrPortExceedsProxyRange, fwd.Port)
+		}
+
+		if collidesWithBuiltinListener(fwd.Port) {
+			return fmt.Errorf("%w: %d", ErrPortCollidesWithProxyListener, fwd.Port)
 		}
 
 		if seen[fwd.Port] {

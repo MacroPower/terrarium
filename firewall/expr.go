@@ -114,6 +114,34 @@ func matchCtDirectionReply() []expr.Any {
 	}
 }
 
+// ctStatusDstNAT is the IPS_DST_NAT bit of the conntrack status of
+// the kernel. Conntrack sets the bit on each flow whose destination a
+// DNAT or a REDIRECT rewrote. Neither the nftables library nor
+// golang.org/x/sys/unix defines it.
+const ctStatusDstNAT = 1 << 5
+
+// notMatchCtStatusDstNAT matches packets of a conntrack flow whose
+// destination a DNAT or a REDIRECT did not rewrite, as
+// "ct status & dnat == 0" does. A packet that conntrack does not
+// track never matches.
+func notMatchCtStatusDstNAT() []expr.Any {
+	return []expr.Any{
+		&expr.Ct{Key: expr.CtKeySTATUS, Register: 1},
+		&expr.Bitwise{
+			SourceRegister: 1,
+			DestRegister:   1,
+			Len:            4,
+			Mask:           binaryutil.NativeEndian.PutUint32(ctStatusDstNAT),
+			Xor:            make([]byte, 4),
+		},
+		&expr.Cmp{
+			Op:       expr.CmpOpEq,
+			Register: 1,
+			Data:     binaryutil.NativeEndian.PutUint32(0),
+		},
+	}
+}
+
 // mustParseCIDR parses a CIDR string that is known at compile time.
 func mustParseCIDR(s string) *net.IPNet {
 	_, n, err := net.ParseCIDR(s)
@@ -495,6 +523,25 @@ func matchNotLocalDst() []expr.Any {
 		},
 		&expr.Cmp{
 			Op:       expr.CmpOpNeq,
+			Register: 1,
+			Data:     binaryutil.NativeEndian.PutUint32(unix.RTN_LOCAL),
+		},
+	}
+}
+
+// matchLocalDst matches packets whose destination address is an
+// address of the host, as "fib daddr type local" does. The match
+// covers 127.0.0.0/8, ::1, and the address of each interface of the
+// host. It is the inverse of [matchNotLocalDst].
+func matchLocalDst() []expr.Any {
+	return []expr.Any{
+		&expr.Fib{
+			Register:       1,
+			FlagDADDR:      true,
+			ResultADDRTYPE: true,
+		},
+		&expr.Cmp{
+			Op:       expr.CmpOpEq,
 			Register: 1,
 			Data:     binaryutil.NativeEndian.PutUint32(unix.RTN_LOCAL),
 		},

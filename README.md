@@ -684,9 +684,10 @@ policy. Three modes:
 - Blocked (`egress: [{}]`): all traffic denied, DNS returns REFUSED, no Envoy.
 - Filtered (rules with FQDN/CIDR/L7 matchers): per-rule chain isolation with
   OR semantics, FQDN IP sets with per-element TTLs, Envoy MITM for L7 inspection.
-  All TCP (FQDN and CIDR) is routed through Envoy; CIDR TCP uses a dedicated
-  catch-all listener forwarding via original_dst. UDP is routed through Envoy
-  via TPROXY.
+  The firewall routes all TCP (FQDN and CIDR) through Envoy. The CIDR
+  catch-all listener of Envoy forwards the TCP of CIDR rules and of FQDN rules
+  without ports via original_dst. The firewall routes UDP through Envoy via
+  TPROXY.
 
 Allow, deny, and error events from the DNS proxy and Envoy land in an embedded
 SQLite event store; query with `terrarium stats` (see below). Stats is opt-in;
@@ -722,8 +723,8 @@ graph TD
     udp -- "port 53" --> dns
     udp -- "other ports" --> filter
     nat -- "deny CIDR, deny port\n(ACCEPT, no redirect)" --> filter
-    nat -- "CIDR TCP" --> envoy_cidr --> upstream
-    nat -- "FQDN TCP" --> envoy_fqdn --> upstream
+    nat -- "CIDR TCP,\nFQDN TCP without ports" --> envoy_cidr --> upstream
+    nat -- "FQDN TCP with ports" --> envoy_fqdn --> upstream
     nat -- "non-policy TCP" --> envoy_fqdn
     filter -- "denied" --> drop
     filter -- "UDP allowed" --> mangle_out
@@ -745,9 +746,19 @@ order:
    ports and no destination. TCP to `127.0.0.0/8` and `::1` skips these rules
    and goes on to the REDIRECT rules.
 3. Allow CIDR chains REDIRECT to the CIDR catch-all listener (port 15003).
-4. Per-port FQDN rules REDIRECT to the listener of the port.
-5. TCP forward rules REDIRECT to the listener of the port.
-6. A catch-all rule REDIRECTs the remaining TCP to port 15001.
+4. The FQDN chain REDIRECTs the TCP of each FQDN rule without ports to the
+   same listener. Its rules match every port of the addresses that the DNS
+   proxy resolved for the domains of the rule. A rule whose ports all have the
+   protocol UDP does not allow TCP, so the chain does not hold a REDIRECT rule
+   for it. The listener does not check the server name, so the chain also
+   skips a rule when each `toPorts` entry of the rule that opens every TCP
+   port has `serverNames`. TCP to an address of the host skips this chain and
+   goes on to the next REDIRECT rules, even when a DNS answer holds such an
+   address. Those addresses include `127.0.0.0/8`, `::1`, and the addresses of
+   the VM or of the container.
+5. Per-port FQDN rules REDIRECT to the listener of the port.
+6. TCP forward rules REDIRECT to the listener of the port.
+7. A catch-all rule REDIRECTs the remaining TCP to port 15001.
 
 The ACCEPT verdict ends the NAT chain before a REDIRECT rule matches. The
 packet keeps its original destination, so the deny rules of the filter chain
@@ -764,11 +775,16 @@ listeners and to every other local service.
 Specialized listeners handle ports 443 (TLS passthrough, port 15443) and 80
 (HTTP forward, port 15080). Per-rule port restrictions get dedicated listeners
 at ProxyPortBase (15000) + port. Non-policy traffic hits a catch-all TCP proxy
-on port 15001 that rejects via a blackhole cluster. CIDR-allowed TCP is
-forwarded by the CIDR catch-all listener via the `original_dst` cluster; it
-also runs a TLS inspector for SNI visibility in access logs. Envoy uses the
+on port 15001 that rejects via a blackhole cluster. Envoy uses the
 `original_dst` listener filter to recover the real destination from conntrack
 (SO_ORIGINAL_DST).
+
+The CIDR catch-all listener forwards the TCP of CIDR rules and of FQDN rules
+without ports via the `original_dst` cluster. It also runs a TLS inspector for
+SNI visibility in access logs. The TLS inspector waits at most one second for
+the first bytes from the client. So in a protocol where the server sends first,
+such as SMTP or MySQL, Envoy connects to the server one second after the client
+connects to Envoy.
 
 #### UDP (TPROXY)
 
@@ -1305,6 +1321,15 @@ without a policy check:
   `output` chain evaluated.
 - Packets without the mark, such as inbound traffic for the VM.
 
+The CIDR catch-all listener on port 15003 forwards each connection to its
+original destination, and it listens on that port of every address. So the
+`mangle_prerouting` chain accepts forwarded TCP to port 15003 without the mark,
+and the `forward` chain evaluates it. The `input` chain drops TCP to port 15003
+when the `nat_output` chain did not redirect it. That TCP includes the TCP of a
+container to an address of the VM on port 15003. Envoy forwards such a
+connection to its own listener, and each forwarded connection makes Envoy
+connect to the listener again.
+
 #### Bridge table
 
 The `bridge_prerouting` chain makes TPROXY work for a container on a Linux
@@ -1518,9 +1543,11 @@ TPROXY-marked forwarded packets:
 
 #### Host firewall
 
-Terrarium is an egress filter and does not filter inbound traffic. In daemon
-mode with a filtered policy, its `input` chain evaluates only the forwarded UDP
-that TPROXY delivers to Envoy, and it accepts every other packet. Inbound
+Terrarium is an egress filter, and it leaves inbound traffic to the host
+firewall. In daemon mode with a filtered policy, its `input` chain evaluates the
+forwarded UDP that TPROXY delivers to Envoy. It also drops the TCP to port 15003
+that the `nat_output` chain did not redirect, so that Envoy does not connect to
+its own CIDR catch-all listener. The chain accepts every other packet. Inbound
 filtering is the responsibility of the host firewall, such as the NixOS
 firewall or iptables. In container mode, it is the responsibility of the
 container runtime's bridge and port-mapping rules.

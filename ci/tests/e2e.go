@@ -66,6 +66,7 @@ var e2eTestFuncs = []struct {
 	{"fqdn-exact", (*Tests).TestEgressFqdnExact},
 	{"fqdn-wildcard", (*Tests).TestEgressFqdnWildcard},
 	{"fqdn-port-restrict", (*Tests).TestEgressFqdnPortRestrict},
+	{"fqdn-no-ports", (*Tests).TestEgressFqdnNoPorts},
 	{"cidr-allow", (*Tests).TestEgressCidrAllow},
 	{"cidr-logging", (*Tests).TestEgressCidrLogging},
 	{"l7-http-path", (*Tests).TestEgressL7HttpPath},
@@ -315,6 +316,30 @@ func (m *Tests) TestEgressFqdnPortRestrict(ctx context.Context) error {
 		withAssertions(
 			httpAllowed("https://target-allow:443/", "fqdn-port-restrict: HTTPS port 443 allowed"),
 			httpDenied("http://target-allow:80/", "fqdn-port-restrict: HTTP port 80 denied"),
+		),
+	).run(ctx)
+}
+
+// TestEgressFqdnNoPorts verifies that a toFQDNs rule without toPorts allows
+// TCP on every port to its domain. No rule names a port, so the NAT chain
+// does not hold a per-port REDIRECT for port 80 or for port 443. The
+// firewall redirects the TCP to the CIDR catch-all listener of Envoy, which
+// forwards it via original_dst. The DNS proxy does not resolve target-deny,
+// so each request to target-deny fails.
+//
+//	dagger call -m ci/tests test-egress-fqdn-no-ports
+func (m *Tests) TestEgressFqdnNoPorts(ctx context.Context) error {
+	return newTestCase("fqdn-no-ports", `egress:
+  - toFQDNs:
+      - matchName: "target-allow"
+`,
+		targetService("target-allow", defaultNginxConf),
+		targetService("target-deny", defaultNginxConf),
+		withAssertions(
+			httpAllowed("http://target-allow:80/", "fqdn-no-ports: HTTP to target-allow"),
+			httpsPassthrough("https://target-allow:443/", "OK", "fqdn-no-ports: HTTPS passthrough to target-allow"),
+			networkDenied("http://target-deny:80/", "fqdn-no-ports: HTTP to target-deny"),
+			networkDenied("https://target-deny:443/", "fqdn-no-ports: HTTPS to target-deny"),
 		),
 	).run(ctx)
 }

@@ -189,6 +189,40 @@ func TestBuildCIDRCatchAllListener_Transparent(t *testing.T) {
 	assert.Equal(t, "::", l.AdditionalAddresses[0].Address.SocketAddress.Address)
 }
 
+// In a protocol where the server sends first, such as SMTP, the
+// client sends nothing until the server greets it. The tls_inspector
+// of the listener waits for the first bytes of the client. So the
+// listener stops the wait after a short time and forwards the
+// connection. With the defaults of Envoy, the wait lasts 15 seconds,
+// and then Envoy closes the connection.
+func TestBuildCIDRCatchAllListener_ListenerFiltersTimeout(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		transparent bool
+	}{
+		"transparent":     {transparent: true},
+		"not transparent": {transparent: false},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			l := envoy.BuildCIDRCatchAllListener(15003, nil, tt.transparent)
+
+			names := make([]string, 0, len(l.ListenerFilters))
+			for _, f := range l.ListenerFilters {
+				names = append(names, f.Name)
+			}
+
+			require.Contains(t, names, "envoy.filters.listener.tls_inspector")
+			assert.Equal(t, "1s", l.ListenerFiltersTimeout)
+			assert.True(t, l.ContinueOnListenerFiltersTimeout)
+		})
+	}
+}
+
 func TestBuildCatchAllUDPListener_Transparent(t *testing.T) {
 	t.Parallel()
 

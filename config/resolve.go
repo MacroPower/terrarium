@@ -661,11 +661,14 @@ func (c *Config) ResolvePorts(ctx context.Context) []int {
 
 		// Explicit ports from FQDN and open-port rules contribute.
 		// FQDN rules without toPorts (catch-all) are handled by
-		// [Config.ResolveCatchAllFQDNRules] and don't need Envoy
-		// listeners. Skip ports that are exclusively non-TCP (e.g.
-		// UDP-only), since Envoy only handles TCP
-		// listeners. Open-port ranges bypass Envoy via direct
-		// iptables ACCEPT; they don't need REDIRECT listeners.
+		// [Config.ResolveCatchAllFQDNRules]. They do not need a
+		// per-port listener, because the listener on
+		// [CIDRCatchAllPort] forwards their TCP.
+		//
+		// Skip ports that are exclusively non-TCP, such as UDP-only
+		// ports, because the per-port listeners take only TCP.
+		// Open-port ranges bypass Envoy via direct iptables ACCEPT,
+		// so they do not need REDIRECT listeners.
 		for _, pr := range rules[ri].ToPorts {
 			for _, p := range pr.Ports {
 				proto := normalizeProtocol(p.Protocol)
@@ -1707,8 +1710,11 @@ func isCatchAllFQDNRule(rule EgressRule) bool {
 
 // ResolveCatchAllFQDNRules returns the FQDN rules that
 // need all-port ipset-based enforcement (no toPorts or wildcard port 0
-// without L7). Each rule gets its own ipset pair. Returns nil when
-// egress is unrestricted, blocked, or has no catch-all FQDN rules.
+// without L7). Each rule gets its own ipset pair. The TCP field of
+// each rule reports whether the firewall also redirects the TCP of
+// the rule to the Envoy listener on [CIDRCatchAllPort]. Returns nil
+// when egress is unrestricted, blocked, or has no catch-all FQDN
+// rules.
 func (c *Config) ResolveCatchAllFQDNRules() []CatchAllFQDNRule {
 	if c.IsEgressUnrestricted() {
 		return nil
@@ -1728,11 +1734,52 @@ func (c *Config) ResolveCatchAllFQDNRules() []CatchAllFQDNRule {
 			continue
 		}
 
-		result = append(result, CatchAllFQDNRule{RuleIndex: ruleIdx, EgressIndex: ri})
+		result = append(result, CatchAllFQDNRule{
+			RuleIndex:   ruleIdx,
+			EgressIndex: ri,
+			TCP:         catchAllFQDNRuleAllowsTCP(rules[ri]),
+		})
 		ruleIdx++
 	}
 
 	return result
+}
+
+// catchAllFQDNRuleAllowsTCP reports whether a catch-all FQDN rule
+// allows TCP on every port to its domains. See [isCatchAllFQDNRule]
+// for the rules that it takes. A rule without toPorts allows TCP on
+// every port. So does a toPorts entry without serverNames that has no
+// ports or that has port 0 with a protocol other than UDP.
+//
+// A toPorts entry with serverNames allows only TLS connections with a
+// listed server name. The listener on [CIDRCatchAllPort] does not
+// check the server name, so such an entry does not count.
+//
+// Among the ports of an entry, only port 0 counts. A catch-all rule
+// holds another port only in an entry after an entry without ports.
+// [Config.ResolvePorts] gives such a port a listener of its own.
+func catchAllFQDNRuleAllowsTCP(rule EgressRule) bool {
+	if len(rule.ToPorts) == 0 {
+		return true
+	}
+
+	for _, pr := range rule.ToPorts {
+		if len(pr.ServerNames) > 0 {
+			continue
+		}
+
+		if len(pr.Ports) == 0 {
+			return true
+		}
+
+		for _, p := range pr.Ports {
+			if p.Port == "0" && normalizeProtocol(p.Protocol) != ProtoUDP {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 // ruleHasICMPs reports whether an egress rule has icmps. Under Cilium

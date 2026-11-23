@@ -3025,7 +3025,7 @@ func TestResolveCatchAllFQDNRules(t *testing.T) {
 					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
 				}),
 			},
-			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0}},
+			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0, TCP: true}},
 		},
 		"wildcard port 0": {
 			cfg: &config.Config{
@@ -3034,7 +3034,126 @@ func TestResolveCatchAllFQDNRules(t *testing.T) {
 					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0"}}}},
 				}),
 			},
+			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0, TCP: true}},
+		},
+		"wildcard port 0 with TCP": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "TCP"}}}},
+				}),
+			},
+			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0, TCP: true}},
+		},
+		"wildcard port 0 with UDP": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "UDP"}}}},
+				}),
+			},
 			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0}},
+		},
+		"wildcard port 0 with UDP and with TCP": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{
+						{Port: "0", Protocol: "UDP"},
+						{Port: "0", Protocol: "TCP"},
+					}}},
+				}),
+			},
+			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0, TCP: true}},
+		},
+		"wildcard port 0 with serverNames": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{{
+						Ports:       []config.Port{{Port: "0"}},
+						ServerNames: []string{"allowed.example.com"},
+					}},
+				}),
+			},
+			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0}},
+		},
+		"wildcard port 0 with TCP and serverNames": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{{
+						Ports:       []config.Port{{Port: "0", Protocol: "TCP"}},
+						ServerNames: []string{"allowed.example.com"},
+					}},
+				}),
+			},
+			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0}},
+		},
+		"serverNames without ports": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{{ServerNames: []string{"allowed.example.com"}}},
+				}),
+			},
+			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0}},
+		},
+		"serverNames without ports before a port": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{
+						{ServerNames: []string{"allowed.example.com"}},
+						{Ports: []config.Port{{Port: "8080"}}},
+					},
+				}),
+			},
+			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0}},
+		},
+		"serverNames beside a wildcard port 0": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{
+						{
+							Ports:       []config.Port{{Port: "0"}},
+							ServerNames: []string{"allowed.example.com"},
+						},
+						{Ports: []config.Port{{Port: "0"}}},
+					},
+				}),
+			},
+			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0, TCP: true}},
+		},
+		"serverNames beside a toPorts entry without ports": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{
+						{ServerNames: []string{"allowed.example.com"}},
+						{},
+					},
+				}),
+			},
+			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0, TCP: true}},
+		},
+		"UDP rule before a rule without toPorts": {
+			cfg: &config.Config{
+				Egress: egressRules(
+					config.EgressRule{
+						ToFQDNs: []config.FQDNSelector{{MatchName: "udp.example.com"}},
+						ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "UDP"}}}},
+					},
+					config.EgressRule{
+						ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					},
+				),
+			},
+			want: []config.CatchAllFQDNRule{
+				{RuleIndex: 0, EgressIndex: 0},
+				{RuleIndex: 1, EgressIndex: 1, TCP: true},
+			},
 		},
 		"explicit ports not catch-all": {
 			cfg: &config.Config{
@@ -3061,8 +3180,8 @@ func TestResolveCatchAllFQDNRules(t *testing.T) {
 				),
 			},
 			want: []config.CatchAllFQDNRule{
-				{RuleIndex: 0, EgressIndex: 0},
-				{RuleIndex: 1, EgressIndex: 2},
+				{RuleIndex: 0, EgressIndex: 0, TCP: true},
+				{RuleIndex: 1, EgressIndex: 2, TCP: true},
 			},
 		},
 		"ICMP rule not catch-all": {
@@ -3090,7 +3209,7 @@ func TestResolveCatchAllFQDNRules(t *testing.T) {
 					},
 				),
 			},
-			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 1}},
+			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 1, TCP: true}},
 		},
 		"unrestricted returns nil": {
 			cfg:  &config.Config{},

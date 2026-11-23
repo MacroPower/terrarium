@@ -25,6 +25,7 @@ const (
 	chainBridgePreRouting = "bridge_prerouting"
 
 	chainDenyPortNAT = "deny_port_nat"
+	chainFQDNNAT     = "fqdn_nat"
 )
 
 // ICMPv6 types of the messages that the kernel sends without a socket
@@ -668,18 +669,21 @@ func addFQDNPortRules(
 }
 
 // addNATRules creates the NAT output chain. In order, it holds the
-// deny CIDR ACCEPT, deny port ACCEPT, allow CIDR REDIRECT, per-port
-// REDIRECT, TCPForward REDIRECT, and catch-all TCP REDIRECT rules.
-// The deny CIDR chains and the deny port chain keep denied traffic
-// away from Envoy. An ACCEPT in NAT leaves the packet unchanged, and
-// the deny rules of the filter chain DROP it. The allow CIDR chains
+// deny CIDR ACCEPT, deny port ACCEPT, allow CIDR REDIRECT, catch-all
+// FQDN REDIRECT, per-port REDIRECT, TCPForward REDIRECT, and
+// catch-all TCP REDIRECT rules. The deny CIDR chains and the deny
+// port chain keep denied traffic away from Envoy. An ACCEPT in NAT
+// leaves the packet unchanged, and the deny rules of the filter chain
+// DROP it. The allow CIDR chains and the catch-all FQDN chain
 // redirect matching TCP to the CIDR catch-all listener for forwarding
 // via original_dst. The catch-all sends remaining non-policy-port
 // traffic to Envoy's blackhole listener.
 func addNATRules(
 	conn Conn, table *nftables.Table, cfg *config.Config,
 	resolvedPorts []int, cidr4, cidr6, denyCIDRs []config.ResolvedCIDR,
-	denyPorts []config.ResolvedDenyPort, uids UIDs,
+	denyPorts []config.ResolvedDenyPort,
+	catchAllFQDNRules []config.CatchAllFQDNRule, catchAllSets map[int]setRef,
+	uids UIDs,
 ) {
 	natChain := conn.AddChain(&nftables.Chain{
 		Name:     chainNATOutput,
@@ -719,7 +723,11 @@ func addNATRules(
 	// 3. Allow CIDR NAT REDIRECT (redirect TCP to CIDR catch-all).
 	addCIDRNATRedirect(conn, table, natChain, allCIDRs, uids)
 
-	// 4. Per-port FQDN REDIRECT rules.
+	// 4. Catch-all FQDN NAT REDIRECT (redirect TCP to CIDR
+	// catch-all).
+	addCatchAllFQDNNATRedirect(conn, table, natChain, catchAllFQDNRules, catchAllSets, uids)
+
+	// 5. Per-port FQDN REDIRECT rules.
 	for _, p := range resolvedPorts {
 		conn.AddRule(&nftables.Rule{
 			Table: table, Chain: natChain,
@@ -732,7 +740,7 @@ func addNATRules(
 		})
 	}
 
-	// 5. TCPForward REDIRECT rules.
+	// 6. TCPForward REDIRECT rules.
 	for _, fwd := range cfg.TCPForwards {
 		conn.AddRule(&nftables.Rule{
 			Table: table, Chain: natChain,
@@ -745,7 +753,7 @@ func addNATRules(
 		})
 	}
 
-	// 6. Catch-all TCP REDIRECT -> catch-all TCP listener.
+	// 7. Catch-all TCP REDIRECT -> catch-all TCP listener.
 	// Traffic is logged and then rejected by Envoy (not forwarded).
 	conn.AddRule(&nftables.Rule{
 		Table: table, Chain: natChain,
@@ -1133,6 +1141,89 @@ func emitCIDRTCPRules(
 	}
 }
 
+// addCatchAllFQDNNATRedirect creates the fqdn_nat chain and adds a
+// jump to it from the NAT output chain. The chain holds REDIRECT
+// rules for each catch-all FQDN rule with the TCP field set. See
+// [config.CatchAllFQDNRule] for that field. The rules send
+// TCP to the addresses in the ipset pair of the rule to the CIDR
+// catch-all listener. That listener forwards the TCP via
+// original_dst.
+//
+// This mirrors [addCatchAllFQDNRules] (filter) in the NAT context.
+// NAT fires before filter. Without the REDIRECT rules, the catch-all
+// TCP REDIRECT of the NAT output chain sends this TCP to the
+// blackhole listener.
+//
+// The chain returns TCP to an address of the host to the NAT output
+// chain before its REDIRECT rules. Those addresses include
+// 127.0.0.0/8, ::1, and the addresses of the VM or of the container.
+// The ipsets hold the addresses of DNS answers. So a DNS answer with
+// an address of the host never opens a path through Envoy to an
+// Envoy listener or to another local service.
+//
+// The function does not add a chain when no rule has TCP set. The NAT
+// rules do not log. Envoy logs the connections that it forwards.
+func addCatchAllFQDNNATRedirect(
+	conn Conn, table *nftables.Table, parentChain *nftables.Chain,
+	rules []config.CatchAllFQDNRule, sets map[int]setRef, uids UIDs,
+) {
+	if !slices.ContainsFunc(rules, func(r config.CatchAllFQDNRule) bool { return r.TCP }) {
+		return
+	}
+
+	chain := conn.AddChain(&nftables.Chain{
+		Name:  chainFQDNNAT,
+		Table: table,
+	})
+
+	conn.AddRule(&nftables.Rule{
+		Table: table, Chain: chain,
+		Exprs: flatExprs(
+			matchLocalDst(),
+			verdictExprs(expr.VerdictReturn),
+		),
+	})
+
+	redirect := redirectToPort(port16(config.CIDRCatchAllPort))
+
+	for _, rule := range rules {
+		if !rule.TCP {
+			continue
+		}
+
+		ref := sets[rule.RuleIndex]
+
+		// Set lookup (v4), any TCP port.
+		conn.AddRule(&nftables.Rule{
+			Table: table, Chain: chain,
+			Exprs: flatExprs(
+				matchNFProto(unix.NFPROTO_IPV4),
+				matchFilteredTraffic(uids),
+				matchL4Proto(unix.IPPROTO_TCP),
+				setLookupDst(ref.set4),
+				redirect,
+			),
+		})
+
+		// Set lookup (v6), any TCP port.
+		conn.AddRule(&nftables.Rule{
+			Table: table, Chain: chain,
+			Exprs: flatExprs(
+				matchNFProto(unix.NFPROTO_IPV6),
+				matchFilteredTraffic(uids),
+				matchL4Proto(unix.IPPROTO_TCP),
+				setLookupDst(ref.set6),
+				redirect,
+			),
+		})
+	}
+
+	conn.AddRule(&nftables.Rule{
+		Table: table, Chain: parentChain,
+		Exprs: verdictExprs(expr.VerdictJump, chainFQDNNAT),
+	})
+}
+
 // addMangleOutputChain creates a route-type output chain at mangle
 // priority that marks all terrarium-UID UDP packets (except port 53)
 // with the TPROXY fwmark. The route chain type triggers a re-route
@@ -1222,9 +1313,21 @@ func addMangleOutputChain(conn Conn, table *nftables.Table, uids UIDs) {
 // with the bridge when one packet holds the whole datagram. TPROXY
 // sends forwarded IPv6 DNS to the port that the sender chose, so the
 // kernel finds the DNS proxy without the assigned socket.
+//
+// In VM mode the chain accepts TCP from another interface to each
+// port of originalDstPorts without a mark, before any other rule.
+// Each of those ports belongs to a transparent listener of Envoy that
+// forwards every connection to its original destination without a
+// policy check, such as the listener on [config.CIDRCatchAllPort].
+// The kernel forwards that TCP to another host, so the FORWARD chain
+// evaluates it as other forwarded TCP. The INPUT chain
+// ([addInputChain]) drops that TCP to an address of the VM. Local TCP
+// reaches such a listener through a REDIRECT of the NAT output chain.
+// That TCP arrives on the loopback interface, so these rules do not
+// match it.
 func addManglePreRoutingChain(
 	conn Conn, table *nftables.Table,
-	udpPort uint16,
+	udpPort uint16, originalDstPorts []uint16,
 	denyCIDR4, denyCIDR6 []config.ResolvedCIDR,
 	uids UIDs,
 ) {
@@ -1246,6 +1349,26 @@ func addManglePreRoutingChain(
 	// packets; genuinely forwarded container traffic never passes
 	// through OUTPUT and therefore has no guard mark.
 	if uids.VMMode {
+		// Accept TCP from another interface to the port of a
+		// listener that forwards to the original destination, and
+		// leave it without a mark. The socket transparent rule
+		// below finds that listener on its port of every address.
+		// A mark from that rule sends the TCP to Envoy. Envoy then
+		// forwards the TCP to the address that the sender chose,
+		// without a policy check.
+		for _, port := range originalDstPorts {
+			conn.AddRule(&nftables.Rule{
+				Table: table, Chain: chain,
+				Exprs: flatExprs(
+					notMatchMark(guardMark),
+					matchNotIIFName("lo"),
+					matchL4Proto(unix.IPPROTO_TCP),
+					matchDstPort(port),
+					verdictExprs(expr.VerdictAccept),
+				),
+			})
+		}
+
 		// Re-mark established TPROXY packets so policy routing
 		// (table 100) delivers them locally to Envoy. Without
 		// this, established packets arrive with fwmark=0, route
@@ -1259,8 +1382,9 @@ func addManglePreRoutingChain(
 		// first packet of forwarded IPv6 DNS when the DNS proxy
 		// listens, before the rules for port 53 further down the
 		// chain see it. The transparent listeners of Envoy listen
-		// on their ports of every address, so this rule also marks
-		// forwarded TCP to one of those ports.
+		// on their ports of every address. So this rule also marks
+		// forwarded TCP to one of those ports, except the ports of
+		// originalDstPorts.
 		conn.AddRule(&nftables.Rule{
 			Table: table, Chain: chain,
 			Exprs: flatExprs(
@@ -1750,9 +1874,12 @@ func icmpProtos(family string) (byte, byte) {
 // traffic matching the FQDN ipset on any port and protocol. These rules
 // enforce catch-all FQDN rules (toFQDNs without toPorts) at the IP
 // level, matching how Cilium's datapath handles portless FQDN selectors.
-// For TCP, traffic is also captured by the catch-all NAT REDIRECT for
-// access logging via Envoy, but the ACCEPT here is the security decision.
-// The emitter logs the first packet of each new flow that a set lookup
+// The NAT output chain rewrites the destination of local TCP before
+// the filter chain sees it, so these rules never match that TCP.
+// [addCatchAllFQDNNATRedirect] sends the TCP of each rule with the
+// TCP field set to Envoy for forwarding. The NAT output chain sends
+// the TCP of each other rule to the per-port listeners or to the
+// blackhole listener. The emitter logs the first packet of each new flow that a set lookup
 // accepts, with the egress index of the rule.
 func addCatchAllFQDNRules(
 	conn Conn,
@@ -2256,7 +2383,30 @@ func addForwardChain(conn Conn, table *nftables.Table, terrariumChain *nftables.
 //     Envoy or of the DNS proxy.
 //   - Packets without [tproxyMark]. They are inbound traffic for the
 //     VM, which the host firewall filters.
-func addInputChain(conn Conn, table *nftables.Table, terrariumChain *nftables.Chain) {
+//
+// Before the jump, the chain drops TCP to each port of
+// originalDstPorts when the NAT output chain did not redirect it.
+// Each of those ports belongs to a transparent listener of Envoy that
+// forwards every connection to its original destination, such as the
+// listener on [config.CIDRCatchAllPort]. The listener listens on its
+// port of every address of the VM. So for TCP to an address of the
+// VM on that port, the original destination is the listener itself.
+// Envoy then connects to itself again for each connection that it
+// forwards.
+//
+// The REDIRECT of the NAT output chain rewrites the destination of
+// each connection that such a listener serves. Conntrack records the
+// rewrite. Other TCP to the port of the listener reaches the INPUT
+// hook only when its destination is an address of the VM. That TCP
+// includes the TCP of a container or of another host to an address
+// of the VM. It also includes the TCP that Envoy forwards to such an
+// address. The mangle PREROUTING chain leaves forwarded TCP to the
+// port without a mark, so the FORWARD chain evaluates forwarded TCP
+// to another host.
+func addInputChain(
+	conn Conn, table *nftables.Table, terrariumChain *nftables.Chain,
+	originalDstPorts []uint16,
+) {
 	policy := nftables.ChainPolicyAccept
 	chain := conn.AddChain(&nftables.Chain{
 		Name:     chainInput,
@@ -2266,6 +2416,18 @@ func addInputChain(conn Conn, table *nftables.Table, terrariumChain *nftables.Ch
 		Priority: nftables.ChainPriorityFilter,
 		Policy:   &policy,
 	})
+
+	for _, port := range originalDstPorts {
+		conn.AddRule(&nftables.Rule{
+			Table: table, Chain: chain,
+			Exprs: flatExprs(
+				matchL4Proto(unix.IPPROTO_TCP),
+				matchDstPort(port),
+				notMatchCtStatusDstNAT(),
+				verdictExprs(expr.VerdictDrop),
+			),
+		})
+	}
 
 	conn.AddRule(&nftables.Rule{
 		Table: table, Chain: chain,

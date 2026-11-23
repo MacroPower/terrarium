@@ -1244,10 +1244,11 @@ func TestApplyRules_DenyICMPWithCIDR(t *testing.T) {
 
 // natSendsTCPToEnvoy reports whether a rule of a NAT base chain sends
 // TCP to an Envoy listener. Such a rule is a REDIRECT or a DNAT that
-// does not match port 53, or a jump to a per-rule CIDR chain.
+// does not match port 53, a jump to a per-rule CIDR chain, or a jump
+// to the fqdn_nat chain.
 func natSendsTCPToEnvoy(r *nftables.Rule) bool {
 	if verdict, chain := ruleVerdict(r); verdict == expr.VerdictJump {
-		return strings.HasPrefix(chain, "cidr_nat_")
+		return strings.HasPrefix(chain, "cidr_nat_") || chain == "fqdn_nat"
 	}
 
 	return (ruleHasRedir(r) || ruleHasNAT(r)) && !ruleHasDstPort(r, 53)
@@ -1347,6 +1348,11 @@ func TestApplyRules_DenyPortOnly_SkipsNAT(t *testing.T) {
 		},
 		"port of a CIDR rule": {
 			egress: []config.EgressRule{{ToCIDR: []string{"0.0.0.0/0"}}},
+			deny:   []config.Port{{Port: "443", Protocol: "TCP"}},
+			want:   []string{"443"},
+		},
+		"port of an FQDN rule without toPorts": {
+			egress: []config.EgressRule{{ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}}}},
 			deny:   []config.Port{{Port: "443", Protocol: "TCP"}},
 			want:   []string{"443"},
 		},
@@ -3050,6 +3056,294 @@ func TestApplyRules_DenyCIDR_SkipsNAT(t *testing.T) {
 	}
 }
 
+// ruleRedirPort returns the port of the REDIRECT of a rule, and false
+// for a rule without a REDIRECT.
+func ruleRedirPort(r *nftables.Rule) (int, bool) {
+	for _, e := range r.Exprs {
+		redir, ok := e.(*expr.Redir)
+		if !ok {
+			continue
+		}
+
+		for _, e := range r.Exprs {
+			imm, ok := e.(*expr.Immediate)
+			if ok && imm.Register == redir.RegisterProtoMin && len(imm.Data) == 2 {
+				return int(binaryutil.BigEndian.Uint16(imm.Data)), true
+			}
+		}
+	}
+
+	return 0, false
+}
+
+// ruleLookupSet returns the name of the set that a rule looks up, or
+// the empty string for a rule without a set lookup.
+func ruleLookupSet(r *nftables.Rule) string {
+	for _, e := range r.Exprs {
+		if l, ok := e.(*expr.Lookup); ok {
+			return l.SetName
+		}
+	}
+
+	return ""
+}
+
+func TestApplyRules_CatchAllFQDN_NATRedirect(t *testing.T) {
+	t.Parallel()
+
+	const chainName = "fqdn_nat"
+
+	fqdn := func(name string, ports ...config.Port) config.EgressRule {
+		rule := config.EgressRule{ToFQDNs: []config.FQDNSelector{{MatchName: name}}}
+		if len(ports) > 0 {
+			rule.ToPorts = []config.PortRule{{Ports: ports}}
+		}
+
+		return rule
+	}
+
+	sets0 := []string{"terrarium_fqdnca4_0", "terrarium_fqdnca6_0"}
+
+	tests := map[string]struct {
+		egress []config.EgressRule
+		deny   []config.EgressDenyRule
+		// want holds the set of each REDIRECT rule that the fqdn_nat
+		// chain must hold, in rule order. It is nil for a policy that
+		// must not create the chain.
+		want []string
+		// jumps holds the target of each jump of nat_output, in rule
+		// order.
+		jumps []string
+	}{
+		"rule without toPorts": {
+			egress: []config.EgressRule{fqdn("example.com")},
+			want:   sets0,
+			jumps:  []string{chainName},
+		},
+		"toPorts entry without ports": {
+			egress: []config.EgressRule{{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{{}},
+			}},
+			want:  sets0,
+			jumps: []string{chainName},
+		},
+		"wildcard port": {
+			egress: []config.EgressRule{fqdn("example.com", config.Port{Port: "0"})},
+			want:   sets0,
+			jumps:  []string{chainName},
+		},
+		"wildcard TCP port": {
+			egress: []config.EgressRule{fqdn("example.com", config.Port{Port: "0", Protocol: "TCP"})},
+			want:   sets0,
+			jumps:  []string{chainName},
+		},
+		"wildcard UDP port": {
+			egress: []config.EgressRule{fqdn("example.com", config.Port{Port: "0", Protocol: "UDP"})},
+		},
+		"wildcard UDP port before a rule without toPorts": {
+			egress: []config.EgressRule{
+				fqdn("udp.example.com", config.Port{Port: "0", Protocol: "UDP"}),
+				fqdn("example.com"),
+			},
+			want:  []string{"terrarium_fqdnca4_1", "terrarium_fqdnca6_1"},
+			jumps: []string{chainName},
+		},
+		// The CIDR catch-all listener does not check the server name,
+		// so an entry with serverNames does not get a REDIRECT.
+		"wildcard port with serverNames": {
+			egress: []config.EgressRule{{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{{
+					Ports:       []config.Port{{Port: "0"}},
+					ServerNames: []string{"allowed.example.com"},
+				}},
+			}},
+		},
+		"serverNames without ports": {
+			egress: []config.EgressRule{{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{{ServerNames: []string{"allowed.example.com"}}},
+			}},
+		},
+		"serverNames without ports before a port": {
+			egress: []config.EgressRule{{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{
+					{ServerNames: []string{"allowed.example.com"}},
+					{Ports: []config.Port{{Port: "8080"}}},
+				},
+			}},
+		},
+		"serverNames beside a wildcard port": {
+			egress: []config.EgressRule{{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{
+					{
+						Ports:       []config.Port{{Port: "0"}},
+						ServerNames: []string{"allowed.example.com"},
+					},
+					{Ports: []config.Port{{Port: "0"}}},
+				},
+			}},
+			want:  sets0,
+			jumps: []string{chainName},
+		},
+		"two rules without toPorts": {
+			egress: []config.EgressRule{fqdn("a.example.com"), fqdn("b.example.com")},
+			want: []string{
+				"terrarium_fqdnca4_0", "terrarium_fqdnca6_0",
+				"terrarium_fqdnca4_1", "terrarium_fqdnca6_1",
+			},
+			jumps: []string{chainName},
+		},
+		"beside deny rules, a CIDR rule, and a rule with a port": {
+			egress: []config.EgressRule{
+				{ToCIDR: []string{"10.0.0.0/8"}},
+				fqdn("api.example.com", config.Port{Port: "443", Protocol: "TCP"}),
+				fqdn("example.com"),
+			},
+			deny: []config.EgressDenyRule{
+				{ToCIDR: []string{"192.0.2.0/24"}},
+				{ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "23", Protocol: "TCP"}}}}},
+			},
+			want:  sets0,
+			jumps: []string{"deny_cidr_nat_0", "deny_port_nat", "cidr_nat_0", chainName},
+		},
+		"beside a rule that opens every port": {
+			egress: []config.EgressRule{
+				fqdn("example.com"),
+				{ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0"}}}}},
+			},
+			want:  sets0,
+			jumps: []string{chainName},
+		},
+		"rule with a port": {
+			egress: []config.EgressRule{fqdn("example.com", config.Port{Port: "443", Protocol: "TCP"})},
+		},
+		"ICMP rule": {
+			egress: []config.EgressRule{{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ICMPs:   []config.ICMPRule{{Fields: []config.ICMPField{{Family: "IPv4", Type: "8"}}}},
+			}},
+		},
+	}
+
+	modes := map[string]firewall.UIDs{
+		"container": testUIDs,
+		"VM":        testVMUIDs,
+	}
+
+	for name, tc := range tests {
+		for modeName, uids := range modes {
+			t.Run(name+"/"+modeName, func(t *testing.T) {
+				t.Parallel()
+
+				cfg := &config.Config{Egress: &tc.egress}
+				if tc.deny != nil {
+					cfg.EgressDeny = &tc.deny
+				}
+
+				rec := &ruleRecorder{}
+
+				err := firewall.ApplyRules(t.Context(), rec, cfg, uids)
+				require.NoError(t, err)
+
+				// nat_output jumps to fqdn_nat after its other jumps
+				// and before its REDIRECT rules for TCP. Only the
+				// REDIRECT rules for DNS precede the jumps.
+				var (
+					jumps        []string
+					lastJump     = -1
+					firstToEnvoy = -1
+				)
+
+				for i, r := range rec.rulesForChain("nat_output") {
+					if verdict, target := ruleVerdict(r); verdict == expr.VerdictJump {
+						jumps = append(jumps, target)
+						lastJump = i
+					}
+
+					if firstToEnvoy == -1 && ruleHasRedir(r) && !ruleHasDstPort(r, 53) {
+						firstToEnvoy = i
+					}
+				}
+
+				assert.Equal(t, tc.jumps, jumps, "jumps of nat_output")
+				require.NotEqual(t, -1, firstToEnvoy, "nat_output must hold a REDIRECT for TCP")
+				assert.Less(t, lastJump, firstToEnvoy,
+					"the jumps of nat_output must precede its REDIRECT rules for TCP")
+
+				if tc.want == nil {
+					assert.NotContains(t, rec.chainNames(), chainName)
+
+					return
+				}
+
+				require.Contains(t, rec.chainNames(), chainName)
+
+				rules := rec.rulesForChain(chainName)
+
+				// The chain opens with "fib daddr type local return".
+				// So a DNS answer with an address of the host does not
+				// open a path through Envoy to a local service.
+				const returns = 1
+
+				require.Len(t, rules, returns+len(tc.want))
+				assert.Equal(t, []expr.Any{
+					&expr.Fib{Register: 1, FlagDADDR: true, ResultADDRTYPE: true},
+					&expr.Cmp{
+						Op:       expr.CmpOpEq,
+						Register: 1,
+						Data:     binaryutil.NativeEndian.PutUint32(unix.RTN_LOCAL),
+					},
+					&expr.Verdict{Kind: expr.VerdictReturn},
+				}, rules[0].Exprs, "%s: rule 0 must RETURN TCP to an address of the host", chainName)
+
+				// Each rule has one REDIRECT for its IPv4 set and one
+				// for its IPv6 set.
+				var got []string
+
+				for i, r := range rules[returns:] {
+					port, ok := ruleRedirPort(r)
+					require.True(t, ok, "%s: rule %d must REDIRECT", chainName, returns+i)
+					assert.Equal(t, config.CIDRCatchAllPort, port,
+						"%s: rule %d must REDIRECT to the CIDR catch-all listener", chainName, returns+i)
+					assert.True(t, ruleMatchesL4Proto(r, unix.IPPROTO_TCP),
+						"%s: rule %d must match TCP", chainName, returns+i)
+					assert.Empty(t, ruleDstPorts(r),
+						"%s: rule %d must match every port", chainName, returns+i)
+					assert.False(t, ruleHasLog(r), "%s: rule %d must not log", chainName, returns+i)
+
+					nfProto := byte(unix.NFPROTO_IPV4)
+					if i%2 == 1 {
+						nfProto = unix.NFPROTO_IPV6
+					}
+
+					assert.True(t, ruleMatchesNFProto(r, nfProto),
+						"%s: rule %d must match address family %d", chainName, returns+i, nfProto)
+
+					if uids.VMMode {
+						assert.False(t, ruleHasMetaKey(r, expr.MetaKeySKUID),
+							"%s: rule %d must match every UID", chainName, returns+i)
+					} else {
+						assert.True(t, ruleMatchesUID(r, uids.Terrarium),
+							"%s: rule %d must match the Terrarium UID", chainName, returns+i)
+					}
+
+					got = append(got, ruleLookupSet(r))
+				}
+
+				assert.Equal(t, tc.want, got, "sets of the REDIRECT rules of %s", chainName)
+
+				for _, set := range tc.want {
+					assert.Contains(t, rec.setNames(), set)
+				}
+			})
+		}
+	}
+}
+
 func TestApplyRules_VMMode_NATPreRouting_DenyCIDR(t *testing.T) {
 	t.Parallel()
 
@@ -3317,7 +3611,19 @@ func TestApplyRules_VMMode_InputChain(t *testing.T) {
 		uids   firewall.UIDs
 		want   bool
 	}{
-		"VM filtered":        {egress: filtered(), uids: testVMUIDs, want: true},
+		"VM filtered": {egress: filtered(), uids: testVMUIDs, want: true},
+		"VM CIDR rule": {
+			egress: egressRules(config.EgressRule{ToCIDR: []string{"10.0.0.0/8"}}),
+			uids:   testVMUIDs,
+			want:   true,
+		},
+		"VM FQDN rule without toPorts": {
+			egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+			}),
+			uids: testVMUIDs,
+			want: true,
+		},
 		"VM unrestricted":    {uids: testVMUIDs},
 		"VM blocked":         {egress: egressRules(config.EgressRule{}), uids: testVMUIDs},
 		"container filtered": {egress: filtered(), uids: testUIDs},
@@ -3355,10 +3661,48 @@ func TestApplyRules_VMMode_InputChain(t *testing.T) {
 			require.NotNil(t, chain.Policy)
 			assert.Equal(t, nftables.ChainPolicyAccept, *chain.Policy)
 
-			// The only rule sends the forwarded UDP that TPROXY
+			// The first rule drops TCP to the port of the CIDR
+			// catch-all listener that the NAT output chain did not
+			// redirect. That listener forwards each connection to
+			// its original destination, and it listens on its port
+			// of every address. Without the rule, TCP to an address
+			// of the VM on that port makes Envoy connect to itself
+			// again and again.
+			wantDrop := []expr.Any{
+				// meta l4proto tcp
+				&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_TCP}},
+				// th dport 15003
+				&expr.Payload{
+					DestRegister: 1,
+					Base:         expr.PayloadBaseTransportHeader,
+					Offset:       2,
+					Len:          2,
+				},
+				&expr.Cmp{
+					Op:       expr.CmpOpEq,
+					Register: 1,
+					Data:     binaryutil.BigEndian.PutUint16(config.CIDRCatchAllPort),
+				},
+				// ct status & dnat == 0
+				&expr.Ct{Key: expr.CtKeySTATUS, Register: 1},
+				&expr.Bitwise{
+					SourceRegister: 1,
+					DestRegister:   1,
+					Len:            4,
+					Mask:           binaryutil.NativeEndian.PutUint32(0x20),
+					Xor:            make([]byte, 4),
+				},
+				&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.NativeEndian.PutUint32(0)},
+				// drop
+				&expr.Verdict{Kind: expr.VerdictDrop},
+			}
+
+			// The second rule sends the forwarded UDP that TPROXY
 			// delivers to Envoy through the policy chain.
 			rules := rec.rulesForChain("input")
-			require.Len(t, rules, 1)
+			require.Len(t, rules, 2)
+			assert.Equal(t, wantDrop, rules[0].Exprs)
 
 			lo := make([]byte, 16)
 			copy(lo, "lo")
@@ -3391,7 +3735,7 @@ func TestApplyRules_VMMode_InputChain(t *testing.T) {
 				// jump terrarium_output
 				&expr.Verdict{Kind: expr.VerdictJump, Chain: "terrarium_output"},
 			}
-			assert.Equal(t, want, rules[0].Exprs)
+			assert.Equal(t, want, rules[1].Exprs)
 		})
 	}
 }
@@ -3413,22 +3757,32 @@ func TestApplyRules_VMMode_MangleForwarded(t *testing.T) {
 	require.NoError(t, err)
 
 	rules := rec.rulesForChain("mangle_prerouting")
-	require.NotEmpty(t, rules)
+	require.Greater(t, len(rules), 4)
 
-	// First rule should re-mark established TPROXY packets via
+	// The first rule accepts forwarded TCP to the port of the CIDR
+	// catch-all listener without a mark.
+	// [TestApplyRules_VMMode_MangleOriginalDstPort] checks its
+	// expressions.
+	v0, _ := ruleVerdict(rules[0])
+	assert.Equal(t, expr.VerdictAccept, v0,
+		"first mangle_prerouting rule should accept")
+	assert.True(t, ruleHasDstPort(rules[0], config.CIDRCatchAllPort),
+		"first mangle_prerouting rule should match the port of the CIDR catch-all listener")
+	assert.False(t, ruleWritesMark(rules[0]),
+		"first mangle_prerouting rule should not set a mark")
+
+	// The second rule re-marks established TPROXY packets via
 	// socket transparent match.
-	assert.True(t, ruleHasSocketTransparent(rules[0]),
-		"first mangle_prerouting rule should match socket transparent")
-	assert.True(t, ruleHasMark(rules[0]),
-		"first mangle_prerouting rule should set tproxy mark")
+	assert.True(t, ruleHasSocketTransparent(rules[1]),
+		"second mangle_prerouting rule should match socket transparent")
+	assert.True(t, ruleWritesMark(rules[1]),
+		"second mangle_prerouting rule should set tproxy mark")
 
-	// The second and third rules accept established and related
+	// The third and fourth rules accept established and related
 	// forwarded traffic, so that TPROXY does not intercept replies.
 	// [TestApplyRules_VMMode_MangleEstablishedAccept] checks their
 	// expressions.
-	require.Greater(t, len(rules), 3)
-
-	for _, r := range rules[1:3] {
+	for _, r := range rules[2:4] {
 		v, _ := ruleVerdict(r)
 		assert.Equal(t, expr.VerdictAccept, v,
 			"mangle_prerouting rule should accept established/related")
@@ -3440,7 +3794,7 @@ func TestApplyRules_VMMode_MangleForwarded(t *testing.T) {
 	// by TPROXY dispatch rules.
 	var hasMark, hasTProxy bool
 
-	for _, r := range rules[3:] {
+	for _, r := range rules[4:] {
 		if ruleHasMark(r) && !ruleHasTProxy(r) {
 			hasMark = true
 		}
@@ -3545,11 +3899,13 @@ func TestApplyRules_VMMode_MangleEstablishedAccept(t *testing.T) {
 				accept,
 			)
 
-			// The accept rules come after the socket transparent
-			// rule and before the first marking rule.
-			require.Greater(t, len(rules), 3)
-			assert.Equal(t, wantNotUDP, rules[1].Exprs)
-			assert.Equal(t, wantReply, rules[2].Exprs)
+			// The accept rules come right after the socket
+			// transparent rule and before the first marking rule.
+			st := slices.IndexFunc(rules, ruleHasSocketTransparent)
+			require.NotEqual(t, -1, st, "mangle_prerouting should hold a socket transparent rule")
+			require.Greater(t, len(rules), st+3)
+			assert.Equal(t, wantNotUDP, rules[st+1].Exprs)
+			assert.Equal(t, wantReply, rules[st+2].Exprs)
 
 			// Each rule of the chain that matches the conntrack
 			// state and accepts is one of those two rules. Another
@@ -3560,8 +3916,135 @@ func TestApplyRules_VMMode_MangleEstablishedAccept(t *testing.T) {
 					continue
 				}
 
-				assert.Contains(t, []int{1, 2}, i,
+				assert.Contains(t, []int{st + 1, st + 2}, i,
 					"rule %d accepts by conntrack state", i)
+			}
+		})
+	}
+}
+
+// TestApplyRules_VMMode_MangleOriginalDstPort checks the rule of the
+// mangle PREROUTING chain that accepts forwarded TCP to the port of
+// the CIDR catch-all listener without a mark. That listener forwards
+// each connection to its original destination. The rule comes before
+// the socket transparent rule. Without it, the socket transparent
+// rule marks forwarded TCP to that port of any address, and Envoy
+// forwards the TCP past the FORWARD chain.
+func TestApplyRules_VMMode_MangleOriginalDstPort(t *testing.T) {
+	t.Parallel()
+
+	lo := make([]byte, 16)
+	copy(lo, "lo")
+
+	want := []expr.Any{
+		// meta mark & 0x2 == 0
+		&expr.Meta{Key: expr.MetaKeyMARK, Register: 1},
+		&expr.Bitwise{
+			SourceRegister: 1,
+			DestRegister:   1,
+			Len:            4,
+			Mask:           binaryutil.NativeEndian.PutUint32(0x2),
+			Xor:            make([]byte, 4),
+		},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.NativeEndian.PutUint32(0)},
+		// iifname != "lo"
+		&expr.Meta{Key: expr.MetaKeyIIFNAME, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: lo},
+		// meta l4proto tcp
+		&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_TCP}},
+		// th dport 15003
+		&expr.Payload{
+			DestRegister: 1,
+			Base:         expr.PayloadBaseTransportHeader,
+			Offset:       2,
+			Len:          2,
+		},
+		&expr.Cmp{
+			Op:       expr.CmpOpEq,
+			Register: 1,
+			Data:     binaryutil.BigEndian.PutUint16(config.CIDRCatchAllPort),
+		},
+		// accept
+		&expr.Verdict{Kind: expr.VerdictAccept},
+	}
+
+	tcs := map[string]struct {
+		egress *[]config.EgressRule
+		uids   firewall.UIDs
+		// want reports whether the chain must hold the rule.
+		want bool
+	}{
+		"VM CIDR rule": {
+			egress: egressRules(config.EgressRule{ToCIDR: []string{"10.0.0.0/8"}}),
+			uids:   testVMUIDs,
+			want:   true,
+		},
+		"VM FQDN rule without toPorts": {
+			egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+			}),
+			uids: testVMUIDs,
+			want: true,
+		},
+		"VM FQDN rule with a port": {
+			egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "443"}}}},
+			}),
+			uids: testVMUIDs,
+			want: true,
+		},
+		// The unrestricted policy has no CIDR catch-all listener.
+		"VM unrestricted": {
+			uids: testVMUIDs,
+		},
+		// The container mode has no forwarded traffic.
+		"container CIDR rule": {
+			egress: egressRules(config.EgressRule{ToCIDR: []string{"10.0.0.0/8"}}),
+			uids:   testUIDs,
+		},
+		"container FQDN rule without toPorts": {
+			egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+			}),
+			uids: testUIDs,
+		},
+	}
+
+	for name, tc := range tcs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			rec := &ruleRecorder{}
+			cfg := &config.Config{Egress: tc.egress}
+
+			err := firewall.ApplyRules(t.Context(), rec, cfg, tc.uids)
+			require.NoError(t, err)
+
+			rules := rec.rulesForChain("mangle_prerouting")
+			require.NotEmpty(t, rules)
+
+			if !tc.want {
+				for i, r := range rules {
+					assert.False(t, ruleHasDstPort(r, config.CIDRCatchAllPort),
+						"rule %d should not match the port of the CIDR catch-all listener", i)
+				}
+
+				return
+			}
+
+			// The rule is the first rule of the chain, so no rule
+			// marks the TCP before it.
+			require.Greater(t, len(rules), 1)
+			assert.Equal(t, want, rules[0].Exprs)
+			assert.True(t, ruleHasSocketTransparent(rules[1]),
+				"the socket transparent rule should come right after the rule")
+
+			// No other rule matches the port.
+			for i, r := range rules[1:] {
+				assert.False(t, ruleHasDstPort(r, config.CIDRCatchAllPort),
+					"rule %d should not match the port of the CIDR catch-all listener", i+1)
 			}
 		})
 	}
@@ -3664,11 +4147,12 @@ func TestApplyRules_VMMode_IPv6TPROXY(t *testing.T) {
 	rules := rec.rulesForChain("mangle_prerouting")
 	require.NotEmpty(t, rules)
 
-	// Count marking rules (have mark set but no TPROXY).
+	// Count marking rules (have mark set but no TPROXY). Other rules
+	// of the chain read the mark and do not set it.
 	var markRules []*nftables.Rule
 
 	for _, r := range rules {
-		if ruleHasMark(r) && !ruleHasTProxy(r) {
+		if ruleWritesMark(r) && !ruleHasTProxy(r) {
 			markRules = append(markRules, r)
 		}
 	}

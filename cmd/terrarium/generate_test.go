@@ -8,6 +8,7 @@ import (
 	"log"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -1550,6 +1551,175 @@ func TestGenerateEnvoyFromConfig(t *testing.T) {
 			for _, s := range tt.notWant {
 				assert.NotContains(t, conf, s)
 			}
+		})
+	}
+}
+
+func TestGenerateEnvoyFromConfigCIDRCatchAllListener(t *testing.T) {
+	t.Parallel()
+
+	fqdn := func(ports ...config.Port) config.EgressRule {
+		rule := config.EgressRule{ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}}}
+		if len(ports) > 0 {
+			rule.ToPorts = []config.PortRule{{Ports: ports}}
+		}
+
+		return rule
+	}
+
+	tests := map[string]struct {
+		cfg  *config.Config
+		want bool
+	}{
+		"FQDN rule without toPorts": {
+			cfg:  &config.Config{Egress: egressRules(fqdn())},
+			want: true,
+		},
+		"FQDN rule with a toPorts entry without ports": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{{}},
+			})},
+			want: true,
+		},
+		"FQDN rule with a wildcard port": {
+			cfg:  &config.Config{Egress: egressRules(fqdn(config.Port{Port: "0"}))},
+			want: true,
+		},
+		"FQDN rule with a wildcard TCP port": {
+			cfg:  &config.Config{Egress: egressRules(fqdn(config.Port{Port: "0", Protocol: "TCP"}))},
+			want: true,
+		},
+		"FQDN rule with a wildcard UDP port": {
+			cfg: &config.Config{Egress: egressRules(fqdn(config.Port{Port: "0", Protocol: "UDP"}))},
+		},
+		// The listener does not check the server name, so a
+		// serverNames entry does not get it.
+		"FQDN rule with a wildcard port and serverNames": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{{
+					Ports:       []config.Port{{Port: "0"}},
+					ServerNames: []string{"allowed.example.com"},
+				}},
+			})},
+		},
+		"FQDN rule with serverNames and without ports": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{{ServerNames: []string{"allowed.example.com"}}},
+			})},
+		},
+		"FQDN rule with serverNames beside a wildcard port": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{
+					{
+						Ports:       []config.Port{{Port: "0"}},
+						ServerNames: []string{"allowed.example.com"},
+					},
+					{Ports: []config.Port{{Port: "0"}}},
+				},
+			})},
+			want: true,
+		},
+		"FQDN rule with a port": {
+			cfg: &config.Config{Egress: egressRules(fqdn(config.Port{Port: "443", Protocol: "TCP"}))},
+		},
+		"FQDN rule with a port beside an FQDN rule without toPorts": {
+			cfg: &config.Config{Egress: egressRules(
+				fqdn(config.Port{Port: "443", Protocol: "TCP"}),
+				fqdn(),
+			)},
+			want: true,
+		},
+		"ICMP rule with toFQDNs": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ICMPs:   []config.ICMPRule{{Fields: []config.ICMPField{{Family: "IPv4", Type: "8"}}}},
+			})},
+		},
+		"CIDR rule": {
+			cfg:  &config.Config{Egress: egressRules(config.EgressRule{ToCIDR: []string{"10.0.0.0/8"}})},
+			want: true,
+		},
+		"unrestricted": {
+			cfg: &config.Config{},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			conf, err := GenerateEnvoyFromConfig(t.Context(), tt.cfg, "", "", false)
+			require.NoError(t, err)
+
+			// Only the CIDR catch-all listener binds this port. The
+			// original_dst cluster serves that listener and the
+			// catch-all TCP listener of an unrestricted policy.
+			listener := "name: cidr_catch_all"
+			port := "port_value: " + strconv.Itoa(config.CIDRCatchAllPort)
+			cluster := "name: original_dst"
+
+			// Only the CIDR catch-all listener stops the wait of its
+			// listener filters, so that a server can send first.
+			timeout := "listener_filters_timeout: 1s"
+			proceed := "continue_on_listener_filters_timeout: true"
+
+			if !tt.want {
+				assert.NotContains(t, conf, listener)
+				assert.NotContains(t, conf, port)
+				assert.NotContains(t, conf, timeout)
+				assert.NotContains(t, conf, proceed)
+
+				return
+			}
+
+			assert.Contains(t, conf, listener)
+			assert.Contains(t, conf, port)
+			assert.Contains(t, conf, cluster)
+			assert.Contains(t, conf, timeout)
+			assert.Contains(t, conf, proceed)
+		})
+	}
+}
+
+// TestGenerateEnvoyFromConfigCIDRCatchAllLoads checks that the envoy
+// on PATH loads the bootstrap of a policy with the CIDR catch-all
+// listener. No proxy bootstrap holds that listener, so
+// [TestProxyCoverageBootstraps] does not load its fields.
+func TestGenerateEnvoyFromConfigCIDRCatchAllLoads(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.Config{Egress: egressRules(
+		config.EgressRule{ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}}},
+		config.EgressRule{ToCIDR: []string{"10.0.0.0/8"}},
+	)}
+
+	tests := map[string]struct {
+		vmMode bool
+	}{
+		"container mode": {vmMode: false},
+		"VM mode":        {vmMode: true},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			requireEnvoy(t)
+
+			conf, err := GenerateEnvoyFromConfig(t.Context(), cfg, "", "", tt.vmMode)
+			require.NoError(t, err)
+			require.Contains(t, conf, "name: cidr_catch_all")
+
+			path := filepath.Join(t.TempDir(), "envoy.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(conf), 0o600))
+
+			out, err := exec.CommandContext(t.Context(), envoyCommand,
+				"--mode", "validate", "--disable-hot-restart", "-c", path,
+			).CombinedOutput()
+			require.NoError(t, err, string(out))
 		})
 	}
 }

@@ -782,6 +782,14 @@ type CatchAllFQDNRule struct {
 	RuleIndex int
 	// EgressIndex is the index of the rule in the egress list.
 	EgressIndex int
+	// TCP reports whether the rule allows TCP on every port without
+	// a serverNames restriction. It is true for a rule without
+	// toPorts. It is also true when a toPorts entry without
+	// serverNames has no ports or has port 0 with a protocol other
+	// than UDP. The firewall redirects the TCP of a rule with TCP set
+	// to the Envoy listener on [CIDRCatchAllPort]. That listener
+	// forwards the TCP and does not check the server name.
+	TCP bool
 }
 
 // LoggingConfig controls per-service logging behavior.
