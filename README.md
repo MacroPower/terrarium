@@ -2541,7 +2541,8 @@ Workloads also cannot open the pseudoterminal of another session, because
 [Terminals](#terminals) describes what the workload finds there. In that mount
 namespace, workloads also cannot remove, replace, or change the mode or the
 owner of the device nodes that they write, such as `/dev/null`.
-[Device nodes](#device-nodes) gives the reason.
+[Device nodes](#device-nodes) gives the reason. The same holds for the socket
+paths of journald and uuidd, which [Socket paths](#socket-paths) describes.
 
 `terrarium jail` has these requirements:
 
@@ -2683,11 +2684,6 @@ The mounts have these limits:
   `/dev/ptmx` allocates a new pseudoterminal. A rule that grants `w` on either
   path lets the workload change the mode and the owner of the node of the host
   through such a descriptor.
-- **Other sockets.** `abstractions/base` also grants `w` on `/dev/log`, on the
-  sockets of journald in `/run/systemd/journal`, and on the request socket
-  `/run/uuidd/request` of uuidd. Those paths are not device nodes, and
-  `terrarium jail` does not mount on them. A root workload can remove or replace
-  them.
 - **eCryptfs files.** `abstractions/base` also grants writes on the files that
   the user of the workload owns in the `.Private` directories of eCryptfs under
   `/root` and `/home`. For a root workload, root owns those files.
@@ -2859,6 +2855,74 @@ requirements behaves as follows:
   systemd, D-Bus, and the Nix daemon. `terrarium jail` refuses to start a
   workload on that kernel. Its error names `network_v9/af_unix`, which is the
   AppArmor feature that the kernel does not have.
+
+#### Socket paths
+
+Workloads cannot remove or replace the socket paths of journald and uuidd, and
+they cannot bind a socket of their own on those paths. `terrarium jail` makes a
+read-only mount point of each path in the following table that exists, in the
+mount namespace of the workload. The workload sees these mounts in its mount
+table, such as in the output of `findmnt`.
+
+| Path                                                                               | Mount of `terrarium jail` on the path               | Error of a removal or a rename |
+| ---------------------------------------------------------------------------------- | --------------------------------------------------- | ------------------------------ |
+| `/run/systemd/journal` and `/run/uuidd`, and the same directories under `/var/run` | The directory of the path, with each mount under it | `EROFS` for each entry         |
+| `/dev/log`                                                                         | The file of the path                                | `EBUSY`                        |
+
+A file rule that grants `w` on a socket path lets a process send to the socket.
+It also lets the process remove the path and create it again, and a bind of a
+socket creates its path. `abstractions/base` grants `w` on the socket paths of
+journald and uuidd that [Unix sockets](#unix-sockets) lists. With the rules
+alone, a root workload removes `/run/systemd/journal/socket` and binds a socket
+of its own on that path. Each unconfined process that then starts to log, such
+as `sudo` or `sshd`, sends its messages to the workload. The journal does not
+receive them.
+
+The kernel refuses to remove, rename, or create an entry of a directory through
+a read-only mount. It also refuses to change the mode or the owner of an entry.
+A connect or a send to a socket does not write the file system. So the workload
+still writes its logs and asks uuidd for UUIDs. The mount shows the directory
+of the host, so the workload also finds a socket that a service creates again
+while the workload runs.
+
+`/dev` holds other mounts and files that a profile can let a workload write. So
+`terrarium jail` mounts only the file on `/dev/log` on itself, as it does for
+the [device nodes](#device-nodes). On a host that runs systemd, that file is a
+symbolic link to `/run/systemd/journal/dev-log`, and the mount holds the link.
+On other hosts, the syslog daemon binds its socket on the path. The kernel does
+not remove or rename a mount point. A change of the owner of the link or of the
+mode of the socket fails with `EROFS`.
+
+`abstractions/base` grants the same `w` on the paths under `/var/run`. AppArmor
+matches a rule against the path of a file without its symbolic links. So
+`terrarium jail` mounts on a directory under `/var/run` only when no symbolic
+link leads to the directory. On a host that links `/var/run` to `/run`, the
+mounts under `/run` cover both paths.
+
+The mounts have these limits:
+
+- **Other sockets.** A rule that grants `w` on another socket path also lets
+  the workload remove or replace that path.
+- **Paths that do not exist.** `terrarium jail` does not mount on a path that
+  does not exist when the workload starts. A root workload can create a
+  `/dev/log` that does not exist. It then receives the messages that unconfined
+  processes send to that path. The workload cannot create one of the
+  directories, because no rule grants `w` on a directory. When the host creates
+  one of the directories while the workload runs, the workload can remove or
+  replace the sockets in it.
+- **Removal by the host.** The kernel detaches the mount on `/dev/log` when a
+  process outside the workload removes that path. A syslog daemon that binds
+  its socket on `/dev/log` removes the path and binds it again at each start.
+  The workload can then replace the path. The mounts on the directories stay
+  in place when a service creates its socket again.
+- **Chroot.** `terrarium jail` mounts on the paths that its root directory
+  holds. A workload that leaves a chroot can remove or replace the socket
+  paths outside it.
+- **Inherited descriptors.** `terrarium jail` does not open inherited
+  descriptors again for these paths. A descriptor that the caller opened with
+  `O_PATH` can name a socket path or the `/dev/log` link. Through such an
+  inherited descriptor, the workload can change the mode and the owner of that
+  file.
 
 #### Link-layer sockets
 

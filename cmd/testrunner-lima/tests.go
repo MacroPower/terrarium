@@ -381,6 +381,45 @@ func restoreDeviceNodes(ctx context.Context, d *driver) error {
 	return nil
 }
 
+// journalDir is the directory in which systemd keeps the sockets of
+// journald.
+const journalDir = "/run/systemd/journal"
+
+// syslogLink is the path that syslog(3) sends to. In the VM, systemd
+// keeps a symbolic link to the dev-log socket of journald there.
+const syslogLink = "/dev/log"
+
+// socketPathsRestoreScript puts the syslog link and the sockets of
+// journald back on their paths. It creates the link again when the
+// path does not hold it. The script stops journald and its socket
+// units when [journalDir] does not hold one of the sockets. It then
+// starts them again, and systemd binds new sockets.
+const socketPathsRestoreScript = `set -eu
+if [ "$(readlink ` + syslogLink + ` || true)" != ` + journalDir + `/dev-log ]; then
+	rm -f ` + syslogLink + `
+	ln -s ` + journalDir + `/dev-log ` + syslogLink + `
+fi
+for socket in socket dev-log stdout; do
+	if [ ! -S ` + journalDir + `/$socket ]; then
+		systemctl stop systemd-journald.socket systemd-journald-dev-log.socket systemd-journald.service
+		systemctl start systemd-journald.socket systemd-journald-dev-log.socket systemd-journald.service
+		break
+	fi
+done`
+
+// restoreSocketPaths creates again each socket path that a workload of
+// vm-jail-socket-paths took out of its place. It changes the VM only
+// when `terrarium jail` did not keep a path in place, and the case
+// fails then.
+func restoreSocketPaths(ctx context.Context, d *driver) error {
+	_, err := d.shell(ctx, "sudo", "sh", "-c", socketPathsRestoreScript)
+	if err != nil {
+		return fmt.Errorf("restoring the socket paths: %w", err)
+	}
+
+	return nil
+}
+
 // consoleInput is the line that the vm-jail-console case sends to the
 // terminal of its session as input.
 const consoleInput = "terrarium-console-input"
@@ -3017,6 +3056,93 @@ wait "$child"`
 			out, err = d.shell(ctx, "sudo", "terrarium", "jail", "--", "stat", "-c", ptmxFormat, "/dev/ptmx")
 			require.NoError(t, err, "jail-device-nodes: reading /dev/ptmx under the jail: %s", out)
 			require.Equal(t, host, out, "jail-device-nodes: mode, owner, group, and device number of /dev/ptmx")
+		},
+	},
+	{
+		// The profile grants `w` on the syslog path and on the
+		// sockets of journald through abstractions/base, so that a
+		// workload can write its logs. The same rule lets a root
+		// workload remove a socket path and bind a socket of its own
+		// on it. That socket then receives the log messages of the
+		// unconfined processes of the VM. So `terrarium jail` binds
+		// the directory of the journal and the syslog path on
+		// themselves, and it makes the binds read-only.
+		name:     "vm-jail-socket-paths",
+		config:   ``,
+		teardown: restoreSocketPaths,
+		verify: func(ctx context.Context, t *testing.T, d *driver) {
+			t.Helper()
+
+			sockets := []string{journalDir + "/socket", journalDir + "/dev-log", journalDir + "/stdout"}
+
+			// The kernel checks the read-only flag of the mount before
+			// AppArmor checks the removal. So each removal of an entry
+			// of the journal directory fails with EROFS, whatever the
+			// profile decides.
+			for _, socket := range sockets {
+				out, err := d.shell(ctx, "sudo", "terrarium", "jail", "--", "rm", socket)
+				require.Error(t, err, "jail-socket-paths: expected the removal of %s to fail: %s", socket, out)
+				require.Contains(t, out, "cannot remove '"+socket+"': Read-only file system",
+					"jail-socket-paths: removal of %s under the jail", socket)
+			}
+
+			// A rename takes a socket out of its path as a removal
+			// does. The kernel refuses the rename on the read-only
+			// mount before AppArmor checks it.
+			out, err := d.shell(ctx, "sudo", "terrarium", "jail", "--", "mv", sockets[0], sockets[1])
+			require.Error(t, err, "jail-socket-paths: expected the rename of %s to fail: %s", sockets[0], out)
+			require.Contains(t, out, "Read-only file system",
+				"jail-socket-paths: rename of %s over %s under the jail", sockets[0], sockets[1])
+
+			// The commands give the socket the mode and the owner
+			// that it has. So the socket stays as it was when the
+			// mount allows them.
+			out, err = d.shell(ctx, "sudo", "terrarium", "jail", "--",
+				"chmod", "--reference="+sockets[0], sockets[0])
+			require.Error(t, err, "jail-socket-paths: expected the chmod of %s to fail: %s", sockets[0], out)
+			require.Contains(t, out, "changing permissions of '"+sockets[0]+"': Read-only file system",
+				"jail-socket-paths: chmod of %s under the jail", sockets[0])
+
+			out, err = d.shell(ctx, "sudo", "terrarium", "jail", "--",
+				"chown", "--reference="+sockets[0], sockets[0])
+			require.Error(t, err, "jail-socket-paths: expected the chown of %s to fail: %s", sockets[0], out)
+			require.Contains(t, out, "changing ownership of '"+sockets[0]+"': Read-only file system",
+				"jail-socket-paths: chown of %s under the jail", sockets[0])
+
+			// The syslog path is a mount point for the workload, and
+			// the kernel does not remove a mount point.
+			out, err = d.shell(ctx, "sudo", "terrarium", "jail", "--", "rm", syslogLink)
+			require.Error(t, err, "jail-socket-paths: expected the removal of %s to fail: %s", syslogLink, out)
+			require.Contains(t, out, "cannot remove '"+syslogLink+"': Device or resource busy",
+				"jail-socket-paths: removal of %s under the jail", syslogLink)
+
+			// Each line of the mounts file holds the mount point in
+			// its fifth field and the options of the mount in its
+			// sixth field. The script counts the read-only mounts on
+			// the two paths.
+			out, err = d.shell(ctx, "sudo", "terrarium", "jail", "--", "grep", "-cE",
+				"^[0-9]+ [0-9]+ [0-9:]+ [^ ]+ ("+journalDir+"|"+syslogLink+") ro[, ]", "/proc/self/mountinfo")
+			require.NoError(t, err, "jail-socket-paths: reading the mounts under the jail: %s", out)
+			require.Equal(t, "2", out, "jail-socket-paths: read-only mounts on the socket paths under the jail")
+
+			// The workload still writes its logs. The logger command
+			// sends to the syslog path, and it exits nonzero with
+			// --socket-errors=on when the send fails.
+			out, err = d.shell(ctx, "sudo", "terrarium", "jail", "--",
+				"logger", "--socket-errors=on", "-t", "terrarium-jail", "socket paths")
+			require.NoError(t, err, "jail-socket-paths: syslog message under the jail: %s", out)
+
+			// The script prints the type of each socket path and the
+			// target of the syslog link as the VM has them after the
+			// workloads.
+			out, err = d.shell(ctx, append([]string{"stat", "-c", "%F"}, sockets...)...)
+			require.NoError(t, err, "jail-socket-paths: reading the sockets of the VM: %s", out)
+			require.Equal(t, slices.Repeat([]string{"socket"}, len(sockets)), strings.Split(out, "\n"),
+				"jail-socket-paths: the sockets of the VM after the workloads")
+
+			out, err = d.shell(ctx, "readlink", syslogLink)
+			require.NoError(t, err, "jail-socket-paths: reading %s of the VM: %s", syslogLink, out)
+			require.Equal(t, sockets[1], out, "jail-socket-paths: the syslog link of the VM after the workloads")
 		},
 	},
 	{

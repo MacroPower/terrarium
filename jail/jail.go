@@ -97,18 +97,25 @@ type config struct {
 	// calling thread.
 	protect func(procRoot string) error
 
+	// Called after protect to keep the workload from removing or
+	// changing the socket paths of the host services that it sends to.
+	// Tests override it, because production mounts in the mount
+	// namespace of the calling thread.
+	protectSockets func() error
+
 	procRoot     string
 	apparmorRoot string
 }
 
 func defaultConfig() *config {
 	return &config{
-		procRoot:     "/proc",
-		apparmorRoot: "/sys/kernel/security/apparmor",
-		write:        unix.Write,
-		execve:       unix.Exec,
-		isolate:      isolateTerminals,
-		protect:      protectDevices,
+		procRoot:       "/proc",
+		apparmorRoot:   "/sys/kernel/security/apparmor",
+		write:          unix.Write,
+		execve:         unix.Exec,
+		isolate:        isolateTerminals,
+		protect:        protectDevices,
+		protectSockets: protectSockets,
 	}
 }
 
@@ -122,8 +129,12 @@ func defaultConfig() *config {
 //     workload writes, so that the workload cannot remove, replace, or
 //     change the node. It opens each inherited descriptor of the null,
 //     zero, and full devices again through the new mounts.
-//  4. It arms a deferred profile transition on the thread.
-//  5. It calls execve.
+//  4. It makes a read-only mount point of the syslog socket path and
+//     of each directory that holds a socket of journald or of uuidd.
+//     The workload then cannot remove, replace, or change those socket
+//     paths.
+//  5. It arms a deferred profile transition on the thread.
+//  6. It calls execve.
 //
 // The caller must hold [runtime.LockOSThread] before calling Exec, and
 // it needs CAP_SYS_ADMIN to create the mount namespace.
@@ -178,6 +189,11 @@ func exec(cfg *config, opts Options, argv []string) error {
 	err = cfg.protect(cfg.procRoot)
 	if err != nil {
 		return fmt.Errorf("protecting device nodes: %w", err)
+	}
+
+	err = cfg.protectSockets()
+	if err != nil {
+		return fmt.Errorf("protecting socket paths: %w", err)
 	}
 
 	err = changeOnExec(cfg, opts.Profile)

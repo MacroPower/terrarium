@@ -534,14 +534,23 @@ func TestExecPreflight(t *testing.T) {
 			return nil
 		})
 
+		f.cfg.SetProtectSockets(func() error {
+			calls = append(calls, "protect sockets")
+
+			return nil
+		})
+
 		err := jail.InternalExec(f.cfg, jail.Options{Profile: "terrarium.workload"}, []string{f.binPath})
 		require.ErrorIs(t, err, unix.ENOEXEC)
 
 		// The workload must not run before the mount namespace hides
 		// the terminals, and the profile denies the mount afterward.
-		// The device nodes become mount points in that mount
-		// namespace, so their protection follows the isolation.
-		assert.Equal(t, []string{"isolate " + f.procRoot, "protect " + f.procRoot, "arm", "execve"}, calls)
+		// The device nodes and the socket paths become mount points
+		// in that mount namespace, so their protection follows the
+		// isolation.
+		assert.Equal(t,
+			[]string{"isolate " + f.procRoot, "protect " + f.procRoot, "protect sockets", "arm", "execve"},
+			calls)
 	})
 
 	t.Run("isolation-error-stops-before-arming", func(t *testing.T) {
@@ -556,10 +565,16 @@ func TestExecPreflight(t *testing.T) {
 
 		f.cfg.SetIsolate(func(string) error { return errIsolate })
 
-		protected := false
+		protected, protectedSockets := false, false
 
 		f.cfg.SetProtect(func(string) error {
 			protected = true
+
+			return nil
+		})
+
+		f.cfg.SetProtectSockets(func() error {
+			protectedSockets = true
 
 			return nil
 		})
@@ -569,6 +584,8 @@ func TestExecPreflight(t *testing.T) {
 		require.ErrorIs(t, err, errIsolate)
 		require.ErrorContains(t, err, "isolating terminals")
 		assert.False(t, protected, "the device nodes must not get mounts outside the mount namespace of the workload")
+		assert.False(t, protectedSockets,
+			"the socket paths must not get mounts outside the mount namespace of the workload")
 		assert.Empty(t, f.execPayload, "the transition must not be armed without the isolation")
 		assert.Equal(t, 0, f.execveCalls, "execve must not run without the isolation")
 	})
@@ -585,10 +602,39 @@ func TestExecPreflight(t *testing.T) {
 
 		f.cfg.SetProtect(func(string) error { return errProtect })
 
+		protectedSockets := false
+
+		f.cfg.SetProtectSockets(func() error {
+			protectedSockets = true
+
+			return nil
+		})
+
 		err := jail.InternalExec(f.cfg, jail.Options{Profile: "terrarium.workload"}, []string{f.binPath})
 
 		require.ErrorIs(t, err, errProtect)
 		require.ErrorContains(t, err, "protecting device nodes")
+		assert.False(t, protectedSockets, "the socket paths must not get mounts after an error")
+		assert.Empty(t, f.execPayload, "the transition must not be armed without the protection")
+		assert.Equal(t, 0, f.execveCalls, "execve must not run without the protection")
+	})
+
+	t.Run("socket-protection-error-stops-before-arming", func(t *testing.T) {
+		t.Parallel()
+
+		f := newFixture(t, fixtureOpts{
+			currentLabel: "unconfined\n",
+			profileNames: []string{"terrarium.workload"},
+		})
+
+		errProtect := errors.New("protect sockets")
+
+		f.cfg.SetProtectSockets(func() error { return errProtect })
+
+		err := jail.InternalExec(f.cfg, jail.Options{Profile: "terrarium.workload"}, []string{f.binPath})
+
+		require.ErrorIs(t, err, errProtect)
+		require.ErrorContains(t, err, "protecting socket paths")
 		assert.Empty(t, f.execPayload, "the transition must not be armed without the protection")
 		assert.Equal(t, 0, f.execveCalls, "execve must not run without the protection")
 	})
@@ -646,6 +692,12 @@ func TestExecPreflight(t *testing.T) {
 			protected := false
 
 			f.cfg.SetProtect(func(string) error {
+				protected = true
+
+				return nil
+			})
+
+			f.cfg.SetProtectSockets(func() error {
 				protected = true
 
 				return nil
@@ -874,6 +926,17 @@ func TestDefaultConfigProtectsDevices(t *testing.T) {
 	assert.Equal(t,
 		reflect.ValueOf(jail.ProtectDevices).Pointer(),
 		reflect.ValueOf(jail.DefaultProtect()).Pointer())
+}
+
+// TestDefaultConfigProtectsSockets verifies that [jail.Exec] calls
+// [jail.ProtectSockets], which the fixtures of the other tests
+// replace.
+func TestDefaultConfigProtectsSockets(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t,
+		reflect.ValueOf(jail.ProtectSockets).Pointer(),
+		reflect.ValueOf(jail.DefaultProtectSockets()).Pointer())
 }
 
 // TestSentinelErrorsDistinct verifies each exported sentinel is a

@@ -196,15 +196,85 @@
 //     new pseudoterminal. A profile that grants a write on either path
 //     lets the workload change the mode and the owner of the node
 //     through such a descriptor.
-//   - abstractions/base also grants a write on /dev/log, on the
-//     sockets of journald in /run/systemd/journal, and on the request
-//     socket /run/uuidd/request of uuidd. Those paths are not device
-//     nodes, and Exec does not bind them. So a root workload can
-//     remove or replace them.
 //   - abstractions/base also grants writes on the files that the user
 //     of the workload owns in the .Private directories of eCryptfs
 //     under /root and /home. Exec does not bind them, so a root
 //     workload can remove or replace the files that root owns there.
+//
+// # Socket paths
+//
+// [Exec] keeps the workload from removing, replacing, or changing the
+// socket paths of the host services that it sends to. A file rule that
+// lets a workload send to a socket path also lets the workload remove
+// the path and create it again. A bind of a socket creates its path.
+// The workload profile grants that write through abstractions/base on
+// these paths:
+//
+//   - /dev/log, the path that syslog(3) sends to.
+//   - The dev-log, socket, and stdout sockets of journald in
+//     /run/systemd/journal.
+//   - The request socket of uuidd, /run/uuidd/request.
+//
+// So a root workload can remove the socket of journald and bind a
+// socket of its own on the path. The workload then receives the log
+// messages of each unconfined process that starts to log afterward,
+// and the journal does not receive them. A file rule cannot grant the
+// send without the removal, so Exec uses the mount namespace of the
+// workload instead of a rule.
+//
+// In that mount namespace, Exec binds the directories
+// /run/systemd/journal and /run/uuidd on themselves, with each mount
+// under them, and it makes the binds read-only. The kernel refuses to
+// remove, rename, or create an entry of a directory through a
+// read-only mount. It also refuses to change the mode or the owner of
+// an entry. Each such call fails with EROFS. A connect or a send to a
+// socket does not write the file system, so the workload still reaches
+// each service. The bind shows the directory of the host. So the
+// workload also finds a socket that a service creates again after
+// Exec.
+//
+// A working directory in one of these directories stays on the mount
+// that the bind covers. So Exec enters such a working directory again
+// by its path, and a path relative to it then leads through the bind.
+//
+// The abstraction grants the same writes under /var/run. AppArmor
+// matches a rule against the path of a file without its symbolic
+// links. So Exec binds the same directories under /var/run only when
+// no symbolic link leads to them. On a host that links /var/run to
+// /run, the binds under /run cover both paths.
+//
+// The directory /dev holds other mounts and files that a profile can
+// let a workload write. So Exec binds only the file on /dev/log on
+// itself, as it does for the device nodes. On a host that runs
+// systemd, that file is a symbolic link to the dev-log socket of
+// journald. Exec binds the link and not its target. The kernel does
+// not remove or rename a path that is a mount point in the mount
+// namespace of the caller. The call fails with EBUSY. The bind is
+// read-only, so the workload cannot change the owner of the link or
+// the mode of a socket on the path.
+//
+// The binds have these limits:
+//
+//   - Exec binds only these paths. A profile that grants a write on
+//     another socket path lets the workload remove or replace that
+//     path.
+//   - Exec leaves each path that does not exist. A root workload can
+//     create a /dev/log that does not exist, and it then receives the
+//     messages that unconfined processes send to that path. It cannot
+//     create one of the directories, because no rule grants a write on
+//     a directory. When the host creates a directory after Exec, the
+//     workload can remove or replace the sockets in it.
+//   - The kernel detaches the bind on /dev/log when a process of
+//     another mount namespace removes that path. A syslog daemon that
+//     binds its socket on /dev/log removes the path and binds it again
+//     at each start. The workload can then replace the path.
+//   - Exec binds the paths that the root directory of the caller
+//     holds. A workload that leaves a chroot can remove or replace the
+//     socket paths outside it.
+//   - Exec does not open inherited descriptors again for these paths.
+//     Through an inherited descriptor that names a socket path or the
+//     /dev/log link, such as an O_PATH descriptor, the workload can
+//     change the mode and the owner of that file.
 //
 // Composition constraints:
 //

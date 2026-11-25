@@ -39,6 +39,9 @@ var (
 	// ProtectDevices is a test-only alias for [protectDevices].
 	ProtectDevices = protectDevices
 
+	// ProtectSockets is a test-only alias for [protectSockets].
+	ProtectSockets = protectSockets
+
 	// CopyAccess is a test-only alias for [copyAccess].
 	CopyAccess = copyAccess
 
@@ -125,14 +128,17 @@ func (m mountEntry) DevptsOptions(uids, gids []IDMapping) (string, []string, err
 // terminal isolation does nothing until the caller overrides it via
 // [Config.SetIsolate], so a test does not move its thread into a new
 // mount namespace. The protection of the device nodes does nothing
-// until the caller overrides it via [Config.SetProtect], so a test
-// does not mount in its mount namespace.
+// until the caller overrides it via [Config.SetProtect]. The
+// protection of the socket paths does nothing until the caller
+// overrides it via [Config.SetProtectSockets]. So a test does not
+// mount in its mount namespace.
 func NewConfig(procRoot, apparmorRoot string) *Config {
 	return &config{
-		procRoot:     procRoot,
-		apparmorRoot: apparmorRoot,
-		isolate:      func(string) error { return nil },
-		protect:      func(string) error { return nil },
+		procRoot:       procRoot,
+		apparmorRoot:   apparmorRoot,
+		isolate:        func(string) error { return nil },
+		protect:        func(string) error { return nil },
+		protectSockets: func() error { return nil },
 	}
 }
 
@@ -168,4 +174,16 @@ func (c *config) SetProtect(fn func(procRoot string) error) {
 // device nodes.
 func DefaultProtect() func(procRoot string) error {
 	return defaultConfig().protect
+}
+
+// SetProtectSockets overrides the function that protects the socket
+// paths on a test [Config].
+func (c *config) SetProtectSockets(fn func() error) {
+	c.protectSockets = fn
+}
+
+// DefaultProtectSockets returns the function that [Exec] calls to
+// protect the socket paths.
+func DefaultProtectSockets() func() error {
+	return defaultConfig().protectSockets
 }

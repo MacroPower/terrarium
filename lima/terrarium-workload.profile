@@ -165,11 +165,12 @@ profile terrarium.workload flags=(attach_disconnected,mediate_deleted) {
   # replace that node.
   #
   # abstractions/base also allows a write of /dev/log, of the sockets of
-  # journald in /run/systemd/journal, and of /run/uuidd/request. It
-  # also allows writes of the files that the user of the workload owns
-  # in the .Private directories of eCryptfs. `terrarium jail` does not
-  # mount on those paths, so a root workload can remove or replace
-  # them.
+  # journald in /run/systemd/journal, and of /run/uuidd/request. The
+  # Unix sockets rules describe the mounts that `terrarium jail` puts
+  # on those paths. The abstraction also allows writes of the files
+  # that the user of the workload owns in the .Private directories of
+  # eCryptfs. `terrarium jail` does not mount on those files, so a root
+  # workload can remove or replace them.
   /dev/ r,
   /dev/**/ r,
   /dev/tty r,
@@ -315,7 +316,8 @@ profile terrarium.workload flags=(attach_disconnected,mediate_deleted) {
   # denies and the omission of sys_admin keep these mounts in place.
   # They also keep the mounts in place that `terrarium jail` puts on
   # the device nodes that the workload writes, as the Devices rules
-  # describe.
+  # describe, and on the socket paths that the workload sends to, as
+  # the Unix sockets rules describe.
   deny mount,
   deny remount,
   deny umount,
@@ -412,6 +414,27 @@ profile terrarium.workload flags=(attach_disconnected,mediate_deleted) {
   # uuidd for UUIDs. abstractions/base also grants `w` on the files that
   # the user of the workload owns in the .Private directories of
   # eCryptfs.
+  #
+  # A rule that grants `w` on a socket path also lets the workload
+  # remove the path and bind a socket of its own on it. An unconfined
+  # process that then logs sends its messages to the workload, and the
+  # journal does not receive them. A file rule cannot grant the send
+  # without the removal. So `terrarium jail` binds the directories
+  # /run/systemd/journal and /run/uuidd on themselves, and it makes the
+  # binds read-only. It does the same for the same directories under
+  # /var/run when no symbolic link leads to them. The kernel does not
+  # remove, rename, or create a path in a directory on a read-only
+  # mount, and it does not change the mode or the owner of a file
+  # there. A connect or a send does not write the file system, so the
+  # workload still reaches each socket.
+  #
+  # `terrarium jail` also binds /dev/log on itself, which is a symbolic
+  # link to the dev-log socket of the journal on a host that runs
+  # systemd. The kernel does not remove or rename a mount point, and
+  # the bind is read-only. `terrarium jail` cannot mount on a /dev/log
+  # that does not exist, so a root workload can create that path. A
+  # rule that grants `w` on another socket path lets the workload
+  # remove or replace that path.
   #
   # An unnamed or abstract socket does not have a path, so unix rules
   # decide it. abstractions/base lets the workload create unix sockets,
