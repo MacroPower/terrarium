@@ -302,8 +302,8 @@ TCP. Cilium normalizes empty protocol to ANY, then rejects `ANY != TCP` with
 `protocol: TCP` passes Terrarium but fails Cilium. This is an intentional
 convenience.
 
-A port without a protocol stands for TCP in a toPorts entry of a toFQDNs rule
-with L7 HTTP rules. So the entry does not allow UDP to the port.
+A port without a protocol stands for TCP in a toPorts entry with L7 HTTP rules.
+So the entry does not allow UDP to the port.
 
 toPorts entries that carry L7 HTTP rules must have a non-empty Ports list.
 Cilium allows empty Ports, treating it as "all TCP ports" and redirecting

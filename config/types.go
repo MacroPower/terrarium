@@ -441,8 +441,8 @@ type PortRule struct {
 	Listener any `yaml:"listener,omitempty"`
 	// Rules specifies optional L7 inspection rules. HTTP rules
 	// require each port to have the protocol TCP or no protocol.
-	// With toFQDNs, a port without a protocol stands for TCP beside
-	// HTTP rules, so the entry does not allow UDP to the port.
+	// A port without a protocol stands for TCP beside HTTP rules,
+	// so the entry does not allow UDP to the port.
 	Rules *L7Rules `yaml:"rules,omitempty"`
 	// Ports lists allowed destination ports.
 	Ports []Port `yaml:"ports,omitempty"`
@@ -1112,7 +1112,8 @@ type ResolvedPortProto struct {
 // ports of the toPorts entries with serverNames. The firewall does not
 // accept the traffic of those ports directly. The listener on
 // [CIDRTLSPort] applies the serverNames, see
-// [Config.ResolveCIDRServerNameRegions].
+// [Config.ResolveCIDRServerNameRegions]. A port that a toPorts entry
+// with HTTP rules lists without a protocol is in Ports for TCP alone.
 //
 // L7Ports holds the ports on which the rule applies HTTP rules. The
 // firewall does not accept the TCP of those ports directly and does

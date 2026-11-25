@@ -3007,6 +3007,115 @@ func TestResolveCIDRRulesWithServerNames(t *testing.T) {
 	}
 }
 
+// TestResolveCIDRRulesWithHTTPRules checks the protocols of the ports
+// of a resolved CIDR whose rule has a toPorts entry with HTTP rules.
+// Such an entry allows only HTTP requests over TCP, so its port
+// without a protocol resolves to TCP alone.
+func TestResolveCIDRRulesWithHTTPRules(t *testing.T) {
+	t.Parallel()
+
+	// The subtests run in parallel, and the validation normalizes a
+	// policy in place, so each case gets an entry of its own.
+	http := func(ports ...config.Port) config.PortRule {
+		return config.PortRule{
+			Ports: ports,
+			Rules: &config.L7Rules{HTTP: []config.HTTPRule{{Method: "GET"}}},
+		}
+	}
+
+	plain := func(ports ...config.Port) config.PortRule {
+		return config.PortRule{Ports: ports}
+	}
+
+	tcp80 := config.ResolvedPortProto{Port: 80, Protocol: "TCP"}
+	udp80 := config.ResolvedPortProto{Port: 80, Protocol: "UDP"}
+
+	tests := map[string]struct {
+		l7Ports map[int]bool
+		toPorts []config.PortRule
+		want    []config.ResolvedPortProto
+	}{
+		"port without a protocol": {
+			toPorts: []config.PortRule{http(config.Port{Port: "80"})},
+			want:    []config.ResolvedPortProto{tcp80},
+			l7Ports: map[int]bool{80: true},
+		},
+		"port with TCP": {
+			toPorts: []config.PortRule{http(config.Port{Port: "80", Protocol: "TCP"})},
+			want:    []config.ResolvedPortProto{tcp80},
+			l7Ports: map[int]bool{80: true},
+		},
+		// The entry without HTTP rules allows every TCP connection
+		// to the port, so the rule does not apply HTTP rules there.
+		// No entry names UDP.
+		"beside the same port with TCP": {
+			toPorts: []config.PortRule{
+				http(config.Port{Port: "80"}),
+				plain(config.Port{Port: "80", Protocol: "TCP"}),
+			},
+			want: []config.ResolvedPortProto{tcp80},
+		},
+		"after the same port with TCP": {
+			toPorts: []config.PortRule{
+				plain(config.Port{Port: "80", Protocol: "TCP"}),
+				http(config.Port{Port: "80"}),
+			},
+			want: []config.ResolvedPortProto{tcp80},
+		},
+		// The entry without HTTP rules lists the port without a
+		// protocol, which stands for TCP and UDP there.
+		"beside the same port without a protocol": {
+			toPorts: []config.PortRule{
+				http(config.Port{Port: "80"}),
+				plain(config.Port{Port: "80"}),
+			},
+			want: []config.ResolvedPortProto{tcp80, udp80},
+		},
+		"beside the same port with UDP": {
+			toPorts: []config.PortRule{
+				http(config.Port{Port: "80"}),
+				plain(config.Port{Port: "80", Protocol: "UDP"}),
+			},
+			want:    []config.ResolvedPortProto{tcp80, udp80},
+			l7Ports: map[int]bool{80: true},
+		},
+		"beside another port without a protocol": {
+			toPorts: []config.PortRule{
+				http(config.Port{Port: "80"}),
+				plain(config.Port{Port: "8080"}),
+			},
+			want: []config.ResolvedPortProto{
+				tcp80,
+				{Port: 8080, Protocol: "TCP"},
+				{Port: 8080, Protocol: "UDP"},
+			},
+			l7Ports: map[int]bool{80: true},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToCIDR:  []string{"10.1.2.0/24", "2001:db8::/32"},
+					ToPorts: tt.toPorts,
+				}),
+			}
+			require.NoError(t, cfg.Validate(t.Context()))
+
+			v4, v6 := cfg.ResolveCIDRRules(t.Context())
+			assert.Equal(t, []config.ResolvedCIDR{{
+				CIDR: "10.1.2.0/24", Ports: tt.want, L7Ports: tt.l7Ports,
+			}}, v4)
+			assert.Equal(t, []config.ResolvedCIDR{{
+				CIDR: "2001:db8::/32", Ports: tt.want, L7Ports: tt.l7Ports,
+			}}, v6)
+		})
+	}
+}
+
 func TestResolveDenyCIDRRules(t *testing.T) {
 	t.Parallel()
 

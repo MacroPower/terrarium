@@ -1167,6 +1167,13 @@ func isBareWildcard(pattern string) bool {
 // applies the serverNames, see [Config.ResolveCIDRServerNameRegions].
 // ResolveCIDRRules skips a rule when each of its toPorts entries has
 // serverNames.
+//
+// A port that a toPorts entry with HTTP rules lists without a
+// protocol resolves to TCP alone. Such an entry allows only the HTTP
+// requests over TCP that match one of its HTTP rules, so it does not
+// allow UDP to its ports. The result holds such a port for UDP only
+// when an entry without HTTP rules and without serverNames allows
+// UDP to the port.
 func (c *Config) ResolveCIDRRules(ctx context.Context) ([]ResolvedCIDR, []ResolvedCIDR) {
 	var ipv4, ipv6 []ResolvedCIDR
 
@@ -1301,6 +1308,11 @@ func ruleHasServerNames(rule EgressRule) bool {
 // Port 0 for that protocol, beside the pairs of the other ports of
 // the list. Protocol ANY and an empty protocol resolve to one pair
 // for TCP and one pair for UDP.
+//
+// In a PortRule with HTTP rules, an empty protocol resolves to one
+// pair for TCP. Such a PortRule allows only the HTTP requests over
+// TCP that match one of its HTTP rules. Validation rejects the
+// protocols ANY and UDP beside HTTP rules.
 func resolvePortsFromPortRules(ctx context.Context, portRules []PortRule) []ResolvedPortProto {
 	if len(portRules) == 0 {
 		return nil
@@ -1315,6 +1327,8 @@ func resolvePortsFromPortRules(ctx context.Context, portRules []PortRule) []Reso
 			// Empty Ports list means all ports.
 			return nil
 		}
+
+		hasHTTP := pr.Rules != nil && len(pr.Rules.HTTP) > 0
 
 		for _, p := range pr.Ports {
 			resolved, err := ResolvePort(ctx, p.Port)
@@ -1334,8 +1348,13 @@ func resolvePortsFromPortRules(ctx context.Context, portRules []PortRule) []Reso
 			proto := normalizeProtocol(p.Protocol)
 			// Expand ANY protocol into separate TCP and UDP entries
 			// so port matching always has a concrete protocol.
+			// Beside HTTP rules, ANY stands for TCP alone.
 			protos := []string{proto}
-			if proto == ProtoAny {
+
+			switch {
+			case proto == ProtoAny && hasHTTP:
+				protos = []string{ProtoTCP}
+			case proto == ProtoAny:
 				protos = []string{ProtoTCP, ProtoUDP}
 			}
 
