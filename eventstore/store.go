@@ -570,6 +570,26 @@ func isReadOnlyDirectory(err error) bool {
 	return ok && code == sqlite3.SQLITE_READONLY_DIRECTORY
 }
 
+// isReadOnlyRecovery reports whether err is the
+// SQLITE_READONLY_RECOVERY result of SQLite. A connection gets that
+// result from a read when all of these hold:
+//
+//   - The connection can open the `-shm` file only for reads, so it
+//     cannot rebuild the index of the `-wal` file that the `-shm` file
+//     holds.
+//   - Another connection holds the `-shm` file open.
+//   - The `-shm` file does not hold a valid index, and no connection
+//     holds the lock under which a connection rebuilds it.
+//
+// The first connection to a database resets the `-shm` file and then
+// takes that lock. A read between those two steps therefore gets the
+// result, and a read after the rebuild succeeds.
+func isReadOnlyRecovery(err error) bool {
+	code, ok := resultCode(err)
+
+	return ok && code == sqlite3.SQLITE_READONLY_RECOVERY
+}
+
 // isCantOpen reports whether err is the SQLITE_CANTOPEN result of
 // SQLite or one of its extended codes. A connection gets that result
 // for a file that SQLite cannot open. It also gets that result for a

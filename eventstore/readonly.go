@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
 
 // readOnlyDSNQuery is the query string of each connection that
@@ -54,10 +55,23 @@ const firstReadQuery = `SELECT COUNT(*) FROM sqlite_master`
 
 // connectAttempts is the number of connections of [readOnlyDSNQuery]
 // that [readOnlyConnector.Connect] opens before it returns the error
-// of their first read. A [Store] that opens during an attempt changes
-// the files of the database, so the next attempt can succeed. The
-// number limits the attempts on files that do not change.
+// of their first read, when SQLite can neither open nor create the
+// `-wal` file or the `-shm` file. A [Store] that opens during an
+// attempt changes the files of the database, so the next attempt can
+// succeed. The number limits the attempts on files that do not change.
 const connectAttempts = 3
+
+// recoveryRetryInterval is the pause of [readOnlyConnector.Connect]
+// between two connections when the first read of the earlier one
+// reports an invalid `-shm` file.
+const recoveryRetryInterval = 10 * time.Millisecond
+
+// recoveryRetries is the number of pauses of [recoveryRetryInterval]
+// in one [readOnlyConnector.Connect]. The pauses add up to
+// [busyTimeout]. SQLite waits that long for a connection that rebuilds
+// the `-shm` file, so Connect waits as long for a connection that is
+// about to rebuild it.
+const recoveryRetries = int(busyTimeout / recoveryRetryInterval)
 
 var (
 	// ErrMissingSHM is the error of [OpenReadOnly] and [OpenReader],
@@ -77,6 +91,28 @@ var (
 	// when it opens the database, for example with [Open].
 	ErrMissingSHM = errors.New("eventstore: the reader cannot create the missing -shm file of the database")
 
+	// ErrInvalidSHM is the error of [OpenReadOnly] and [OpenReader],
+	// and of each query through their results that opens a connection,
+	// when all of these hold:
+	//
+	//   - The caller can open the `-shm` file of the database only for
+	//     reads, for example because another user owns the file or
+	//     because the file system is read-only.
+	//   - The `-shm` file does not hold a valid index of the `-wal`
+	//     file.
+	//   - Another connection holds the `-shm` file open, and it does
+	//     not rebuild the index within the busy timeout of a
+	//     connection.
+	//
+	// SQLite reads the frames of a `-wal` file only through that index,
+	// and only a connection that can write the `-shm` file rebuilds
+	// the index. A [Store] that opens resets the `-shm` file and
+	// rebuilds the index a moment later, and the reader waits for that
+	// step. The error therefore means that no connection rebuilt the
+	// index in that time, for example because the process of the store
+	// is suspended in the middle of its open.
+	ErrInvalidSHM = errors.New("eventstore: the reader cannot rebuild the invalid -shm file of the database")
+
 	// WalCleanupMu lets one [removeWALIfEmpty] run at a time in this
 	// process. A call removes the `-wal` file only when no other
 	// connection is open, so two calls that overlap each keep the
@@ -86,6 +122,10 @@ var (
 	// ErrDriverConn reports a connection of the SQLite driver that
 	// does not implement [sqliteConn].
 	errDriverConn = errors.New("connection lacks a driver interface")
+
+	// ErrDriverStmt reports a prepared statement of the SQLite driver
+	// that does not implement [sqliteStmt].
+	errDriverStmt = errors.New("prepared statement lacks a driver interface")
 )
 
 // OpenReadOnly opens the SQLite event store at path for reads only.
@@ -168,6 +208,25 @@ var (
 //     regular file that the caller can read, the query returns an
 //     error that wraps [ErrMissingSHM]. OpenReadOnly runs such a
 //     query, so it returns the same error.
+//
+// A caller that can open the `-shm` file only for reads cannot rebuild
+// the index of the `-wal` file that the `-shm` file holds. A [Store]
+// that opens resets the `-shm` file and rebuilds the index a moment
+// later. A query that connects between those two steps connects again
+// until the index is valid, for as long as the busy timeout of a
+// connection. After that time, the query returns an error that wraps
+// [ErrInvalidSHM]. OpenReadOnly runs such a query, so it returns the
+// same error.
+//
+// The returned [*sql.DB] keeps a connection for the next query. A
+// [Store] that opens between two queries resets the `-shm` file under
+// that connection too. A query of the [*sql.DB] that reads between
+// the two steps of the store closes the connection and runs on
+// another one. It connects again as a query that connects between
+// those steps does. A query of a [*sql.Tx] or a [*sql.Conn] runs
+// only on the connection of that value, so it returns an error that
+// wraps [database/sql/driver.ErrBadConn] instead. The [*sql.Conn]
+// closes after such an error.
 //
 // Each query that reads the database file alone uses a connection of
 // its own. That connection does not take a lock and does not create a
@@ -254,9 +313,21 @@ func newReadOnlyConnector(path string) (*readOnlyConnector, error) {
 // [driver.Connector].
 //
 // The connection has [readOnlyDSNQuery], and Connect runs
-// [firstReadQuery] on it. SQLite fails that read when it can neither
-// open nor create the `-wal` file or the `-shm` file. Connect then
-// closes the connection and checks the `-wal` file:
+// [firstReadQuery] on it. When that read succeeds, Connect returns the
+// connection as a [readOnlyConn]. When that read fails, Connect closes
+// the connection. The error of the read then selects the next step.
+//
+// SQLite fails the read with SQLITE_READONLY_RECOVERY when the `-shm`
+// file needs a rebuild that this connection cannot run, as
+// [isReadOnlyRecovery] describes. A [Store] that opens leaves the file
+// in that state for a moment. Connect therefore waits
+// [recoveryRetryInterval] and opens the next connection, up to
+// [recoveryRetries] times. After the last wait, it returns the error
+// of the read, which then wraps [ErrInvalidSHM]. A wait ends when ctx
+// ends, and Connect then returns the error of ctx and of the read.
+//
+// SQLite also fails the read when it can neither open nor create the
+// `-wal` file or the `-shm` file. Connect then checks the `-wal` file:
 //
 //   - A database whose `-wal` file is missing or empty holds every
 //     commit in its database file. Connect returns an [immutableConn],
@@ -267,16 +338,21 @@ func newReadOnlyConnector(path string) (*readOnlyConnector, error) {
 //     frame. The check finds that frame when the store opened after
 //     the read failed, and the next read then succeeds. Connect
 //     therefore opens the next connection, up to [connectAttempts]
-//     connections.
+//     connections that fail in this way.
 //
-// After the last attempt, Connect returns the error of the read. That
-// error wraps [ErrMissingSHM] when the `-shm` file is missing and the
-// `-wal` file is a regular file that the caller can read. Connect
-// returns every other error of the first read without another attempt.
+// After the last of those attempts, Connect returns the error of the
+// read. That error wraps [ErrMissingSHM] when the `-shm` file is
+// missing and the `-wal` file is a regular file that the caller can
+// read. Connect returns every other error of the first read without
+// another attempt.
 func (c *readOnlyConnector) Connect(ctx context.Context) (driver.Conn, error) {
-	var readErr error
+	var (
+		readErr    error
+		attempts   int
+		recoveries int
+	)
 
-	for range connectAttempts {
+	for attempts < connectAttempts {
 		conn, err := c.open(readOnlyDSNQuery)
 		if err != nil {
 			return nil, err
@@ -284,21 +360,41 @@ func (c *readOnlyConnector) Connect(ctx context.Context) (driver.Conn, error) {
 
 		_, readErr = conn.ExecContext(ctx, firstReadQuery, nil)
 		if readErr == nil {
-			return conn, nil
+			return readOnlyConn{sqliteConn: conn}, nil
 		}
 
-		closeErr := conn.Close()
-		if closeErr != nil || !cannotOpenWAL(readErr) {
-			return nil, errors.Join(fmt.Errorf("connecting: %w", readErr), closeErr)
+		err = conn.Close()
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("connecting: %w", readErr), err)
 		}
 
-		if c.walMissingOrEmpty() {
+		switch {
+		case isReadOnlyRecovery(readErr):
+			if recoveries == recoveryRetries {
+				return nil, fmt.Errorf("connecting: %w: %s: %w", ErrInvalidSHM, c.path+"-shm", readErr)
+			}
+
+			recoveries++
+
+			select {
+			case <-ctx.Done():
+				return nil, fmt.Errorf("connecting: %w: %w", ctx.Err(), readErr)
+			case <-time.After(recoveryRetryInterval):
+			}
+
+		case !cannotOpenWAL(readErr):
+			return nil, fmt.Errorf("connecting: %w", readErr)
+
+		case c.walMissingOrEmpty():
 			conn, err = c.open(immutableDSNQuery)
 			if err != nil {
 				return nil, err
 			}
 
 			return immutableConn{sqliteConn: conn}, nil
+
+		default:
+			attempts++
 		}
 	}
 
@@ -412,7 +508,7 @@ func (c *readOnlyConnector) Close() error {
 // sqliteConn holds the interfaces of a connection of the SQLite
 // driver that the sql package calls.
 //
-// See [immutableConn] for an implementation.
+// See [immutableConn] and [readOnlyConn] for implementations.
 type sqliteConn interface {
 	driver.Conn
 	driver.ConnBeginTx
@@ -420,6 +516,116 @@ type sqliteConn interface {
 	driver.ExecerContext
 	driver.QueryerContext
 	driver.Pinger
+	driver.SessionResetter
+	driver.Validator
+}
+
+// sqliteStmt holds the interfaces of a prepared statement of the
+// SQLite driver that the sql package calls.
+//
+// See [readOnlyStmt] for an implementation.
+type sqliteStmt interface {
+	driver.Stmt
+	driver.StmtExecContext
+	driver.StmtQueryContext
+}
+
+// readOnlyConn is a connection of [readOnlyDSNQuery] whose first read
+// succeeded. [readOnlyConnector.Connect] returns it, and the sql
+// package keeps it for later queries.
+//
+// A connection opens the `-shm` file only for reads when the caller
+// cannot write that file. When no other connection holds the file
+// open, the connection reads the `-wal` file without the index in the
+// `-shm` file. It locks the `-shm` file only during a read, and it
+// does not take the lock that marks the file as open. A [Store] that
+// opens later therefore does not find another connection to the
+// database. It resets the `-shm` file and rebuilds the index a moment
+// later. A read of the connection between those two steps fails with
+// SQLITE_READONLY_RECOVERY, as [isReadOnlyRecovery] describes, and the
+// connection cannot rebuild the index.
+//
+// A statement of a readOnlyConn that fails in this way returns an
+// error that wraps [driver.ErrBadConn] and the error of SQLite. The
+// read of the statement fails before it reads a row, and a connection
+// of [readOnlyDSNQuery] cannot change the database file. The sql
+// package closes the connection and runs the statement again on
+// another connection. After two such attempts, it runs the statement
+// on a new connection, whose [readOnlyConnector.Connect] waits for the
+// rebuild.
+//
+// The sql package runs a statement of a [*sql.Tx] or a [*sql.Conn]
+// only on the connection of that value. It returns the error of such a
+// statement, and it closes the [*sql.Conn].
+type readOnlyConn struct {
+	sqliteConn
+}
+
+// ExecContext runs one query string. It implements
+// [driver.ExecerContext].
+func (c readOnlyConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	res, err := c.sqliteConn.ExecContext(ctx, query, args)
+
+	return res, badConnOnRecovery(err)
+}
+
+// QueryContext runs one query string and returns its rows. It
+// implements [driver.QueryerContext].
+func (c readOnlyConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	rows, err := c.sqliteConn.QueryContext(ctx, query, args)
+
+	return rows, badConnOnRecovery(err)
+}
+
+// PrepareContext prepares one statement, which it returns as a
+// [readOnlyStmt]. It implements [driver.ConnPrepareContext].
+func (c readOnlyConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
+	stmt, err := c.sqliteConn.PrepareContext(ctx, query)
+	if err != nil {
+		return nil, badConnOnRecovery(err)
+	}
+
+	ss, ok := stmt.(sqliteStmt)
+	if !ok {
+		return nil, errors.Join(fmt.Errorf("%w: %T", errDriverStmt, stmt), stmt.Close())
+	}
+
+	return readOnlyStmt{sqliteStmt: ss}, nil
+}
+
+// readOnlyStmt is a prepared statement of a [readOnlyConn]. Its runs
+// fail as the statements of a readOnlyConn do. The sql package then
+// prepares the statement again on another connection.
+type readOnlyStmt struct {
+	sqliteStmt
+}
+
+// ExecContext runs the statement. It implements
+// [driver.StmtExecContext].
+func (s readOnlyStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	res, err := s.sqliteStmt.ExecContext(ctx, args)
+
+	return res, badConnOnRecovery(err)
+}
+
+// QueryContext runs the statement and returns its rows. It implements
+// [driver.StmtQueryContext].
+func (s readOnlyStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	rows, err := s.sqliteStmt.QueryContext(ctx, args)
+
+	return rows, badConnOnRecovery(err)
+}
+
+// badConnOnRecovery returns err. When err is SQLITE_READONLY_RECOVERY,
+// as [isReadOnlyRecovery] describes, the result also wraps
+// [driver.ErrBadConn], so the sql package runs the statement again on
+// another connection.
+func badConnOnRecovery(err error) error {
+	if isReadOnlyRecovery(err) {
+		return fmt.Errorf("%w: %w", driver.ErrBadConn, err)
+	}
+
+	return err
 }
 
 // immutableConn is a connection of [immutableDSNQuery]. It reads a

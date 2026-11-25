@@ -199,6 +199,9 @@ func (c *walCleaner) resultError(rc int32) error {
 //     file.
 //   - The caller cannot write the database file, the `-wal` file, or
 //     the `-shm` file.
+//   - The caller can open the `-shm` file only for reads. A [Store] in
+//     the middle of its open has reset that file but not yet rebuilt
+//     it, as [isReadOnlyRecovery] describes.
 //   - The `-wal` file holds a frame.
 func (c *walCleaner) lockEmptyWAL() (bool, error) {
 	// The first read of a connection opens the `-wal` and `-shm` files
@@ -210,7 +213,7 @@ func (c *walCleaner) lockEmptyWAL() (bool, error) {
 	err := c.exec(firstReadQuery)
 
 	switch {
-	case cannotOpenWAL(err) || isBusy(err):
+	case cannotOpenWAL(err) || isBusy(err) || isReadOnlyRecovery(err):
 		return false, nil
 	case err != nil:
 		return false, fmt.Errorf("reading the database: %w", err)

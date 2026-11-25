@@ -3,6 +3,8 @@
 package eventstore_test
 
 import (
+	"context"
+	"database/sql"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"go.jacobcolvin.com/terrarium/eventstore"
 )
@@ -25,6 +28,52 @@ const readOnlyFSHelperDirEnv = "TERRARIUM_TEST_READ_ONLY_FS_HELPER_DIR"
 // [TestReadOnlyFileSystemHelper] when its process cannot mount a file
 // system.
 const noMountMessage = "cannot mount a file system"
+
+// shmOpenLockByte is the offset of the byte of a `-shm` file that each
+// connection of SQLite locks for as long as it has the file open. The
+// source of SQLite names the byte UNIX_SHM_DMS.
+const shmOpenLockByte = 128
+
+// resetSHM puts the `-shm` file of the database at path into the state
+// in which a store leaves the file in the middle of its open. The
+// first connection to a database truncates the file to three bytes
+// and keeps a shared lock on one of its bytes. The connection rebuilds
+// the index of the `-wal` file in the `-shm` file only later, under
+// another lock.
+//
+// The returned function releases the lock, as the close of that
+// connection does. A test calls it after a connection of its own
+// opened the `-shm` file, or leaves the lock in place until its end.
+func resetSHM(t *testing.T, path string) func() {
+	t.Helper()
+
+	require.NoError(t, os.Truncate(path+"-shm", 3))
+
+	shm, err := os.Open(path + "-shm")
+	require.NoError(t, err)
+
+	// The close of a file drops each lock that the process holds on
+	// that file through SQLite. This cleanup therefore runs after the
+	// cleanups that close the connections of the test, which the test
+	// registers later.
+	t.Cleanup(func() { assert.NoError(t, shm.Close()) })
+
+	// SQLite reads its own locks as free, because the locks of fcntl
+	// belong to the process. A lock of the open file description
+	// conflicts with them as the lock of another process does.
+	lock := func(typ int16) error {
+		return unix.FcntlFlock(shm.Fd(), unix.F_OFD_SETLK, &unix.Flock_t{
+			Type:   typ,
+			Whence: 0,
+			Start:  shmOpenLockByte,
+			Len:    1,
+		})
+	}
+
+	require.NoError(t, lock(unix.F_RDLCK))
+
+	return func() { require.NoError(t, lock(unix.F_UNLCK)) }
+}
 
 // A store that closes cleanly with no reader open removes the `-wal`
 // file. A reader cannot create the file again on a read-only file
@@ -237,6 +286,120 @@ func TestReadOnlyFileSystemHelper(t *testing.T) {
 		assert.NoFileExists(t, path+"-shm")
 	})
 
+	// A reader opens the `-shm` file of a read-only file system only
+	// for reads, so it cannot rebuild the index of the `-wal` file in
+	// that file. A store that opens resets the `-shm` file and rebuilds
+	// the index a moment later. The first read of a reader fails
+	// between those two steps. The reader must connect again and read
+	// the frames of the store.
+	t.Run("store in the middle of its open", func(t *testing.T) {
+		t.Parallel()
+
+		stoppedStore(t, filepath.Join(writable, "reset.db"))
+
+		unlock := resetSHM(t, filepath.Join(writable, "reset.db"))
+
+		var store *eventstore.Store
+
+		t.Cleanup(func() {
+			if store != nil {
+				assert.NoError(t, store.Close())
+			}
+		})
+
+		// The first query of db connects in the goroutine of the test,
+		// so the hook runs there too.
+		db, err := eventstore.OpenReadOnlyWithExecHook(filepath.Join(readOnly, "reset.db"), func() {
+			if store != nil {
+				return
+			}
+
+			var err error
+
+			store, err = eventstore.Open(t.Context(), filepath.Join(writable, "reset.db"))
+			require.NoError(t, err)
+
+			unlock()
+		})
+		require.NoError(t, err)
+
+		// The stopped store and the open store each hold one instance.
+		assert.Equal(t, 2, countInstances(t, db))
+		require.NotNil(t, store)
+
+		require.NoError(t, db.Close())
+	})
+
+	// The reader keeps its connection for the next query. A store that
+	// opens between two queries resets the `-shm` file under that
+	// connection. The connection cannot rebuild the index, so its read
+	// fails between the two steps of the store. The reader must
+	// connect again and read the frames of the store. Each case of
+	// [betweenQueriesCases] runs the queries in another way.
+	t.Run("store in the middle of its open between two queries", func(t *testing.T) {
+		t.Parallel()
+
+		for name, mode := range betweenQueriesCases {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+
+				file := "pooled-" + strings.ReplaceAll(name, " ", "-") + ".db"
+
+				stoppedStore(t, filepath.Join(writable, file))
+
+				assertStoreOpensBetweenQueries(t, filepath.Join(readOnly, file), mode, func() func() {
+					return resetSHM(t, filepath.Join(writable, file))
+				}, func() *eventstore.Store {
+					store, err := eventstore.Open(t.Context(), filepath.Join(writable, file))
+					require.NoError(t, err)
+
+					return store
+				})
+			})
+		}
+	})
+
+	// A connection that holds the `-shm` file open and never rebuilds
+	// its index leaves the reader without an index. The reader connects
+	// again for the busy timeout of a connection and then returns an
+	// error that names the `-shm` file.
+	t.Run("-shm file that no connection rebuilds", func(t *testing.T) {
+		t.Parallel()
+
+		want := stoppedStore(t, filepath.Join(writable, "invalid.db"))
+		resetSHM(t, filepath.Join(writable, "invalid.db"))
+
+		path := filepath.Join(readOnly, "invalid.db")
+
+		db, err := eventstore.OpenReadOnly(t.Context(), path)
+		require.ErrorIs(t, err, eventstore.ErrInvalidSHM)
+		require.ErrorContains(t, err, "invalid.db-shm")
+		assert.Nil(t, db)
+
+		assertFilesEqual(t, want, path)
+	})
+
+	// The reader stops between two connections when the context of the
+	// query ends.
+	t.Run("context that ends before a connection rebuilds the -shm file", func(t *testing.T) {
+		t.Parallel()
+
+		stoppedStore(t, filepath.Join(writable, "canceled.db"))
+		resetSHM(t, filepath.Join(writable, "canceled.db"))
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		db, err := eventstore.OpenReadOnlyWithExecHook(filepath.Join(readOnly, "canceled.db"), cancel)
+		require.NoError(t, err)
+
+		err = db.PingContext(ctx)
+		require.ErrorIs(t, err, context.Canceled)
+		require.ErrorContains(t, err, "attempt to write a readonly database")
+
+		require.NoError(t, db.Close())
+	})
+
 	// A store of another process can open between the read of a reader
 	// that fails and the check of the `-wal` file that follows. The
 	// `-wal` file then holds the instance row of that store as a frame,
@@ -330,4 +493,267 @@ func TestOpenReadOnly_FIFOWALInDirectoryItCannotWrite(t *testing.T) {
 	assert.Nil(t, db)
 
 	assert.NoFileExists(t, path+"-shm")
+}
+
+// A store that opens resets the `-shm` file and rebuilds the index of
+// the `-wal` file in it a moment later. A reader that can open the
+// `-shm` file only for reads cannot rebuild the index, so its first
+// read fails between those two steps. The reader must connect again
+// and read the frames of the store.
+func TestOpenReadOnly_StoreInMiddleOfOpen(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the mode of a file")
+	}
+
+	path := filepath.Join(t.TempDir(), "stats.db")
+	stoppedStore(t, path)
+
+	unlock := resetSHM(t, path)
+
+	require.NoError(t, os.Chmod(path+"-shm", 0o400))
+
+	var store *eventstore.Store
+
+	t.Cleanup(func() {
+		if store != nil {
+			assert.NoError(t, store.Close())
+		}
+	})
+
+	// The first query of db connects in the goroutine of the test, so
+	// the hook runs there too.
+	db, err := eventstore.OpenReadOnlyWithExecHook(path, func() {
+		if store != nil {
+			return
+		}
+
+		// The store of the daemon can write the file.
+		require.NoError(t, os.Chmod(path+"-shm", 0o600))
+
+		var err error
+
+		store, err = eventstore.Open(t.Context(), path)
+		require.NoError(t, err)
+
+		unlock()
+	})
+	require.NoError(t, err)
+
+	// The stopped store and the open store each hold one instance.
+	assert.Equal(t, 2, countInstances(t, db))
+	require.NotNil(t, store)
+
+	require.NoError(t, db.Close())
+}
+
+// A reader that closes beside an empty `-wal` file opens a cleanup
+// connection, which removes the `-wal` and `-shm` files when no other
+// connection is open. A store in the middle of its open leaves such a
+// `-wal` file and a `-shm` file that it reset but did not rebuild yet.
+// The cleanup connection can open that `-shm` file only for reads, so
+// it cannot rebuild the file, and its first read fails. The store
+// holds the database open, so the close must keep both files and
+// must not return an error.
+func TestReader_CloseBesideStoreInMiddleOfOpen(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the mode of a file")
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "stats.db")
+	closedStore(t, path)
+
+	// The reader cannot create the `-wal` file, so it reads the
+	// database file alone.
+	setDirMode(t, dir, 0o555)
+
+	reader, err := eventstore.OpenReader(t.Context(), path)
+	require.NoError(t, err)
+
+	instances, err := reader.Instances(t.Context())
+	require.NoError(t, err)
+	assert.Len(t, instances, 1)
+
+	// The store of the daemon can write the directory.
+	require.NoError(t, os.Chmod(dir, 0o755))
+	require.NoError(t, os.WriteFile(path+"-wal", nil, 0o600))
+	require.NoError(t, os.WriteFile(path+"-shm", nil, 0o600))
+	require.NoError(t, os.Chmod(dir, 0o555))
+
+	resetSHM(t, path)
+
+	require.NoError(t, os.Chmod(path+"-shm", 0o400))
+
+	require.NoError(t, reader.Close())
+
+	assert.FileExists(t, path+"-wal")
+	assert.FileExists(t, path+"-shm")
+}
+
+// queryMode selects the method of [*sql.DB] or [*sql.Stmt] through
+// which [assertStoreOpensBetweenQueries] runs its queries. Each mode
+// reaches another method of the connection or the prepared statement
+// of the driver.
+type queryMode int
+
+const (
+	// QueryDB runs each query with [*sql.DB.QueryRowContext].
+	queryDB queryMode = iota
+
+	// QueryStmt runs each query with [*sql.Stmt.QueryRowContext] on
+	// one prepared statement.
+	queryStmt
+
+	// ExecDB runs each query with [*sql.DB.ExecContext].
+	execDB
+
+	// ExecStmt runs each query with [*sql.Stmt.ExecContext] on one
+	// prepared statement.
+	execStmt
+)
+
+// betweenQueriesCases names the cases of
+// [assertStoreOpensBetweenQueries].
+var betweenQueriesCases = map[string]queryMode{
+	"query":              queryDB,
+	"prepared statement": queryStmt,
+	"exec":               execDB,
+	"prepared exec":      execStmt,
+}
+
+// A reader that can open the `-shm` file only for reads keeps its
+// connection for the next query. A store that opens between two
+// queries resets the `-shm` file under that connection. The connection
+// cannot rebuild the index, so its read fails between the two steps of
+// the store. The reader must connect again and read the frames of the
+// store. Each case of [betweenQueriesCases] runs the queries in another
+// way.
+func TestOpenReadOnly_StoreInMiddleOfOpenBetweenQueries(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the mode of a file")
+	}
+
+	for name, mode := range betweenQueriesCases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			path := filepath.Join(t.TempDir(), "stats.db")
+			stoppedStore(t, path)
+
+			require.NoError(t, os.Chmod(path+"-shm", 0o400))
+
+			assertStoreOpensBetweenQueries(t, path, mode, func() func() {
+				// The store of the daemon can write the file.
+				require.NoError(t, os.Chmod(path+"-shm", 0o600))
+
+				unlock := resetSHM(t, path)
+
+				require.NoError(t, os.Chmod(path+"-shm", 0o400))
+
+				return unlock
+			}, func() *eventstore.Store {
+				require.NoError(t, os.Chmod(path+"-shm", 0o600))
+
+				store, err := eventstore.Open(t.Context(), path)
+				require.NoError(t, err)
+
+				return store
+			})
+		})
+	}
+}
+
+// assertStoreOpensBetweenQueries reads the stopped store at path with
+// a reader that keeps its connection between two queries. The reader
+// runs both queries through the method that mode selects. Before the
+// second query, reset puts the `-shm` file into the state in which a
+// store leaves the file in the middle of its open. It returns the
+// function that releases the lock of [resetSHM]. A connection of the reader whose first read fails calls
+// open, which opens a store on the database, after it closes. The
+// second query must then succeed, and the reader must then read the
+// instances of the stopped store and of the open store.
+func assertStoreOpensBetweenQueries(
+	t *testing.T,
+	path string,
+	mode queryMode,
+	reset func() func(),
+	open func() *eventstore.Store,
+) {
+	t.Helper()
+
+	var (
+		store  *eventstore.Store
+		unlock func()
+	)
+
+	// The queries of db connect in the goroutine of the test, so the
+	// hook runs there too.
+	db, err := eventstore.OpenReadOnlyWithExecHook(path, func() {
+		if store != nil || unlock == nil {
+			return
+		}
+
+		store = open()
+
+		// The store closes before the cleanup of resetSHM drops the
+		// locks of the store on the `-shm` file.
+		t.Cleanup(func() { assert.NoError(t, store.Close()) })
+
+		unlock()
+	})
+	require.NoError(t, err)
+
+	const query = `SELECT COUNT(*) FROM instances`
+
+	var stmt *sql.Stmt
+
+	if mode == queryStmt || mode == execStmt {
+		stmt, err = db.PrepareContext(t.Context(), query)
+		require.NoError(t, err)
+	}
+
+	// Run runs the query. A mode that reads rows checks that the query
+	// counts want instances.
+	run := func(want int) {
+		var n int
+
+		switch mode {
+		case queryDB:
+			assert.Equal(t, want, countInstances(t, db))
+		case queryStmt:
+			require.NoError(t, stmt.QueryRowContext(t.Context()).Scan(&n))
+			assert.Equal(t, want, n)
+
+		case execDB:
+			_, err := db.ExecContext(t.Context(), query)
+			require.NoError(t, err)
+
+		case execStmt:
+			_, err := stmt.ExecContext(t.Context())
+			require.NoError(t, err)
+		}
+	}
+
+	// The connection of the first query stays open for the second one.
+	run(1)
+
+	unlock = reset()
+
+	// The stopped store and the open store each hold one instance.
+	run(2)
+
+	require.NotNil(t, store)
+	assert.Equal(t, 2, countInstances(t, db))
+
+	if stmt != nil {
+		require.NoError(t, stmt.Close())
+	}
+
+	require.NoError(t, db.Close())
 }

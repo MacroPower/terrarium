@@ -32,11 +32,17 @@ func (c *walCleaner) LockEmptyWAL() (bool, error) {
 
 // OpenReadOnlyWithExecHook opens the database file at path for reads
 // only, as [OpenReadOnly] does. It does not open a connection before
-// the first query. Each connection calls afterFailedExec after a
-// statement that it runs with ExecContext fails, and before the
-// connector reads the error. The first read of a connection is such a
-// statement. A test changes the files of the database in that call, as
-// a [Store] of another process does in the middle of a connect.
+// the first query. Each connection on which a statement of ExecContext
+// failed calls afterFailedExec after it closes. The first read of a
+// connection is such a statement, and the connector closes the
+// connection before it checks the files of the database. A test
+// changes those files in that call, as a [Store] of another process
+// does in the middle of a connect.
+//
+// The connections of one process to a database share one handle of
+// its `-shm` file. The call runs after the close, so a [Store] that
+// opens in the call does not share the handle of a connection that
+// opened the file only for reads.
 func OpenReadOnlyWithExecHook(path string, afterFailedExec func()) (*sql.DB, error) {
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
@@ -73,26 +79,42 @@ func (d execHookDriver) Open(name string) (driver.Conn, error) {
 		return conn, nil
 	}
 
-	return execHookConn{sqliteConn: sc, afterFailedExec: d.afterFailedExec}, nil
+	return &execHookConn{sqliteConn: sc, afterFailedExec: d.afterFailedExec}, nil
 }
 
 // execHookConn is a connection of the SQLite driver that calls
-// afterFailedExec after each statement of ExecContext that fails.
+// afterFailedExec after its close when a statement of ExecContext
+// failed on it. The sql package and the connector use one connection
+// from one goroutine at a time.
 type execHookConn struct {
 	sqliteConn
 
 	afterFailedExec func()
+
+	// failed reports whether a statement of ExecContext failed.
+	failed bool
 }
 
 // ExecContext runs one statement. It implements
 // [driver.ExecerContext].
-func (c execHookConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+func (c *execHookConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	res, err := c.sqliteConn.ExecContext(ctx, query, args)
 	if err != nil {
-		c.afterFailedExec()
+		c.failed = true
 	}
 
 	return res, err //nolint:wrapcheck // The hook passes the error of the driver on.
+}
+
+// Close closes the connection. It implements [driver.Conn].
+func (c *execHookConn) Close() error {
+	err := c.sqliteConn.Close()
+
+	if c.failed {
+		c.afterFailedExec()
+	}
+
+	return err //nolint:wrapcheck // The hook passes the error of the driver on.
 }
 
 // OpenWithoutWriter opens a store as [Open] does, but it does not

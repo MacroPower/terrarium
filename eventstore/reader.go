@@ -81,7 +81,10 @@ type Reader struct {
 // file and have a `-wal` file that is a regular file that is not empty.
 // OpenReader then returns an error that wraps [ErrMissingSHM] when the
 // caller can read the `-wal` file and cannot create the `-shm` file.
-// The caller must call [Reader.Close].
+// OpenReader returns an error that wraps [ErrInvalidSHM] when the
+// caller can open the `-shm` file only for reads and no other
+// connection rebuilds the invalid index that the file holds. The
+// caller must call [Reader.Close].
 func OpenReader(ctx context.Context, path string) (*Reader, error) {
 	db, err := OpenReadOnly(ctx, path)
 	if err != nil {
