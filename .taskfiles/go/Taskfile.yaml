@@ -16,13 +16,15 @@ vars:
       go work edit -json | grep -oE '"DiskPath": *"[^"]*"' | sed -E 's/^"DiskPath": *"//; s/"$//; s|^\./||' | xargs
   GO_PKGS:
     sh: for m in {{.GO_MODULES}}; do printf './%s/... ' "$m"; done
-  # cmd/testrunner-lima is a host/VM-only e2e harness: its TestMain builds the
-  # testrunner binary and drives a Lima VM via limactl, so `go test` against it
-  # only works on a developer host with the VM provisioned (run it via
-  # `task lima:test`, which sets up the VM first). It is excluded from the
-  # general unit/integration/coverage runs, which execute on hosts and inside
-  # the devbox CI container where no VM exists. lint, tidy, and generate keep
-  # the full GO_MODULES because they need no VM.
+  # cmd/testrunner-lima is the end-to-end harness of the Lima VM. Its TestVM
+  # builds the testrunner binary and drives the VM through limactl, so TestVM
+  # runs only on a developer host with the VM, through `task lima:test`.
+  # TEST_MODULES leaves the module out, because the test tasks also run on
+  # hosts and inside the devbox CI container, where no VM exists. go:test runs
+  # the other tests of the module in a command of its own, which skips the
+  # tests that match LIMA_VM_TEST_PATTERN. Those other tests run against a
+  # fake limactl. lint, tidy, and generate keep the full GO_MODULES, because
+  # they do not need the VM.
   TEST_MODULES:
     sh: |
       go work edit -json | grep -oE '"DiskPath": *"[^"]*"' | sed -E 's/^"DiskPath": *"//; s/"$//; s|^\./||' | tr ' ' '\n' | grep -v '^cmd/testrunner-lima$' | xargs
@@ -79,6 +81,8 @@ vars:
   # Test names matching this regex are integration tests: go:test skips them,
   # go:test:integration selects them.
   INTEGRATION_PATTERN: Integration
+  # The tests of cmd/testrunner-lima that need the Lima VM.
+  LIMA_VM_TEST_PATTERN: ^TestVM$
   DEADCODE_VERSION: v0.54.0 # renovate: datasource=go depName=golang.org/x/tools
 
 tasks:
@@ -291,6 +295,8 @@ tasks:
       Runs the workspace unit tests with the race detector. The tests of
       the modules in UNCACHED_TEST_MODULES run without the test cache,
       because they read files of the repository outside their module.
+      The tests of cmd/testrunner-lima run without TestVM, which needs
+      the Lima VM.
 
       For a single package or extra flags, call go directly:
         go test -run TestName ./config/...
@@ -299,6 +305,9 @@ tasks:
     cmds:
       - go test -timeout={{.TEST_TIMEOUT}} -skip {{.INTEGRATION_PATTERN}} -race {{.CACHED_TEST_PKGS}}
       - go test -count=1 -timeout={{.TEST_TIMEOUT}} -skip {{.INTEGRATION_PATTERN}} -race {{.UNCACHED_TEST_PKGS}}
+      # The go command reads only the last -skip flag, so one flag holds both
+      # patterns.
+      - go test -timeout={{.TEST_TIMEOUT}} -skip '{{.INTEGRATION_PATTERN}}|{{.LIMA_VM_TEST_PATTERN}}' -race ./cmd/testrunner-lima/...
 
   test:integration:
     desc: Runs Go integration tests with the race detector

@@ -13,22 +13,60 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"go.jacobcolvin.com/terrarium/internal/testspec"
 )
+
+// cleanupTimeout limits each cleanup function that [onCleanup]
+// registers.
+const cleanupTimeout = 1 * time.Minute
 
 // driver orchestrates test execution inside a Lima VM via limactl.
 // It provides helpers for file transfer, service lifecycle, daemon
 // management, and running the testrunner binary over limactl shell.
+//
+// Create instances with [newDriver].
 type driver struct {
+	// Creates the command that runs limactl with args. The tests of
+	// the driver replace it to run without a VM.
+	command func(ctx context.Context, args ...string) *exec.Cmd
+
 	vmName string
 	ip     string
 }
 
+// newDriver creates a new [driver] for the Lima VM vmName.
+func newDriver(vmName string) *driver {
+	return &driver{vmName: vmName, command: limactlCommand}
+}
+
+// limactlCommand creates the command that runs limactl with args.
+func limactlCommand(ctx context.Context, args ...string) *exec.Cmd {
+	return exec.CommandContext(ctx, "limactl", args...) //nolint:gosec // args are controlled by test code.
+}
+
+// onCleanup registers fn as a cleanup function of t. The context of
+// fn expires [cleanupTimeout] after fn starts.
+//
+// A cleanup function must not use the context of its test. The
+// testing package cancels [testing.T.Context] before the cleanup
+// functions run, and the per-test context of a VM case ends with the
+// case. A limactl command does not start with a canceled context.
+func onCleanup(t *testing.T, fn func(ctx context.Context)) {
+	t.Helper()
+
+	t.Cleanup(func() {
+		//nolint:usetesting // t.Context() is canceled before the cleanup functions run.
+		ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+		defer cancel()
+
+		fn(ctx)
+	})
+}
+
 // shell runs a command inside the VM via limactl shell.
 func (d *driver) shell(ctx context.Context, args ...string) (string, error) {
-	cmdArgs := append([]string{"shell", d.vmName, "--"}, args...)
-
-	cmd := exec.CommandContext(ctx, "limactl", cmdArgs...) //nolint:gosec // args are controlled by test code.
+	cmd := d.command(ctx, append([]string{"shell", d.vmName, "--"}, args...)...)
 
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -41,17 +79,7 @@ func (d *driver) shell(ctx context.Context, args ...string) (string, error) {
 
 // writeFile writes content to a path inside the VM.
 func (d *driver) writeFile(ctx context.Context, vmPath, content string) error {
-	//nolint:gosec // args are controlled by test code.
-	cmd := exec.CommandContext(
-		ctx,
-		"limactl",
-		"shell",
-		d.vmName,
-		"--",
-		"sudo",
-		"tee",
-		vmPath,
-	)
+	cmd := d.command(ctx, "shell", d.vmName, "--", "sudo", "tee", vmPath)
 	cmd.Stdin = strings.NewReader(content)
 	cmd.Stdout = nil
 	cmd.Stderr = os.Stderr
@@ -69,8 +97,7 @@ func (d *driver) copyFile(ctx context.Context, localPath, vmPath string) error {
 
 	tmpDest := home + "/lima-cp-tmp"
 
-	cmd := exec.CommandContext(ctx, "limactl", "cp", localPath, //nolint:gosec // args are controlled by test code.
-		fmt.Sprintf("%s:%s", d.vmName, tmpDest))
+	cmd := d.command(ctx, "cp", localPath, fmt.Sprintf("%s:%s", d.vmName, tmpDest))
 
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -325,10 +352,7 @@ func (d *driver) reloadDaemonViaCli(ctx context.Context) (int, string, string, e
 // the returned exitCode, not err.
 func (d *driver) runTerrarium(ctx context.Context, args ...string) (int, string, string, error) {
 	full := append([]string{"sudo", terrariumName, "--config", VMTerrariumConfigPath}, args...)
-	//nolint:gosec // args are controlled by test code.
-	cmd := exec.CommandContext(ctx, "limactl",
-		append([]string{"shell", d.vmName, "--"}, full...)...,
-	)
+	cmd := d.command(ctx, append([]string{"shell", d.vmName, "--"}, full...)...)
 
 	var stdoutBuf, stderrBuf strings.Builder
 
@@ -384,18 +408,7 @@ func (d *driver) writeSpec(ctx context.Context, s daemonSpec) error {
 // runTestrunner executes the testrunner inside the VM and returns
 // its exit code and combined output.
 func (d *driver) runTestrunner(ctx context.Context) (int, string, error) {
-	//nolint:gosec // args are controlled by test code.
-	cmd := exec.CommandContext(
-		ctx,
-		"limactl",
-		"shell",
-		d.vmName,
-		"--",
-		"sudo",
-		"/usr/local/bin/testrunner",
-		"--spec",
-		"/tmp/spec.json",
-	)
+	cmd := d.command(ctx, "shell", d.vmName, "--", "sudo", "/usr/local/bin/testrunner", "--spec", "/tmp/spec.json")
 
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -414,6 +427,8 @@ func (d *driver) runTestrunner(ctx context.Context) (int, string, error) {
 // vmTest defines a single VM e2e test case. The test lifecycle is:
 // start services, write config, run setup hook, restart daemon, run
 // assertions, run verify hook, run teardown hook, stop services.
+// A step that ends the test skips the later steps up to the teardown
+// hook. The teardown hook runs only after the config write succeeded.
 type vmTest struct {
 	// Runs after services start but before the daemon restarts.
 	// Used for tests that need custom pre-conditions.
@@ -426,7 +441,13 @@ type vmTest struct {
 	// actions the testrunner spec cannot express.
 	verify func(ctx context.Context, t *testing.T, d *driver)
 
-	// Runs after the testrunner completes, before cleanup.
+	// Removes the state that the case leaves in the VM, such as the
+	// state that the setup hook creates. It runs as a cleanup function
+	// of the test, which the lifecycle registers before the setup
+	// hook runs. So it also runs after a step that ends the test,
+	// such as a setup hook that returns an error. It receives the
+	// context of [onCleanup], which the per-test timeout does not
+	// cancel. A step that checks the daemon belongs in verify instead.
 	teardown func(ctx context.Context, d *driver) error
 
 	// Identifies the test in output and --test filtering.
@@ -708,6 +729,32 @@ func (d *driver) runInBridgeContainer(ctx context.Context, dns string, args ...s
 	cmdArgs = append(cmdArgs, args...)
 
 	return d.shell(ctx, cmdArgs...)
+}
+
+// removeContainerOnCleanup registers a cleanup function of t that
+// removes the container name from the VM. A verify hook calls it for
+// a container that the hook starts itself, so that the container does
+// not run during the later cases.
+func (d *driver) removeContainerOnCleanup(t *testing.T, name string) {
+	t.Helper()
+
+	onCleanup(t, func(ctx context.Context) {
+		_, err := d.shell(ctx, "sudo", "nerdctl", "rm", "-f", name)
+		if err != nil {
+			t.Logf("cleanup: removing %s container: %v", name, err)
+		}
+	})
+}
+
+// verifyStep returns a verify hook that runs step and ends the test
+// when step returns an error.
+func verifyStep(step func(ctx context.Context, d *driver) error) func(context.Context, *testing.T, *driver) {
+	return func(ctx context.Context, t *testing.T, d *driver) {
+		t.Helper()
+
+		err := step(ctx, d)
+		require.NoError(t, err, "custom verify")
+	}
 }
 
 // stopContainerServices kills and removes all test containers.

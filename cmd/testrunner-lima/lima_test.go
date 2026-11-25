@@ -2,109 +2,32 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"os"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 const (
-	// setupTimeout limits the TestMain build+copy+discover phase.
+	// setupTimeout limits the build+copy+discover phase of [setupVM].
 	setupTimeout = 2 * time.Minute
 
 	// perTestTimeout limits each individual test case.
 	perTestTimeout = 1 * time.Minute
 
-	// cleanupTimeout limits cleanup operations that run after each
-	// test. These need their own context because the test context may
-	// already be canceled.
-	cleanupTimeout = 1 * time.Minute
-
 	// resetTimeout limits the post-suite VM reset operation.
 	resetTimeout = 1 * time.Minute
 )
-
-var testDriver *driver
-
-func TestMain(m *testing.M) {
-	vmName := os.Getenv("LIMA_VM")
-	if vmName == "" {
-		vmName = "terrarium"
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), setupTimeout)
-
-	testDriver = &driver{vmName: vmName}
-
-	// Build and deploy testrunner.
-	fmt.Println("Building testrunner for linux...")
-
-	binPath, err := buildTestrunner(ctx)
-	if err != nil {
-		cancel()
-		fmt.Fprintf(os.Stderr, "building testrunner: %v\n", err)
-		os.Exit(2)
-	}
-
-	fmt.Println("Copying testrunner to VM...")
-
-	err = testDriver.copyFile(ctx, binPath, "/usr/local/bin/testrunner")
-
-	rmErr := os.Remove(binPath)
-	if rmErr != nil {
-		slog.DebugContext(ctx, "removing temp binary", slog.String("error", rmErr.Error()))
-	}
-
-	if err != nil {
-		cancel()
-		fmt.Fprintf(os.Stderr, "copying testrunner to VM: %v\n", err)
-		os.Exit(2)
-	}
-
-	_, err = testDriver.shell(ctx, "sudo", "chmod", "+x", "/usr/local/bin/testrunner")
-	if err != nil {
-		cancel()
-		fmt.Fprintf(os.Stderr, "chmod testrunner: %v\n", err)
-		os.Exit(2)
-	}
-
-	// Install test CA cert and key for nginx cert signing.
-	err = testDriver.writeTestCACert(ctx)
-	if err != nil {
-		cancel()
-		fmt.Fprintf(os.Stderr, "writing test CA cert: %v\n", err)
-		os.Exit(2)
-	}
-
-	err = testDriver.writeFile(ctx, "/tmp/test-ca-key.pem", testCAKey)
-	if err != nil {
-		cancel()
-		fmt.Fprintf(os.Stderr, "writing test CA key: %v\n", err)
-		os.Exit(2)
-	}
-
-	// Discover VM IP.
-	testDriver.ip, err = testDriver.vmIP(ctx)
-	if err != nil {
-		cancel()
-		fmt.Fprintf(os.Stderr, "discovering VM IP: %v\n", err)
-		os.Exit(2)
-	}
-
-	fmt.Printf("VM IP: %s\n", testDriver.ip)
-
-	cancel()
-	os.Exit(m.Run())
-}
 
 func TestVM(t *testing.T) { //nolint:paralleltest // sequential: shared VM, shared daemon
 	// Tests run sequentially against a single shared VM: each test
 	// writes its own config, restarts the daemon, and runs assertions.
 	// Parallel execution would cause config and daemon conflicts.
-	//
+	d := setupVM(t)
+
 	// Post-suite cleanup resets the VM to a known-good state so that
 	// subsequent lima:rebuild runs succeed without manual intervention.
 	t.Cleanup(func() {
@@ -112,15 +35,69 @@ func TestVM(t *testing.T) { //nolint:paralleltest // sequential: shared VM, shar
 		ctx, cancel := context.WithTimeout(context.Background(), resetTimeout)
 		defer cancel()
 
-		resetVM(ctx)
+		resetVM(ctx, d)
 	})
 
 	for i := range vmTests { //nolint:paralleltest // sequential: shared VM
 		tc := vmTests[i]
 		t.Run(tc.name, func(t *testing.T) {
-			runVMTest(t, tc)
+			runVMTest(t, d, tc)
 		})
 	}
+}
+
+// setupVM prepares the Lima VM that the LIMA_VM environment variable
+// names, or the VM terrarium without the variable, and returns its
+// driver. It builds the testrunner for linux, copies it into the VM
+// with the test CA, and finds the address of the VM. [TestVM] calls
+// it, so the other tests of the package run without a VM.
+func setupVM(t *testing.T) *driver {
+	t.Helper()
+
+	vmName := os.Getenv("LIMA_VM")
+	if vmName == "" {
+		vmName = "terrarium"
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), setupTimeout)
+	defer cancel()
+
+	d := newDriver(vmName)
+
+	// Build and deploy testrunner.
+	t.Log("Building testrunner for linux...")
+
+	binPath, err := buildTestrunner(ctx)
+	require.NoError(t, err, "building testrunner")
+
+	t.Log("Copying testrunner to VM...")
+
+	err = d.copyFile(ctx, binPath, "/usr/local/bin/testrunner")
+
+	rmErr := os.Remove(binPath)
+	if rmErr != nil {
+		slog.DebugContext(ctx, "removing temp binary", slog.String("error", rmErr.Error()))
+	}
+
+	require.NoError(t, err, "copying testrunner to VM")
+
+	_, err = d.shell(ctx, "sudo", "chmod", "+x", "/usr/local/bin/testrunner")
+	require.NoError(t, err, "chmod testrunner")
+
+	// Install test CA cert and key for nginx cert signing.
+	err = d.writeTestCACert(ctx)
+	require.NoError(t, err, "writing test CA cert")
+
+	err = d.writeFile(ctx, "/tmp/test-ca-key.pem", testCAKey)
+	require.NoError(t, err, "writing test CA key")
+
+	// Discover VM IP.
+	d.ip, err = d.vmIP(ctx)
+	require.NoError(t, err, "discovering VM IP")
+
+	t.Logf("VM IP: %s", d.ip)
+
+	return d
 }
 
 // resetVM restores the VM to a clean state after the full test suite.
@@ -128,9 +105,7 @@ func TestVM(t *testing.T) { //nolint:paralleltest // sequential: shared VM, shar
 // stale mutable config is removed (so the NixOS default is seeded on
 // next daemon start), nftables tables are reloaded, and the daemon is
 // restarted with the default config.
-func resetVM(ctx context.Context) {
-	d := testDriver
-
+func resetVM(ctx context.Context, d *driver) {
 	d.stopAllServices(ctx)
 	d.stopContainerServices(ctx)
 	d.cleanupDNS(ctx)
@@ -161,21 +136,19 @@ func resetVM(ctx context.Context) {
 	}
 }
 
-func runVMTest(t *testing.T, tc vmTest) {
+// runVMTest runs the lifecycle of tc against the VM of d. It
+// registers each cleanup function before the step that the function
+// undoes. So the function also runs when that step, or a later step,
+// ends the test.
+func runVMTest(t *testing.T, d *driver, tc vmTest) {
 	t.Helper()
 
-	d := testDriver
 	hasContainers := len(tc.containerServices) > 0 || len(tc.containerAssertions) > 0
 
-	// Cleanup context independent of the per-test timeout. Uses
-	// context.Background() so cleanup operations (stop services,
-	// collect logs) succeed even after the test context expires.
-	//nolint:usetesting // Cleanup must outlive expired test context.
-	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), cleanupTimeout)
-	t.Cleanup(func() { cleanupCancel() })
-
 	// Per-test timeout for the main flow (service setup, config
-	// write, daemon restart, assertions, verify/teardown hooks).
+	// write, daemon restart, assertions, verify hook). The deferred
+	// cancel runs before the cleanup functions of the test, so each
+	// of them gets a context of its own from onCleanup.
 	ctx, cancel := context.WithTimeout(t.Context(), perTestTimeout)
 	defer cancel()
 
@@ -186,47 +159,40 @@ func runVMTest(t *testing.T, tc vmTest) {
 	d.stopAllServices(ctx)
 
 	// Start container services first (they need time to start).
-	if len(tc.containerServices) > 0 {
-		for _, svc := range tc.containerServices {
-			err := d.startContainerService(ctx, svc)
-			if err != nil {
-				d.stopContainerServices(cleanupCtx)
-				require.NoError(t, err, "starting container service %s", svc.hostname)
-			}
-		}
+	if hasContainers {
+		onCleanup(t, d.stopContainerServices)
 	}
 
-	if hasContainers {
-		t.Cleanup(func() { d.stopContainerServices(cleanupCtx) })
+	for _, svc := range tc.containerServices {
+		err := d.startContainerService(ctx, svc)
+		require.NoError(t, err, "starting container service %s", svc.hostname)
 	}
 
 	// Build the remote host before its services start. The cleanup
 	// removes it after the cleanup of the services stops them.
 	if hasRemoteService(tc.services) {
-		t.Cleanup(func() { d.stopRemoteHost(cleanupCtx) })
+		onCleanup(t, d.stopRemoteHost)
 
 		err := d.startRemoteHost(ctx)
 		require.NoError(t, err, "starting the remote host")
 	}
 
 	// Set up merged DNS entries for both VM and container services.
+	onCleanup(t, d.cleanupDNS)
+
 	err := d.setupContainerDNS(ctx, tc.services, tc.containerServices)
 	require.NoError(t, err, "setting up DNS")
 
-	t.Cleanup(func() { d.cleanupDNS(cleanupCtx) })
+	onCleanup(t, d.stopAllServices)
 
 	for _, svc := range tc.services {
 		err := d.startService(ctx, svc)
-		if err != nil {
-			d.stopAllServices(cleanupCtx)
-			require.NoError(t, err, "starting service %s", svc.hostname)
-		}
+		require.NoError(t, err, "starting service %s", svc.hostname)
 	}
 
-	t.Cleanup(func() { d.stopAllServices(cleanupCtx) })
-
-	// Collect logs on failure (registered last, runs first in LIFO).
-	t.Cleanup(func() {
+	// Collect logs on failure. The cleanup functions run last
+	// registered first, so this one runs before the services stop.
+	onCleanup(t, func(cleanupCtx context.Context) {
 		if t.Failed() {
 			t.Log(d.tailLogs(cleanupCtx))
 		}
@@ -235,6 +201,18 @@ func runVMTest(t *testing.T, tc vmTest) {
 	// Write config and restart daemon.
 	err = d.writeConfig(ctx, tc.config)
 	require.NoError(t, err, "writing config")
+
+	// Register the teardown hook before the setup hook runs, so that
+	// it also runs when the setup hook or a later step ends the test.
+	// It runs before the other cleanup functions of runVMTest, so
+	// before the log collection and before the services stop. The
+	// cleanup functions that the verify hook registers run before it.
+	if tc.teardown != nil {
+		onCleanup(t, func(cleanupCtx context.Context) {
+			err := tc.teardown(cleanupCtx, d)
+			assert.NoError(t, err, "custom teardown")
+		})
+	}
 
 	// Run custom setup if provided.
 	if tc.setup != nil {
@@ -259,12 +237,6 @@ func runVMTest(t *testing.T, tc vmTest) {
 	// Run custom verify if provided.
 	if tc.verify != nil {
 		tc.verify(ctx, t, d)
-	}
-
-	// Run custom teardown if provided.
-	if tc.teardown != nil {
-		err := tc.teardown(ctx, d)
-		require.NoError(t, err, "custom teardown")
 	}
 }
 

@@ -13,4 +13,9 @@
 //	go test -v -count=1 -timeout=30m ./cmd/testrunner-lima
 //	go test -v -count=1 -timeout=30m -run TestVM/vm-deny-all ./cmd/testrunner-lima
 //	LIMA_VM=myvm go test -v -count=1 -timeout=30m ./cmd/testrunner-lima
+//
+// TestVM runs the cases, and only TestVM needs the VM. The other tests
+// of the package check the lifecycle of a case against a fake limactl:
+//
+//	go test -count=1 -skip '^TestVM$' ./cmd/testrunner-lima
 package main

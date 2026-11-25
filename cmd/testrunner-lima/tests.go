@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -1860,12 +1859,7 @@ egressDeny:
 				t.Logf("removing stale bridge-svc container: %v", err)
 			}
 
-			t.Cleanup(func() {
-				_, err := d.shell(ctx, "sudo", "nerdctl", "rm", "-f", "bridge-svc")
-				if err != nil {
-					t.Logf("cleanup: removing bridge-svc container: %v", err)
-				}
-			})
+			d.removeContainerOnCleanup(t, "bridge-svc")
 
 			// Remove stale 172.21.0.0/16 routes from interfaces
 			// other than br-tproxy. Previous nerdctl network
@@ -2040,12 +2034,7 @@ egressDeny:
 				t.Logf("removing stale bridge-svc-fqdn container: %v", err)
 			}
 
-			t.Cleanup(func() {
-				_, err := d.shell(ctx, "sudo", "nerdctl", "rm", "-f", "bridge-svc-fqdn")
-				if err != nil {
-					t.Logf("cleanup: removing bridge-svc-fqdn container: %v", err)
-				}
-			})
+			d.removeContainerOnCleanup(t, "bridge-svc-fqdn")
 
 			// Remove stale 172.21.0.0/16 routes from interfaces
 			// other than br-tproxy (same cleanup as bridge-external).
@@ -2314,7 +2303,7 @@ egressDeny:
 			httpAllowed("https://target-allow:443/", "config-reload: target-allow reachable under config A"),
 			networkDenied("https://target-b:443/", "config-reload: target-b denied under config A"),
 		},
-		teardown: func(ctx context.Context, d *driver) error {
+		verify: verifyStep(func(ctx context.Context, d *driver) error {
 			// Switch to config B that allows target-b instead.
 			configB := `egress:
   - toFQDNs:
@@ -2360,7 +2349,7 @@ egressDeny:
 			}
 
 			return nil
-		},
+		}),
 	},
 
 	// --- AppArmor / lockdown confinement tests for `terrarium jail`.
@@ -3043,7 +3032,7 @@ wait "$child"`
 			networkDenied("https://target-b:443/",
 				"daemon-reload-cli: target-b denied under config A"),
 		},
-		teardown: runDaemonReloadCliTeardown,
+		verify: verifyStep(runDaemonReloadCliSubCases),
 	},
 
 	// The vm-stats-firewall-events case proves the kernel-side nflog binding
@@ -3188,13 +3177,13 @@ func removeJailProbeTargets(ctx context.Context, d *driver) error {
 	return nil
 }
 
-// runDaemonReloadCliTeardown drives the daemon-reload-CLI sub-cases
+// runDaemonReloadCliSubCases drives the daemon-reload-CLI sub-cases
 // sequentially: invalid YAML rejected by pre-validation, dead PID
 // rejected by the liveness probe, then valid config B succeeds.
 // Each sub-case is a distinct rejection path inside [DaemonReload]
 // (cmd/terrarium/reload.go); a single test exercises all three to
 // avoid additional VM boots.
-func runDaemonReloadCliTeardown(ctx context.Context, d *driver) error {
+func runDaemonReloadCliSubCases(ctx context.Context, d *driver) error {
 	configA := `egress:
   - toFQDNs:
       - matchName: "target-allow"
@@ -3731,8 +3720,7 @@ func copyStatsDBFromVM(ctx context.Context, t *testing.T, d *driver) string {
 
 	hostPath := filepath.Join(dir, "stats.db")
 
-	cmd := exec.CommandContext(ctx, "limactl", "cp", //nolint:gosec // args controlled by test code.
-		fmt.Sprintf("%s:%s", d.vmName, stage), hostPath)
+	cmd := d.command(ctx, "cp", fmt.Sprintf("%s:%s", d.vmName, stage), hostPath)
 
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "limactl cp stats.db: %s", string(out))
