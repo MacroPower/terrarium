@@ -173,7 +173,7 @@ func httpRuleMatch(hr config.ResolvedHTTPRule) routeMatch {
 	}
 
 	if hr.Method != "" {
-		match.Headers = append(match.Headers, buildMethodHeaderMatcher(hr.MethodRegex()))
+		match.Headers = append(match.Headers, buildMethodHeaderMatcher(hr.Method))
 	}
 
 	if hr.Host != "" {
@@ -241,23 +241,22 @@ func grpcRouteVariant(r route) route {
 }
 
 // buildMethodHeaderMatcher creates an Envoy header matcher for the
-// :method pseudo-header from the method regex of an HTTP rule, see
-// [config.ResolvedHTTPRule.MethodRegex].
+// :method pseudo-header from the Method pattern of an HTTP rule.
 //
-// The regex starts with "^" and ends with "$". Envoy does not need
-// these anchors, because the safe_regex of a StringMatcher uses
-// RE2::FullMatch, which matches the whole value. See
-// CompiledGoogleReMatcher::match in source/common/common/matchers.cc
-// of Envoy. The regex "GET" does not match "GETTER" or "GE" there.
+// The matcher holds the pattern as the rule holds it, as Cilium does.
+// The safe_regex of a StringMatcher uses RE2::FullMatch, which matches
+// the whole value. See CompiledGoogleReMatcher::match in
+// source/common/common/matchers.cc of Envoy. The pattern "GET" does
+// not match "GETTER" or "GE" there.
 //
-// Cilium passes each method regex to Envoy without anchors and relies
-// on the same FullMatch semantics, so both forms match the same
-// methods. The anchors stay because they show the full match to a
-// reader of the generated Envoy config.
-func buildMethodHeaderMatcher(regex string) headerMatcher {
+// The matcher does not put the pattern between "^" and "$". A pattern
+// can end inside a quote, which starts with "\Q" and ends with the
+// next "\E". A "$" after the pattern "\QGET" is a literal dollar sign,
+// so "^\QGET$" matches "GET$" and does not match "GET".
+func buildMethodHeaderMatcher(method string) headerMatcher {
 	return headerMatcher{
 		Name:        ":method",
-		StringMatch: &stringMatch{SafeRegex: &safeRegex{Regex: quotedString(regex)}},
+		StringMatch: &stringMatch{SafeRegex: &safeRegex{Regex: quotedString(method)}},
 	}
 }
 

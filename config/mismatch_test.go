@@ -141,6 +141,22 @@ func TestMismatchRuleSets(t *testing.T) {
 			},
 			want: [][]int{{0, 1}, {0}, {1}},
 		},
+		// A method that ends inside a quote matches the text of the
+		// quote, as the :method matcher of its Envoy route does.
+		"method with an open quote and the same method": {
+			rules: []config.ResolvedHTTPRule{
+				logRule(0, config.ResolvedHTTPRule{Method: `\QGET`}),
+				logRule(1, config.ResolvedHTTPRule{Method: "GET"}),
+			},
+			want: [][]int{{0, 1}, {0}, {1}},
+		},
+		"method with an open quote and another method": {
+			rules: []config.ResolvedHTTPRule{
+				logRule(0, config.ResolvedHTTPRule{Method: `\QGET`}),
+				logRule(1, config.ResolvedHTTPRule{Method: "POST"}),
+			},
+			want: [][]int{{0}, {1}},
+		},
 		"different hosts": {
 			rules: []config.ResolvedHTTPRule{
 				logRule(0, config.ResolvedHTTPRule{Host: `a\.example\.com`}),

@@ -161,7 +161,7 @@ func proxyCoverageBootstraps(t *testing.T) map[string]string {
 			"          - port: \"80\"\n" +
 			"        rules:\n" +
 			"          http:\n" +
-			"            - method: '" + strings.Repeat("a{1000}", 9) + "a{998}'\n" +
+			"            - method: '" + strings.Repeat("a{1000}", 9) + "a{996}'\n" +
 			"              path: '(?:(?s:(?:|\\PS)*)*){263}aa'\n" +
 			"              host: '" + strings.Repeat("a{1000}", 9) + "a{992}'\n"},
 	}

@@ -511,7 +511,8 @@ type DNSRule struct {
 // header constraints.
 type HTTPRule struct {
 	// Method restricts the allowed HTTP method as an extended POSIX
-	// regex (e.g. "GET", "GET|POST").
+	// regex that must match the whole method, such as "GET" or
+	// "GET|POST".
 	Method string `yaml:"method,omitempty"`
 	// Path restricts the allowed URL path as an extended POSIX regex
 	// matched against the full path (e.g. "/v1/.*", "/api/v[12]/.*").
@@ -1046,22 +1047,6 @@ func classCharLen(item string) int {
 	_, size := utf8.DecodeRuneInString(item[1:])
 
 	return len(`\`) + size
-}
-
-// MethodRegex returns the regular expression that the Envoy route of
-// the rule matches against the :method header. It returns an empty
-// string when the rule has no Method.
-//
-// The expression is the Method pattern between "^" and "$". Envoy
-// matches the whole header against the expression of a route, with or
-// without the anchors. The anchors show that intent to a reader of the
-// bootstrap.
-func (r ResolvedHTTPRule) MethodRegex() string {
-	if r.Method == "" {
-		return ""
-	}
-
-	return "^" + r.Method + "$"
 }
 
 // ResolvedRule bridges between the Cilium-shaped config and Envoy-shaped

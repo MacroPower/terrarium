@@ -1167,21 +1167,21 @@ func validateHTTPRules(pr PortRule, ruleIdx int) error {
 			)
 		}
 
-		// The bootstrap holds the path as it is, and it holds the
-		// method and the host inside the expressions of these methods.
-		generated := ResolvedHTTPRule{Method: h.Method, Host: h.Host}
+		// The bootstrap holds the path and the method as they are, and
+		// it holds the host inside the host regex of the rule.
+		hostRegex := ResolvedHTTPRule{Host: h.Host}.HostRegex()
 
 		err := validateHTTPPattern(h.Path, h.Path, "path", ErrPathInvalidRegex, ruleIdx)
 		if err != nil {
 			return err
 		}
 
-		err = validateHTTPPattern(h.Method, generated.MethodRegex(), "method", ErrMethodInvalidRegex, ruleIdx)
+		err = validateHTTPPattern(h.Method, h.Method, "method", ErrMethodInvalidRegex, ruleIdx)
 		if err != nil {
 			return err
 		}
 
-		err = validateHTTPPattern(h.Host, generated.HostRegex(), "host", ErrHostInvalidRegex, ruleIdx)
+		err = validateHTTPPattern(h.Host, hostRegex, "host", ErrHostInvalidRegex, ruleIdx)
 		if err != nil {
 			return err
 		}

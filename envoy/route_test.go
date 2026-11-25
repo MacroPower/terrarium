@@ -101,6 +101,58 @@ func TestHostHeaderMatcher(t *testing.T) {
 	}
 }
 
+// TestMethodHeaderMatcher checks the regex of the :method header
+// matcher in the listener of an HTTP rule with a method. The regex is
+// the Method pattern as the rule holds it. Envoy matches the whole
+// :method value against the regex, so the regex has no anchors of its
+// own. A "$" after a pattern that ends inside a quote is a literal
+// dollar sign, and the regex "^\QGET$" does not match "GET".
+func TestMethodHeaderMatcher(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		method string
+	}{
+		"one method":                            {method: "GET"},
+		"alternatives":                          {method: "GET|HEAD"},
+		"anchors at both ends":                  {method: "^GET$"},
+		"open quote":                            {method: `\QGET`},
+		"open quote after an alternative":       {method: `HEAD|\QGET`},
+		"open quote that ends with a bar":       {method: `\QGET|`},
+		"open quote that ends with a backslash": {method: `\QGET\`},
+		"quote that the pattern ends":           {method: `\QGET\E`},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			rules := []config.ResolvedRule{{
+				Domain:    "api.example.com",
+				HTTPRules: []config.ResolvedHTTPRule{{Method: tt.method}},
+			}}
+
+			listener := envoy.BuildHTTPForwardListener(rules, false, nil, false)
+
+			out, err := yaml.Marshal(listener)
+			require.NoError(t, err)
+
+			var doc any
+
+			require.NoError(t, yaml.Unmarshal(out, &doc))
+
+			// The gRPC route and the plain route of the rule each hold
+			// the matcher.
+			regexes := regexValues(doc)
+			require.Len(t, regexes, 2)
+
+			for _, regex := range regexes {
+				assert.Equal(t, tt.method, regex)
+			}
+		})
+	}
+}
+
 // TestHTTPRuleRegexScalars checks the scalars that hold the method,
 // the path, and the host of an HTTP rule in the listener. Each must be
 // a double-quoted scalar that escapes each control character. The YAML
@@ -119,8 +171,8 @@ func TestHTTPRuleRegexScalars(t *testing.T) {
 	}{
 		"method with a NUL": {
 			rule:   config.ResolvedHTTPRule{Method: "G\x00T"},
-			scalar: `regex: "^G\x00T$"`,
-			want:   "^G\x00T$",
+			scalar: `regex: "G\x00T"`,
+			want:   "G\x00T",
 		},
 		"path with a NUL": {
 			rule:   config.ResolvedHTTPRule{Path: "/a\x00b"},
@@ -151,8 +203,8 @@ func TestHTTPRuleRegexScalars(t *testing.T) {
 		},
 		"method with a tab at each end": {
 			rule:   config.ResolvedHTTPRule{Method: "\tGET\t"},
-			scalar: `regex: "^\tGET\t$"`,
-			want:   "^\tGET\t$",
+			scalar: `regex: "\tGET\t"`,
+			want:   "\tGET\t",
 		},
 		"path with a carriage return": {
 			rule:   config.ResolvedHTTPRule{Path: "/a\rb"},
@@ -1187,7 +1239,7 @@ func TestHTTPRuleRouteSets(t *testing.T) {
 			want: []ruleRoute{
 				{match: []string{":path~/a", "x-a=one"}},
 				{match: []string{":path~/a"}, add: []string{"X-A=one"}},
-				{match: []string{":method~^GET$"}},
+				{match: []string{":method~GET"}},
 				{match: []string{":path~/b"}},
 			},
 		},
@@ -1226,14 +1278,14 @@ func TestHTTPRuleRouteSets(t *testing.T) {
 				{
 					match: []string{
 						":path~/a",
-						":method~^GET$", "X-Req present", `:authority~^(?:api\.example\.com)(:[0-9]+)?$`,
+						":method~GET", "X-Req present", `:authority~^(?:api\.example\.com)(:[0-9]+)?$`,
 						"x-token=secret", "x-log=log", "x-del=del", "x-c=three",
 					},
 				},
 				{
 					match: []string{
 						":path~/a",
-						":method~^GET$", "X-Req present", `:authority~^(?:api\.example\.com)(:[0-9]+)?$`,
+						":method~GET", "X-Req present", `:authority~^(?:api\.example\.com)(:[0-9]+)?$`,
 						"x-token=secret", "x-log=log", "x-del=del",
 					},
 					add: []string{"X-C=three"},
@@ -1241,7 +1293,7 @@ func TestHTTPRuleRouteSets(t *testing.T) {
 				{
 					match: []string{
 						":path~/a",
-						":method~^GET$", "X-Req present", `:authority~^(?:api\.example\.com)(:[0-9]+)?$`,
+						":method~GET", "X-Req present", `:authority~^(?:api\.example\.com)(:[0-9]+)?$`,
 						"x-token=secret", "x-log=log",
 					},
 					add:    []string{"X-C=three"},
@@ -1250,7 +1302,7 @@ func TestHTTPRuleRouteSets(t *testing.T) {
 				{
 					match: []string{
 						":path~/a",
-						":method~^GET$", "X-Req present", `:authority~^(?:api\.example\.com)(:[0-9]+)?$`,
+						":method~GET", "X-Req present", `:authority~^(?:api\.example\.com)(:[0-9]+)?$`,
 						"x-token=secret", "x-del=del",
 					},
 					add: []string{"X-C=three"},
@@ -1259,15 +1311,15 @@ func TestHTTPRuleRouteSets(t *testing.T) {
 				{
 					match: []string{
 						":path~/a",
-						":method~^GET$", "X-Req present", `:authority~^(?:api\.example\.com)(:[0-9]+)?$`,
+						":method~GET", "X-Req present", `:authority~^(?:api\.example\.com)(:[0-9]+)?$`,
 						"x-token=secret",
 					},
 					add:    []string{"X-C=three"},
 					remove: []string{"X-Del"},
 					log:    []string{"X-Log"},
 				},
-				{match: []string{":method~^GET$", "X-Req present", "x-log=log"}},
-				{match: []string{":method~^GET$", "X-Req present"}, log: []string{"X-Log"}},
+				{match: []string{":method~GET", "X-Req present", "x-log=log"}},
+				{match: []string{":method~GET", "X-Req present"}, log: []string{"X-Log"}},
 				{
 					match: []string{
 						":path~/a",
@@ -1301,21 +1353,21 @@ func TestHTTPRuleRouteSets(t *testing.T) {
 				}},
 			},
 			want: []ruleRoute{
-				{match: []string{":path~/a", ":method~^GET$", "x-c=three", "x-d=four", "x-e=five"}},
+				{match: []string{":path~/a", ":method~GET", "x-c=three", "x-d=four", "x-e=five"}},
 				{
-					match: []string{":path~/a", ":method~^GET$"},
+					match: []string{":path~/a", ":method~GET"},
 					add:   []string{"X-C=three", "X-D=four", "X-E=five"},
 				},
-				{match: []string{":method~^GET$", "x-c=three", "x-d=four"}},
-				{match: []string{":method~^GET$"}, add: []string{"X-C=three", "X-D=four"}},
+				{match: []string{":method~GET", "x-c=three", "x-d=four"}},
+				{match: []string{":method~GET"}, add: []string{"X-C=three", "X-D=four"}},
 				{match: []string{":path~/a", "x-c=three", "x-e=five"}},
 				{match: []string{":path~/a"}, add: []string{"X-C=three", "X-E=five"}},
-				{match: []string{":path~/a", ":method~^GET$", "x-d=four", "x-e=five"}},
-				{match: []string{":path~/a", ":method~^GET$"}, add: []string{"X-D=four", "X-E=five"}},
+				{match: []string{":path~/a", ":method~GET", "x-d=four", "x-e=five"}},
+				{match: []string{":path~/a", ":method~GET"}, add: []string{"X-D=four", "X-E=five"}},
 				{match: []string{"x-c=three"}},
 				{add: []string{"X-C=three"}},
-				{match: []string{":method~^GET$", "x-d=four"}},
-				{match: []string{":method~^GET$"}, add: []string{"X-D=four"}},
+				{match: []string{":method~GET", "x-d=four"}},
+				{match: []string{":method~GET"}, add: []string{"X-D=four"}},
 				{match: []string{":path~/a", "x-e=five"}},
 				{match: []string{":path~/a"}, add: []string{"X-E=five"}},
 			},

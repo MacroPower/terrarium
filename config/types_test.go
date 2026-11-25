@@ -156,41 +156,6 @@ func TestHasCIDRRules(t *testing.T) {
 	}
 }
 
-// TestResolvedHTTPRuleMethodRegex checks the regular expression that the
-// Envoy route of an HTTP rule matches against the :method header. The
-// expression holds the Method pattern between "^" and "$".
-func TestResolvedHTTPRuleMethodRegex(t *testing.T) {
-	t.Parallel()
-
-	tests := map[string]struct {
-		method string
-		want   string
-	}{
-		"no method": {},
-		"one method": {
-			method: "GET",
-			want:   "^GET$",
-		},
-		"alternation": {
-			method: "GET|HEAD",
-			want:   "^GET|HEAD$",
-		},
-		"anchors at both ends": {
-			method: "^GET$",
-			want:   "^^GET$$",
-		},
-	}
-
-	for name, tt := range tests {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			got := config.ResolvedHTTPRule{Method: tt.method}.MethodRegex()
-			assert.Equal(t, tt.want, got)
-		})
-	}
-}
-
 // TestResolvedHTTPRuleHostRegex checks the regular expression that the
 // Envoy route of an HTTP rule matches against the :authority header.
 // The expression holds the Host pattern in a group, so it accepts a

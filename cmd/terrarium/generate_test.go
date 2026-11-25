@@ -789,7 +789,7 @@ func TestGenerateEnvoyFromConfig(t *testing.T) {
 			want: []string{
 				"restricted_api.example.com",
 				":method",
-				`regex: "^GET$"`,
+				`regex: "GET"`,
 				"direct_response",
 				"403",
 				"cdn.example.com",
@@ -811,13 +811,13 @@ func TestGenerateEnvoyFromConfig(t *testing.T) {
 				"restricted_api.example.com",
 				`regex: "/v1/"`,
 				":method",
-				`regex: "^GET$"`,
-				`regex: "^POST$"`,
+				`regex: "GET"`,
+				`regex: "POST"`,
 				"direct_response",
 				"403",
 			},
 			notWant: []string{
-				"^(GET|POST)$",
+				"GET|POST",
 			},
 		},
 		"MITM triggered by methods-only rule": {
@@ -880,7 +880,7 @@ func TestGenerateEnvoyFromConfig(t *testing.T) {
 			})},
 			want: []string{
 				":method",
-				`regex: "^GET$"`,
+				`regex: "GET"`,
 				":authority",
 				`regex: "^(?:api.example.com)(:[0-9]+)?$"`,
 			},
@@ -1409,7 +1409,7 @@ func TestGenerateEnvoyFromConfig(t *testing.T) {
 			want: []string{
 				"restricted_api.example.com",
 				":method",
-				`regex: "^GET$"`,
+				`regex: "GET"`,
 				`regex: "/v1/"`,
 				`name: "X-Custom"`,
 				"present_match: true",

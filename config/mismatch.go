@@ -343,8 +343,10 @@ func newRuleMatchers(rules []ResolvedHTTPRule) ([]ruleMatchers, []int) {
 
 		candidates = append(candidates, i)
 
-		// The Envoy route matches the :authority header against the
-		// host regex of the rule and not against its Host pattern.
+		// The Envoy route matches the path and the :method header
+		// against the Path and the Method pattern of the rule. It
+		// matches the :authority header against the host regex of the
+		// rule and not against its Host pattern.
 		m := ruleMatchers{
 			path:   compileFullMatch(r.Path),
 			method: compileFullMatch(r.Method),

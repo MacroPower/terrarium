@@ -3398,14 +3398,13 @@ func TestValidateHTTPRulePatterns(t *testing.T) {
 			err:  config.ErrRegexTooLarge,
 			want: "rule 1 path (10001 > 10000)",
 		},
-		// The bootstrap holds the method between "^" and "$". RE2 drops
-		// both anchors, and a program that starts with "^" does not hold
-		// the loop that skips the text before a match.
+		// The bootstrap holds the method as it is, so RE2 adds the same
+		// four instructions to its program.
 		"method with a program of the maximum size accepted": {
-			rule: config.HTTPRule{Method: large + "a{998}"},
+			rule: config.HTTPRule{Method: large + "a{996}"},
 		},
 		"method with a program larger than the limit rejected": {
-			rule: config.HTTPRule{Method: large + "a{999}"},
+			rule: config.HTTPRule{Method: large + "a{997}"},
 			err:  config.ErrRegexTooLarge,
 			want: "rule 1 method (10001 > 10000)",
 		},

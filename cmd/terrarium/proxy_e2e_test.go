@@ -2896,6 +2896,135 @@ func TestProxyE2EHTTPRuleControlCharacters(t *testing.T) {
 	}
 }
 
+// TestProxyE2EHTTPRuleOpenQuotes checks HTTP rules whose method, path,
+// or host ends inside a quote. A quote starts with "\Q" and ends with
+// the next "\E", and each character of a quote is a literal. The proxy
+// must match each request against the pattern of the policy, as Cilium
+// does. The method "\QGET" therefore matches a GET request.
+//
+// The proxy matches the whole method against the pattern of a rule, so
+// the method "GE" does not match a GET request. A route that holds the
+// method between "^" and "$" gives the same result for that method.
+// But the "$" of such a route is a literal after an open quote. The
+// route of the method "\QGET" then matches only the method "GET$".
+//
+//nolint:paralleltest // e2e tests bind fixed ports and run envoy subprocesses.
+func TestProxyE2EHTTPRuleOpenQuotes(t *testing.T) {
+	requireEnvoy(t)
+	requireUDPLoopback(t)
+
+	// The proxy forwards plain HTTP to port 80 only. Binding port 80
+	// needs CAP_NET_BIND_SERVICE or a permissive
+	// ip_unprivileged_port_start.
+	lc := net.ListenConfig{}
+
+	probe, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:80")
+	if err != nil {
+		t.Skipf("cannot bind 127.0.0.1:80: %v", err)
+	}
+
+	require.NoError(t, probe.Close())
+
+	startHTTPServer(t, "127.0.0.1:80", fixedBodyHandler(t, "upstream"))
+
+	dnsAddr := dnstest.StartServer(t, "127.0.0.1")
+
+	// A YAML single-quoted scalar holds each backslash as it is.
+	policy := "egress:\n" +
+		"  - toFQDNs:\n" +
+		"      - matchName: test.example\n" +
+		"    toPorts:\n" +
+		"      - ports:\n" +
+		"          - port: \"80\"\n" +
+		"        rules:\n" +
+		"          http:\n" +
+		"            - path: '/method/.*'\n" +
+		"              method: '\\QGET'\n" +
+		"            - path: '/alternative/.*'\n" +
+		"              method: 'HEAD|\\QPOST'\n" +
+		"            - path: '/part/.*'\n" +
+		"              method: 'GE'\n" +
+		"            - path: '/host/.*'\n" +
+		"              host: '\\Qtest.example'\n" +
+		"            - path: '/path/\\Qa.b'\n"
+
+	tests := map[string]struct {
+		method string
+		path   string
+		want   int
+	}{
+		"a method with an open quote forwards its method": {
+			method: http.MethodGet,
+			path:   "/method/a",
+			want:   http.StatusOK,
+		},
+		"a method with an open quote denies another method": {
+			method: http.MethodPost,
+			path:   "/method/a",
+			want:   http.StatusForbidden,
+		},
+		"an alternative with an open quote forwards its method": {
+			method: http.MethodPost,
+			path:   "/alternative/a",
+			want:   http.StatusOK,
+		},
+		"an alternative before an open quote forwards its method": {
+			method: http.MethodHead,
+			path:   "/alternative/a",
+			want:   http.StatusOK,
+		},
+		"an alternative with an open quote denies another method": {
+			method: http.MethodGet,
+			path:   "/alternative/a",
+			want:   http.StatusForbidden,
+		},
+		"a method that is the start of another method denies that method": {
+			method: http.MethodGet,
+			path:   "/part/a",
+			want:   http.StatusForbidden,
+		},
+		"a host with an open quote forwards its host": {
+			method: http.MethodGet,
+			path:   "/host/a",
+			want:   http.StatusOK,
+		},
+		"a path with an open quote forwards its path": {
+			method: http.MethodGet,
+			path:   "/path/a.b",
+			want:   http.StatusOK,
+		},
+		"a path with an open quote reads a dot as a literal": {
+			method: http.MethodGet,
+			path:   "/path/axb",
+			want:   http.StatusForbidden,
+		},
+	}
+
+	proxyURL, _ := startProxy(t, policy, dnsAddr)
+	client := proxyClient(t, proxyURL, x509.NewCertPool())
+
+	//nolint:paralleltest // The subtests share the proxy of the parent test.
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			req, err := http.NewRequestWithContext(
+				t.Context(), tt.method, "http://test.example"+tt.path, http.NoBody)
+			require.NoError(t, err)
+
+			resp, err := client.Do(req)
+			require.NoError(t, err)
+
+			defer func() {
+				assert.NoError(t, resp.Body.Close())
+			}()
+
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+
+			assert.Equal(t, tt.want, resp.StatusCode, string(body))
+		})
+	}
+}
+
 //nolint:paralleltest // e2e tests run envoy subprocesses.
 func TestProxyE2EBlocked(t *testing.T) {
 	requireEnvoy(t)
@@ -4885,7 +5014,7 @@ func TestProxyBootstrapHTTPRuleLargePatterns(t *testing.T) {
 			rule: config.HTTPRule{Path: large + "a{996}"},
 		},
 		"method with a program of the maximum size": {
-			rule: config.HTTPRule{Method: large + "a{998}"},
+			rule: config.HTTPRule{Method: large + "a{996}"},
 		},
 		"host with a program of the maximum size": {
 			rule: config.HTTPRule{Host: large + "a{992}"},
