@@ -3911,6 +3911,53 @@ func TestProxyE2EStatsDefaultSocket(t *testing.T) {
 	}, 15*time.Second, 250*time.Millisecond)
 }
 
+// TestProxyE2EStatsWithoutAccessLogServer checks a proxy whose event
+// store does not open, and a proxy whose access log socket does not
+// bind. Each proxy must still serve its listen address and enforce its
+// policy. Its Envoy must run a bootstrap that holds neither an access
+// logger nor the access log cluster.
+//
+// That Envoy is the second one that the proxy starts. The test
+// therefore also shows that the second Envoy binds the address that
+// the first one held.
+//
+// The test replaces the default logger, which is incompatible with
+// t.Parallel().
+//
+//nolint:paralleltest,tparallel // see comment above.
+func TestProxyE2EStatsWithoutAccessLogServer(t *testing.T) {
+	requireEnvoy(t)
+
+	tests := map[string]struct {
+		badPath   bool
+		badSocket bool
+	}{
+		"no event store":          {badPath: true},
+		"socket that cannot bind": {badSocket: true},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			logs := captureLogs(t)
+
+			proxyURL, usr := startProxy(t, proxyStatsPolicy(t, tt.badPath, tt.badSocket), "")
+			client := proxyClient(t, proxyURL, x509.NewCertPool())
+
+			port, err := strconv.Atoi(proxyURL.Port())
+			require.NoError(t, err)
+
+			bootstrapPath := proxyBootstrapPath(usr, proxyOptions{bindAddress: "127.0.0.1", httpPort: port})
+
+			assert.Empty(t, accessLogMarkersIn(t, bootstrapPath))
+			assert.Contains(t, logs.String(), noAccessLogServerWarning)
+
+			// The policy allows only its domain on port 443.
+			assert.Equal(t, http.StatusForbidden,
+				getStatus(t, client, "http://denied.example/"))
+		})
+	}
+}
+
 // proxyEvent holds the fields of an Envoy event that
 // [TestProxyE2EStatsEvents] compares.
 type proxyEvent struct {

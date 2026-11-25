@@ -267,7 +267,7 @@ func proxyEnvoyArgs(goos, bootstrapPath, logLevel, logPath string) []string {
 // request headers. Envoy appends to the file, so an existing file keeps
 // its contents and its mode.
 func prepareProxyEnvoyLog(path string) error {
-	err := os.MkdirAll(filepath.Dir(path), 0o755)
+	err := os.MkdirAll(filepath.Dir(path), 0o755) //nolint:gosec // G703: log path from the config or from CLI flags.
 	if err != nil {
 		return fmt.Errorf("creating envoy log directory: %w", err)
 	}
@@ -367,10 +367,45 @@ func guardProxyFile(ctx context.Context, guard *envoyGuard, path string) {
 	}
 }
 
+// generatedProxy holds what one call of [GenerateProxy] derived from
+// the policy of a user. [generatedProxy.omitAccessLoggers] writes the
+// bootstrap of that call again from it.
+//
+// Create instances with [GenerateProxy].
+type generatedProxy struct {
+	// The parsed policy.
+	cfg *config.Config
+
+	// The path of the bootstrap.
+	bootstrapPath string
+
+	// The directory of the MITM leaves that the bootstrap names. It
+	// is empty for a policy without L7 rules.
+	certsDir string
+
+	// The CA bundle that the bootstrap names. Envoy verifies upstream
+	// servers with it.
+	caBundlePath string
+
+	// The probe token of the bootstrap.
+	probeToken string
+
+	// The resolvers of the bootstrap.
+	resolvers []netip.AddrPort
+
+	// The access loggers of the bootstrap that bootstrapPath holds.
+	// [generatedProxy.omitAccessLoggers] disables them.
+	als alsConfig
+
+	// The options of the call. They hold the listen address of the
+	// front listener.
+	opts proxyOptions
+}
+
 // GenerateProxy reads the policy from usr.ConfigPath and generates
 // MITM certs for restricted rules. It writes the proxy-mode Envoy
-// bootstrap and exports the CA files that opts names, then returns the
-// parsed config and the bootstrap path.
+// bootstrap and exports the CA files that opts names. The returned
+// [generatedProxy] holds the parsed config and the bootstrap path.
 //
 // The proxy reuses the CA in usr.CADir across runs, so clients that
 // trust it keep working after a restart. See [exportCA] for the files
@@ -379,20 +414,20 @@ func guardProxyFile(ctx context.Context, guard *envoyGuard, path string) {
 // See [GenerateProxyEnvoyFromConfig] for the probeToken argument.
 func GenerateProxy(
 	ctx context.Context, usr *config.User, opts proxyOptions, probeToken string,
-) (*config.Config, string, error) {
+) (*generatedProxy, error) {
 	data, err := os.ReadFile(usr.ConfigPath)
 	if err != nil {
-		return nil, "", fmt.Errorf("reading config: %w", err)
+		return nil, fmt.Errorf("reading config: %w", err)
 	}
 
 	cfg, err := parseConfig(ctx, data)
 	if err != nil {
-		return nil, "", fmt.Errorf("parsing config: %w", err)
+		return nil, fmt.Errorf("parsing config: %w", err)
 	}
 
 	resolvers, err := parseResolvers(opts.resolvers)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 
 	mitmRules := collectMITMRules(ctx, cfg)
@@ -403,14 +438,14 @@ func GenerateProxy(
 	if len(mitmRules) > 0 {
 		caPath, _, err = certs.LoadOrGenerateCA(usr.CADir)
 		if err != nil {
-			return nil, "", fmt.Errorf("loading CA: %w", err)
+			return nil, fmt.Errorf("loading CA: %w", err)
 		}
 
 		warnUntrustedCA(ctx, caPath)
 
 		err = certs.GenerateLeaves(mitmRules, usr.CADir, usr.CertsDir)
 		if err != nil {
-			return nil, "", fmt.Errorf("generating certs: %w", err)
+			return nil, fmt.Errorf("generating certs: %w", err)
 		}
 
 		certsDir = usr.CertsDir
@@ -422,28 +457,68 @@ func GenerateProxy(
 
 	err = exportCA(ctx, caPath, systemBundle, opts)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 
-	envoyConf, err := GenerateProxyEnvoyFromConfig(ctx, cfg, certsDir, systemBundle,
-		opts.bindAddress, opts.httpPort, resolvers, probeToken)
+	err = checkProxyPolicy(ctx, cfg, cfg.ResolveOpenPortRules(ctx))
 	if err != nil {
-		return nil, "", fmt.Errorf("generating envoy config: %w", err)
+		return nil, fmt.Errorf("generating envoy config: %w", err)
 	}
 
-	path := proxyBootstrapPath(usr, opts)
+	gen := &generatedProxy{
+		cfg:           cfg,
+		bootstrapPath: proxyBootstrapPath(usr, opts),
+		certsDir:      certsDir,
+		caBundlePath:  systemBundle,
+		probeToken:    probeToken,
+		resolvers:     resolvers,
+		als:           newALSConfig(ctx, cfg, proxyStatsSocket(cfg, opts)),
+		opts:          opts,
+	}
 
-	err = os.MkdirAll(filepath.Dir(path), 0o755)
+	err = gen.writeBootstrap(ctx)
 	if err != nil {
-		return nil, "", fmt.Errorf("creating envoy config directory: %w", err)
+		return nil, err
 	}
 
-	err = os.WriteFile(path, []byte(envoyConf), 0o644) //nolint:gosec // G306: config, not a secret.
+	return gen, nil
+}
+
+// writeBootstrap writes the bootstrap of g, with the access loggers of
+// g, to the bootstrap path of g.
+func (g *generatedProxy) writeBootstrap(ctx context.Context) error {
+	envoyConf, err := generateProxyEnvoyBootstrap(ctx, g.cfg, g.certsDir, g.caBundlePath,
+		g.opts.bindAddress, g.opts.httpPort, g.resolvers, g.probeToken, g.als)
 	if err != nil {
-		return nil, "", fmt.Errorf("writing envoy config: %w", err)
+		return fmt.Errorf("generating envoy config: %w", err)
 	}
 
-	return cfg, path, nil
+	err = os.MkdirAll(filepath.Dir(g.bootstrapPath), 0o755)
+	if err != nil {
+		return fmt.Errorf("creating envoy config directory: %w", err)
+	}
+
+	err = os.WriteFile(g.bootstrapPath, []byte(envoyConf), 0o644) //nolint:gosec // G306: config, not a secret.
+	if err != nil {
+		return fmt.Errorf("writing envoy config: %w", err)
+	}
+
+	return nil
+}
+
+// omitAccessLoggers writes the bootstrap of g again, without the
+// access loggers and without the access log cluster. Every other part
+// of the bootstrap stays as [GenerateProxy] wrote it, so the bootstrap
+// keeps the probe token. It equals the bootstrap that [GenerateProxy]
+// writes for the same policy with stats disabled.
+//
+// [Proxy] calls it when its access log server does not run, and then
+// starts Envoy again. An Envoy that loads the access loggers connects
+// to a socket that no server binds.
+func (g *generatedProxy) omitAccessLoggers(ctx context.Context) error {
+	g.als = alsConfig{}
+
+	return g.writeBootstrap(ctx)
 }
 
 // exportCA writes the CA files that opts names. The caPath argument is
@@ -587,8 +662,10 @@ func writeFileAtomic(path string, data []byte) error {
 // of the CIDRs of the rule, and a forward proxy connects to the server
 // that the request names.
 //
-// When stats is enabled, the access loggers send to the socket that
-// [proxyStatsSocket] returns for bindAddress and httpPort. Each
+// When stats is enabled, the bootstrap holds access loggers and the
+// access log cluster. The access loggers send to the socket that
+// [proxyStatsSocket] returns for bindAddress and httpPort. See
+// [newALSConfig] for a socket path that is too long. Each
 // decision gives one log entry. The access loggers of the front
 // listener skip each request that the listener passes to an internal
 // listener, because the access loggers of the internal listener log
@@ -608,17 +685,38 @@ func GenerateProxyEnvoyFromConfig(
 	resolvers []netip.AddrPort,
 	probeToken string,
 ) (string, error) {
-	// Resolve open (toPorts-only) rules once; both the policy check and
-	// the filtered-mode assembly consume them.
-	openPortRules := cfg.ResolveOpenPortRules(ctx)
-
-	err := checkProxyPolicy(ctx, cfg, openPortRules)
+	err := checkProxyPolicy(ctx, cfg, cfg.ResolveOpenPortRules(ctx))
 	if err != nil {
 		return "", err
 	}
 
 	als := newALSConfig(ctx, cfg, proxyStatsSocket(cfg,
 		proxyOptions{bindAddress: bindAddress, httpPort: httpPort}))
+
+	return generateProxyEnvoyBootstrap(ctx, cfg, certsDir, caBundlePath,
+		bindAddress, httpPort, resolvers, probeToken, als)
+}
+
+// generateProxyEnvoyBootstrap builds the bootstrap that
+// [GenerateProxyEnvoyFromConfig] describes, with the access loggers of
+// als. The stats block of cfg does not select the access loggers of
+// that bootstrap. With an als that is not enabled, the bootstrap holds
+// neither an access logger nor the access log cluster.
+//
+// It does not run [checkProxyPolicy]. The caller runs that check
+// before the first bootstrap of cfg. A second bootstrap of the same
+// policy then does not log the warnings of the check again.
+func generateProxyEnvoyBootstrap(
+	ctx context.Context,
+	cfg *config.Config,
+	certsDir, caBundlePath string,
+	bindAddress string,
+	httpPort int,
+	resolvers []netip.AddrPort,
+	probeToken string,
+	als alsConfig,
+) (string, error) {
+	openPortRules := cfg.ResolveOpenPortRules(ctx)
 
 	params := envoy.ProxyListenerParams{
 		BindAddress: bindAddress,
@@ -651,7 +749,7 @@ func GenerateProxyEnvoyFromConfig(
 		// its first port, and the check rejects them on a port other
 		// than 80. Config validation already rejects them on a port
 		// that only a UDP entry lists.
-		err = cfg.CheckCIDRL7Ports(ctx, openTCP)
+		err := cfg.CheckCIDRL7Ports(ctx, openTCP)
 		if err != nil {
 			return "", fmt.Errorf("checking CIDR HTTP rules: %w", err)
 		}
@@ -974,6 +1072,24 @@ func newProbeToken() (string, error) {
 // the access log, and it drops them when the socket does not exist at
 // that flush.
 //
+// Proxy writes the bootstrap of that Envoy before it opens the socket.
+// With stats enabled and a socket path that [newALSConfig] accepts, the
+// bootstrap therefore holds access loggers. When the event store or the
+// socket does not open, Proxy logs a warning and serves without an
+// access log server. When the bootstrap holds access loggers, Proxy
+// then writes it again with [generatedProxy.omitAccessLoggers], stops
+// its Envoy, and starts a second Envoy with that bootstrap. The second
+// Envoy therefore does not connect to a socket that no server binds.
+// Proxy reports that it is ready only after the second Envoy answers
+// the probe. Each Envoy has the whole startup timeout for its answer.
+// When the bootstrap does not hold access loggers, Proxy keeps its
+// first Envoy.
+//
+// No Envoy holds the listen address between the exit of the first
+// Envoy and the start of the second one. Another process can take the
+// address then. For a second Envoy that does not serve the address,
+// Proxy returns the errors that it returns for a first Envoy.
+//
 // A proxy that records stats keeps Envoy running for a short time
 // after a signal or a cancellation of ctx. Envoy sends its buffered
 // events only at the next flush of the access log, and it drops them
@@ -1043,10 +1159,12 @@ func Proxy(ctx context.Context, usr *config.User, inst *envoybin.Installer, opts
 		return err
 	}
 
-	cfg, bootstrapPath, err := GenerateProxy(ctx, usr, opts, probeToken)
+	gen, err := GenerateProxy(ctx, usr, opts, probeToken)
 	if err != nil {
 		return err
 	}
+
+	cfg, bootstrapPath := gen.cfg, gen.bootstrapPath
 
 	envoyBin, err := resolveEnvoy(ctx, inst, proxyEnvoyPath(cfg, opts))
 	if err != nil {
@@ -1155,17 +1273,7 @@ func Proxy(ctx context.Context, usr *config.User, inst *envoybin.Installer, opts
 	// leave the binary busy.
 	proc, err := startEnvoyWhenFree(ctx, newCmd)
 	if err != nil {
-		if ctx.Err() != nil {
-			// The shutdown arrived before Envoy started. After ctx
-			// ends, startEnvoyWhenFree starts no command, and a
-			// start that returns an error leaves no process, so
-			// Proxy has no process to reap.
-			slog.InfoContext(ctx, "proxy: shut down")
-
-			return nil
-		}
-
-		return envoyBin.startError(err)
+		return proxyStartError(ctx, envoyBin, err)
 	}
 
 	// A connection to addr can reach a process that took addr after
@@ -1178,8 +1286,7 @@ func Proxy(ctx context.Context, usr *config.User, inst *envoybin.Installer, opts
 	// wait for.
 	var flushWait time.Duration
 
-	switch {
-	case err == nil:
+	if err == nil {
 		// Only the proxy whose Envoy serves addr opens the event
 		// store and the access log socket. A second proxy on addr can
 		// share those paths with the first proxy, and opening the
@@ -1215,7 +1322,9 @@ func Proxy(ctx context.Context, usr *config.User, inst *envoybin.Installer, opts
 		recordPolicySnapshot(ctx, store, cfg, usr.ConfigPath)
 
 		accessLogSrv := openProxyAccessLog(ctx, cfg, store, opts)
-		if accessLogSrv != nil {
+
+		switch {
+		case accessLogSrv != nil:
 			defer accessLogSrv.Shutdown(context.WithoutCancel(ctx))
 
 			// The shutdown of the server removes the socket. The
@@ -1225,8 +1334,41 @@ func Proxy(ctx context.Context, usr *config.User, inst *envoybin.Installer, opts
 			guardProxyFile(ctx, guard, proxyStatsSocket(cfg, opts))
 
 			flushWait = accessLogFlushWait(cfg, envoySettings.DrainTimeout.Duration)
-		}
 
+		case gen.als.enabled:
+			// The Envoy that answered the probe loaded access loggers
+			// whose cluster names a socket that no server binds. An
+			// Envoy reads its bootstrap only when it starts, so the
+			// proxy replaces that Envoy with one whose bootstrap
+			// does not hold an access logger.
+			slog.WarnContext(ctx, "stats: no access log server, starting envoy again without access loggers",
+				slog.String("socket", gen.als.socket))
+
+			err = gen.omitAccessLoggers(ctx)
+			if err != nil {
+				stopEnvoy(ctx, proc, envoySettings.DrainTimeout.Duration)
+
+				return fmt.Errorf("removing the access loggers of the bootstrap: %w", err)
+			}
+
+			// The second Envoy binds addr only after the first one
+			// has exited.
+			stopEnvoy(ctx, proc, envoySettings.DrainTimeout.Duration)
+
+			proc, err = startEnvoyWhenFree(ctx, newCmd)
+			if err != nil {
+				return proxyStartError(ctx, envoyBin, err)
+			}
+
+			// Another process can take addr while no Envoy holds it,
+			// so wait for the probe answer of the second Envoy.
+			err = waitForProxyListener(ctx, addr, probeToken, proc.exited,
+				envoySettings.StartupTimeout.Duration)
+		}
+	}
+
+	switch {
+	case err == nil:
 		if usr.ReadyFile != "" {
 			// The guard learns the path before the file exists, so
 			// the file never exists without a guard for it. Proxy
@@ -1302,6 +1444,25 @@ func Proxy(ctx context.Context, usr *config.User, inst *envoybin.Installer, opts
 	return ErrEnvoyNotRunning
 }
 
+// proxyStartError returns the result of a [Proxy] whose Envoy did not
+// start, from the error err of [startEnvoyWhenFree].
+//
+// The result is nil when ctx has ended, because the shutdown then
+// arrived before Envoy started. After ctx ends, [startEnvoyWhenFree]
+// does not start a command, and a start that returns an error does not
+// leave a process. [Proxy] therefore does not have a process to reap.
+// For every other start, the result is the [envoyBinary.startError] of
+// bin for err.
+func proxyStartError(ctx context.Context, bin *envoyBinary, err error) error {
+	if ctx.Err() == nil {
+		return bin.startError(err)
+	}
+
+	slog.InfoContext(ctx, "proxy: shut down")
+
+	return nil
+}
+
 // openProxyEventStore opens the SQLite event store when stats is
 // enabled. Unlike the container-mode variant, no ownership changes
 // are needed: everything runs as the invoking user. On failure it
@@ -1355,7 +1516,9 @@ func openProxyEventStore(
 // opts when stats is enabled. See [proxyStatsSocket] for the socket
 // path. The invoking user can create the default socket without root.
 // On failure it logs and returns nil, so stats ingestion never blocks
-// the data plane.
+// the data plane. It also returns nil for a nil store. When it returns
+// nil and the bootstrap of [Proxy] holds access loggers, [Proxy] starts
+// Envoy again without them. See [Proxy].
 //
 // The socket has mode 0o600. Envoy runs as the invoking user in proxy
 // mode, so the owner is the only user who must connect. The default

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -17,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -842,13 +844,13 @@ func TestGenerateProxyReusesCA(t *testing.T) {
 		caBundleOut: filepath.Join(dir, "out", "bundle.pem"),
 	}
 
-	_, _, err := GenerateProxy(t.Context(), usr, opts, "")
+	_, err := GenerateProxy(t.Context(), usr, opts, "")
 	require.NoError(t, err)
 
 	first, err := os.ReadFile(opts.caOut)
 	require.NoError(t, err)
 
-	_, _, err = GenerateProxy(t.Context(), usr, opts, "")
+	_, err = GenerateProxy(t.Context(), usr, opts, "")
 	require.NoError(t, err)
 
 	second, err := os.ReadFile(opts.caOut)
@@ -858,6 +860,88 @@ func TestGenerateProxyReusesCA(t *testing.T) {
 	bundle, err := os.ReadFile(opts.caBundleOut)
 	require.NoError(t, err)
 	assert.True(t, bytes.HasSuffix(bundle, first), "bundle must end with the MITM CA")
+}
+
+// TestGeneratedProxyOmitAccessLoggers checks the bootstrap that
+// [generatedProxy.omitAccessLoggers] writes for a policy that enables
+// stats. That bootstrap must equal the bootstrap that [GenerateProxy]
+// writes for the same policy with stats disabled. So it holds neither
+// an access logger nor the access log cluster. It names the same probe
+// token, the same leaves, and the same roots file.
+//
+// The call must not log the warnings of [checkProxyPolicy] a second
+// time.
+//
+// The test replaces the default logger, which is incompatible with
+// t.Parallel().
+//
+//nolint:paralleltest // see comment above.
+func TestGeneratedProxyOmitAccessLoggers(t *testing.T) {
+	const (
+		stats = "stats:\n  enabled: true\n  socket: /run/terrarium-test/accesslog.sock\n"
+		token = "0123456789abcdef0123456789abcdef"
+
+		cidrWarning = "toCIDR/toCIDRSet rules are not enforced by the forward proxy"
+	)
+
+	tests := map[string]struct {
+		policy string
+		// needsBundle is true for a policy whose bootstrap names a
+		// roots file, which [GenerateProxy] finds on the system.
+		needsBundle bool
+		// wantWarnings is the number of times that both calls
+		// together must log [cidrWarning].
+		wantWarnings int
+	}{
+		"port rule": {
+			policy: portPolicy,
+		},
+		"L7 rule": {
+			policy:      mitmPolicy,
+			needsBundle: true,
+		},
+		"rule that the proxy does not enforce": {
+			policy:       portPolicy + "  - toCIDR:\n      - 192.0.2.0/24\n",
+			wantWarnings: 1,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			if tt.needsBundle && certs.FindCABundle() == "" {
+				t.Skip("no system CA bundle")
+			}
+
+			logs := captureLogs(t)
+
+			usr := stubProxyUser(t, t.TempDir(), tt.policy+stats)
+			opts := proxyOptions{bindAddress: loopbackIPv4, httpPort: 8080}
+
+			gen, err := GenerateProxy(t.Context(), usr, opts, token)
+			require.NoError(t, err)
+			require.Equal(t, accessLogMarkers, accessLogMarkersIn(t, gen.bootstrapPath))
+
+			require.NoError(t, gen.omitAccessLoggers(t.Context()))
+
+			after, err := os.ReadFile(gen.bootstrapPath)
+			require.NoError(t, err)
+
+			assert.Equal(t, tt.wantWarnings, strings.Count(logs.String(), cidrWarning))
+
+			// The same directories hold the leaves of both policies,
+			// so the two bootstraps name the same paths.
+			require.NoError(t, os.WriteFile(usr.ConfigPath, []byte(tt.policy), 0o600))
+
+			without, err := GenerateProxy(t.Context(), usr, opts, token)
+			require.NoError(t, err)
+			require.Equal(t, gen.bootstrapPath, without.bootstrapPath)
+
+			want, err := os.ReadFile(without.bootstrapPath)
+			require.NoError(t, err)
+			assert.Contains(t, string(want), token)
+			assert.Equal(t, string(want), string(after))
+		})
+	}
 }
 
 // TestGenerateProxyWarnsICMPFamilyMismatch replaces the default
@@ -879,7 +963,7 @@ func TestGenerateProxyWarnsICMPFamilyMismatch(t *testing.T) {
 	}
 	opts := proxyOptions{bindAddress: "127.0.0.1", httpPort: 8080}
 
-	_, _, err := GenerateProxy(t.Context(), usr, opts, "")
+	_, err := GenerateProxy(t.Context(), usr, opts, "")
 	require.NoError(t, err)
 
 	out := logs.String()
@@ -1383,6 +1467,454 @@ func TestProxyShutdownFlushWait(t *testing.T) {
 				"envoy must keep running until its last flush")
 			assert.Contains(t, logs.String(), waitLog)
 			assert.Contains(t, logs.String(), "wait="+tt.want.String())
+		})
+	}
+}
+
+// noAccessLogServerWarning is the warning that [Proxy] logs before it
+// starts Envoy again without access loggers.
+const noAccessLogServerWarning = "stats: no access log server, starting envoy again without access loggers"
+
+// proxyStatsPolicy returns a policy that enables stats. The policy has
+// the rule of [portPolicy], so its bootstrap holds each string of
+// [accessLogMarkers] when it holds access loggers.
+//
+// With badPath, the event store of the policy does not open, because
+// its path sits below a regular file. With badSocket, the access log
+// socket of the policy does not bind for the same reason. Without
+// them, a proxy opens both. Each socket path is short enough for a
+// Unix socket.
+func proxyStatsPolicy(t *testing.T, badPath, badSocket bool) string {
+	t.Helper()
+
+	dir := shortTempDir(t)
+
+	file := filepath.Join(dir, "file")
+	require.NoError(t, os.WriteFile(file, nil, 0o600))
+
+	dbPath := filepath.Join(dir, "stats.db")
+	if badPath {
+		dbPath = filepath.Join(file, "stats.db")
+	}
+
+	socket := filepath.Join(dir, "accesslog.sock")
+	if badSocket {
+		socket = filepath.Join(file, "accesslog.sock")
+	}
+
+	return "stats:\n" +
+		"  enabled: true\n" +
+		"  path: " + dbPath + "\n" +
+		"  socket: " + socket + "\n" +
+		portPolicy
+}
+
+// TestProxyStartsEnvoyAgainWithoutAccessLoggers checks the Envoy that
+// [Proxy] runs when it reports that it is ready. The bootstrap of that
+// Envoy must hold access loggers and the access log cluster only when
+// the access log server of the proxy runs. Otherwise Envoy connects to
+// a socket that no server binds.
+//
+// The server does not run when the event store does not open, and when
+// the socket does not bind. The proxy learns both only after its Envoy
+// answers the probe. It must then write the bootstrap again and replace
+// that Envoy with a second one. The first Envoy must have exited by
+// then, because both bind the listen address. A proxy whose socket path
+// is too long for a Unix socket starts its first Envoy without access
+// loggers, so it must keep that Envoy.
+//
+// The stub envoy never listens, so the test answers the probe of both
+// stubs. The test replaces the default logger and sets PATH for the
+// whole process, which is incompatible with t.Parallel().
+//
+//nolint:paralleltest,tparallel // see comment above.
+func TestProxyStartsEnvoyAgainWithoutAccessLoggers(t *testing.T) {
+	tests := map[string]struct {
+		// statsOff is true for a policy that does not enable stats.
+		// Every other policy comes from [proxyStatsPolicy].
+		statsOff bool
+		// badPath and badSocket are the arguments of
+		// [proxyStatsPolicy].
+		badPath   bool
+		badSocket bool
+		// longSocket is true for a stats.socket that is too long for
+		// a Unix socket. The bootstrap of the first Envoy then does
+		// not hold access loggers.
+		longSocket bool
+		// wantRestart is true when the proxy must start a second
+		// Envoy, whose bootstrap does not hold access loggers.
+		wantRestart bool
+	}{
+		"server starts": {},
+		"no event store": {
+			badPath:     true,
+			wantRestart: true,
+		},
+		"socket that cannot bind": {
+			badSocket:   true,
+			wantRestart: true,
+		},
+		"stats disabled": {
+			statsOff: true,
+		},
+		"socket too long": {
+			longSocket: true,
+		},
+		"socket too long and no event store": {
+			badPath:    true,
+			longSocket: true,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			logs := captureLogs(t)
+			started, args := stubEnvoy(t)
+
+			policy := portPolicy
+			if !tt.statsOff {
+				policy = proxyStatsPolicy(t, tt.badPath, tt.badSocket)
+			}
+
+			if tt.longSocket {
+				policy = regexp.MustCompile(`(?m)^ {2}socket: .*$`).ReplaceAllLiteralString(policy,
+					"  socket: /"+strings.Repeat("a", accesslog.MaxSocketPathLen))
+			}
+
+			dir := t.TempDir()
+			usr := stubProxyUser(t, dir, policy)
+			usr.ReadyFile = filepath.Join(dir, "ready")
+
+			opts := proxyOptions{
+				envoyPath:   envoyCommand,
+				bindAddress: loopbackIPv4,
+				httpPort:    freePort(t),
+			}
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			errCh := make(chan error, 1)
+
+			go func() {
+				errCh <- Proxy(ctx, usr, noManagedEnvoy(), opts)
+			}()
+
+			requireStubStarted(t, started)
+
+			first := stubPID(t, started)
+			bootstrapPath := proxyBootstrapPath(usr, opts)
+
+			// The proxy opens the event store and the socket only
+			// after the probe answer. So the first Envoy loads the
+			// access loggers of every policy that enables stats with
+			// a socket path that fits a Unix socket.
+			var wantFirst []string
+
+			if !tt.statsOff && !tt.longSocket {
+				wantFirst = accessLogMarkers
+			}
+
+			require.Equal(t, wantFirst, accessLogMarkersIn(t, bootstrapPath))
+
+			serveProxyProbe(t, started, usr, opts)
+			requireReadyFile(t, usr.ReadyFile)
+
+			if tt.wantRestart {
+				// The second stub can write its started file after
+				// the test has answered its probe.
+				require.Eventually(t, func() bool {
+					data, err := os.ReadFile(started) //nolint:gosec // test fixture path.
+					if err != nil {
+						return false
+					}
+
+					pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+
+					return err == nil && pid != first
+				}, 15*time.Second, 10*time.Millisecond, "the proxy did not start a second envoy")
+
+				require.ErrorIs(t, syscall.Kill(first, 0), syscall.ESRCH,
+					"the first envoy must not run beside the second one")
+
+				assert.Empty(t, accessLogMarkersIn(t, bootstrapPath))
+				assert.Contains(t, logs.String(), "level=WARN msg=\""+noAccessLogServerWarning+"\"")
+
+				secondArgs, err := os.ReadFile(args) //nolint:gosec // test fixture path.
+				require.NoError(t, err)
+				assert.Contains(t, string(secondArgs), bootstrapPath+"\n",
+					"the second envoy must load the bootstrap without access loggers")
+			} else {
+				assert.Equal(t, first, stubPID(t, started), "the proxy must keep its first envoy")
+				assert.Equal(t, wantFirst, accessLogMarkersIn(t, bootstrapPath))
+				assert.NotContains(t, logs.String(), noAccessLogServerWarning)
+			}
+
+			bootstrap, err := os.ReadFile(bootstrapPath)
+			require.NoError(t, err)
+			assert.Contains(t, string(bootstrap), mitmDomain, "the bootstrap must still hold the policy")
+			assert.Equal(t, stubProbeToken(t, started), bootstrapProbeToken(t, usr, opts),
+				"the bootstrap must still hold the probe token")
+
+			cancel()
+			requireProxyShutDown(t, errCh)
+			requireStubStopped(t, started)
+
+			assert.NoFileExists(t, usr.ReadyFile, "shutdown must remove the ready file")
+		})
+	}
+}
+
+// TestProxyListenAddressTakenBetweenEnvoys checks that [Proxy] returns
+// [ErrListenAddressUnavailable] when another process serves the listen
+// address after the proxy stopped its first Envoy. The proxy starts a
+// second Envoy without access loggers when its event store does not
+// open. No Envoy holds the address between the two. The proxy must
+// stop the second Envoy and must not signal readiness.
+//
+// The stub envoy never listens. The test answers the probe of the
+// first stub as its Envoy does, and each later probe as an Envoy with
+// the bootstrap of another proxy does.
+//
+//nolint:paralleltest // sets PATH for the whole process.
+func TestProxyListenAddressTakenBetweenEnvoys(t *testing.T) {
+	started, _ := stubEnvoy(t)
+
+	dir := t.TempDir()
+	usr := stubProxyUser(t, dir, proxyStatsPolicy(t, true, false))
+	usr.ReadyFile = filepath.Join(dir, "ready")
+
+	opts := proxyOptions{
+		envoyPath:   envoyCommand,
+		bindAddress: loopbackIPv4,
+		httpPort:    freePort(t),
+	}
+
+	errCh := make(chan error, 1)
+
+	go func() {
+		errCh <- Proxy(t.Context(), usr, noManagedEnvoy(), opts)
+	}()
+
+	requireStubStarted(t, started)
+
+	path := "/" + bootstrapProbeToken(t, usr, opts)
+	body := stubProbeToken(t, started)
+
+	var probes atomic.Int64
+
+	serveProxyPort(t, opts, func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != envoy.ProxyProbeHost || r.URL.Path != path || probes.Add(1) > 1 {
+			w.WriteHeader(http.StatusNotFound)
+
+			return
+		}
+
+		_, err := w.Write([]byte(body))
+		assert.NoError(t, err)
+	})
+
+	select {
+	case err := <-errCh:
+		require.ErrorIs(t, err, ErrListenAddressUnavailable)
+		require.NotErrorIs(t, err, ErrEnvoyNotRunning)
+
+	case <-time.After(15 * time.Second):
+		t.Fatal("proxy did not return")
+	}
+
+	assert.Greater(t, probes.Load(), int64(1), "the proxy must wait for the probe answer of the second envoy")
+	requireStubStopped(t, started)
+	assert.NoFileExists(t, usr.ReadyFile, "a proxy that does not serve its address must not signal readiness")
+	assert.Empty(t, accessLogMarkersIn(t, proxyBootstrapPath(usr, opts)))
+}
+
+// hookHandler passes each record to its handler. Before it passes a
+// record whose message is msg, it calls hook. The hook therefore runs
+// in the goroutine that logs the record, before the code after the log
+// call.
+type hookHandler struct {
+	slog.Handler
+
+	msg  string
+	hook func()
+}
+
+// Handle passes r to the handler of h. When the message of r is the
+// msg of h, it calls the hook of h first.
+func (h *hookHandler) Handle(ctx context.Context, r slog.Record) error {
+	if r.Message == h.msg {
+		h.hook()
+	}
+
+	return h.Handler.Handle(ctx, r) //nolint:wrapcheck // test handler.
+}
+
+// WithAttrs returns a [hookHandler] with the hook of h.
+func (h *hookHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &hookHandler{Handler: h.Handler.WithAttrs(attrs), msg: h.msg, hook: h.hook}
+}
+
+// WithGroup returns a [hookHandler] with the hook of h.
+func (h *hookHandler) WithGroup(name string) slog.Handler {
+	return &hookHandler{Handler: h.Handler.WithGroup(name), msg: h.msg, hook: h.hook}
+}
+
+// TestProxyEnvoyRestartFails checks what [Proxy] does when it cannot
+// replace its first Envoy with one whose bootstrap does not hold access
+// loggers. The event store of the policy does not open, so the proxy
+// writes the bootstrap again and starts a second Envoy.
+//
+// Each case breaks a step of that restart when the proxy logs
+// [noAccessLogServerWarning]. The proxy logs that warning after the
+// probe answer of the first stub and before the rewrite of the
+// bootstrap. In each case the
+// proxy must stop the first Envoy, must not start another one, and
+// must not signal readiness.
+//
+// The stub ignores SIGTERM. The end of the context of Envoy when Proxy
+// returns therefore does not end the stub. Only the stop of Envoy in
+// Proxy ends it, with SIGKILL after the drain timeout. So the stub has
+// exited when Proxy returns only when Proxy stopped it.
+//
+// The test replaces the default logger and sets PATH for the whole
+// process, which is incompatible with t.Parallel().
+//
+//nolint:paralleltest,tparallel // see comment above.
+func TestProxyEnvoyRestartFails(t *testing.T) {
+	type restart struct {
+		bootstrapPath string
+		stubPath      string
+		cancel        context.CancelFunc
+	}
+
+	tests := map[string]struct {
+		// atRestart breaks the restart. The proxy calls it when it
+		// logs [noAccessLogServerWarning].
+		atRestart func(t *testing.T, r restart)
+		// err is a string that the error of Proxy holds. It is empty
+		// when Proxy must return nil.
+		err string
+		// errIs is an error that the error of Proxy wraps.
+		errIs error
+		// wantRewrite is true when the proxy must have written the
+		// bootstrap without access loggers.
+		wantRewrite bool
+	}{
+		"bootstrap that cannot be written": {
+			atRestart: func(t *testing.T, r restart) {
+				t.Helper()
+
+				// A directory at the path of the bootstrap fails the
+				// write, also for root.
+				assert.NoError(t, os.Remove(r.bootstrapPath))
+				assert.NoError(t, os.Mkdir(r.bootstrapPath, 0o755))
+			},
+			err:   "removing the access loggers of the bootstrap",
+			errIs: syscall.EISDIR,
+		},
+		"binary that does not start": {
+			atRestart: func(t *testing.T, r restart) {
+				t.Helper()
+
+				// The first stub runs sleep, so it keeps running
+				// without its script.
+				assert.NoError(t, os.Remove(r.stubPath))
+			},
+			err:         "starting envoy ",
+			errIs:       os.ErrNotExist,
+			wantRewrite: true,
+		},
+		"shutdown before the second start": {
+			atRestart: func(t *testing.T, r restart) {
+				t.Helper()
+
+				r.cancel()
+			},
+			wantRewrite: true,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			logs := captureLogs(t)
+			started, _ := stubEnvoy(t)
+			stubPath := filepath.Join(filepath.Dir(started), envoyCommand)
+
+			// A signal that a process ignores stays ignored when it
+			// executes sleep.
+			stub, _, _ := stubEnvoyScript(filepath.Dir(started))
+			stub = strings.Replace(stub, "#!/bin/sh\n", "#!/bin/sh\ntrap '' TERM\n", 1)
+			require.NoError(t, os.WriteFile(stubPath, []byte(stub), 0o755))
+
+			dir := t.TempDir()
+			policy := proxyStatsPolicy(t, true, false) + "envoy:\n  drainTimeout: 300ms\n"
+			usr := stubProxyUser(t, dir, policy)
+			usr.ReadyFile = filepath.Join(dir, "ready")
+
+			opts := proxyOptions{
+				envoyPath:   envoyCommand,
+				bindAddress: loopbackIPv4,
+				httpPort:    freePort(t),
+			}
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			r := restart{
+				bootstrapPath: proxyBootstrapPath(usr, opts),
+				stubPath:      stubPath,
+				cancel:        cancel,
+			}
+
+			var hooked atomic.Bool
+
+			slog.SetDefault(slog.New(&hookHandler{
+				Handler: slog.Default().Handler(),
+				msg:     noAccessLogServerWarning,
+				hook: func() {
+					hooked.Store(true)
+					tt.atRestart(t, r)
+				},
+			}))
+
+			errCh := make(chan error, 1)
+
+			go func() {
+				errCh <- Proxy(ctx, usr, noManagedEnvoy(), opts)
+			}()
+
+			requireStubStarted(t, started)
+
+			first := stubPID(t, started)
+
+			serveProxyProbe(t, started, usr, opts)
+
+			var err error
+
+			select {
+			case err = <-errCh:
+			case <-time.After(15 * time.Second):
+				t.Fatal("proxy did not return")
+			}
+
+			require.True(t, hooked.Load(), "the proxy did not try to start envoy again")
+
+			if tt.err == "" {
+				require.NoError(t, err)
+				assert.Contains(t, logs.String(), "proxy: shut down")
+			} else {
+				require.ErrorContains(t, err, tt.err)
+				require.ErrorIs(t, err, tt.errIs)
+			}
+
+			assert.Equal(t, first, stubPID(t, started), "the proxy must not start a second envoy")
+			requireStubStopped(t, started)
+			assert.NoFileExists(t, usr.ReadyFile, "a proxy without a second envoy must not signal readiness")
+
+			if tt.wantRewrite {
+				assert.Empty(t, accessLogMarkersIn(t, r.bootstrapPath))
+			}
 		})
 	}
 }
@@ -2298,8 +2830,10 @@ func TestGenerateProxyBootstrapPerListenAddress(t *testing.T) {
 	paths := make([]string, 0, len(listens))
 
 	for _, opts := range listens {
-		_, path, err := GenerateProxy(t.Context(), usr, opts, "")
+		gen, err := GenerateProxy(t.Context(), usr, opts, "")
 		require.NoError(t, err)
+
+		path := gen.bootstrapPath
 
 		assert.Equal(t, dir, filepath.Dir(path))
 		assert.NotEqual(t, usr.EnvoyConfigPath, path, "the path must not be the container-mode bootstrap")

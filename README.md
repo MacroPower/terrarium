@@ -378,6 +378,21 @@ With `stats.enabled: true`, the proxy records Envoy events from the
 moment it creates the ready file. Envoy can answer a request earlier,
 and the proxy might not record that request.
 
+The proxy opens the stats database and binds the access log socket only
+after its Envoy answers on the listen address. When the proxy cannot
+open the database or bind the socket, it logs a warning that names the
+path. When its Envoy runs with access loggers, the proxy then stops
+Envoy. It starts Envoy again without access loggers, so Envoy does not
+connect to the socket.
+
+The proxy creates the ready file after the second Envoy answers on the
+listen address. The address is free between the exit of the first
+Envoy and the start of the second one. When another process takes the
+address then, the proxy exits with an error.
+
+A proxy whose `stats.socket` is too long for a Unix socket starts Envoy
+without access loggers, so it keeps that Envoy.
+
 After SIGINT, SIGTERM, or SIGHUP, a proxy with `stats.enabled: true` keeps Envoy
 running until Envoy has sent the events of the requests that it completed
 before the signal. Envoy sends its events one time in each
@@ -1407,15 +1422,17 @@ A Unix socket path holds at most 103 bytes on macOS and 107 bytes on Linux.
 For a longer `socket`, terrarium logs a warning that names the limit and
 records no Envoy events. Set `socket` to a shorter path.
 
-`terrarium init` and `terrarium daemon` still start and enforce the policy
-when they cannot open the database at `path` or bind `socket`. They log a
-warning that names the path. Without the database, they do not record events.
-Without the socket, they do not record Envoy events. In both cases, they
-start Envoy without access loggers, so Envoy does not connect to the socket.
+`terrarium init`, `terrarium daemon`, and `terrarium proxy` still start and
+enforce the policy when they cannot open the database at `path` or bind
+`socket`. They log a warning that names the path. Without the database, they
+do not record events. Without the socket, they do not record Envoy events. In
+both cases, their Envoy runs without access loggers, so Envoy does not connect
+to the socket. `terrarium proxy` starts Envoy a second time for that purpose,
+see [Use as a Claude Code proxy](#use-as-a-claude-code-proxy).
 
 A reload of the daemon does not open the database or bind the socket. To
 record the events again, remove the cause of the warning and restart the
-daemon.
+daemon or the proxy.
 
 Envoy sends its events one time in each `flushIntervalMs`, and it does not
 send the events that it still holds when it stops. Terrarium therefore keeps
