@@ -271,6 +271,29 @@ func TestValidate(t *testing.T) {
 			},
 			err: config.ErrPortCollidesWithProxyListener,
 		},
+		"FQDN port 6 maps to the FQDN TLS port": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "6", Protocol: "TCP"}}}},
+				}),
+			},
+			err: config.ErrPortCollidesWithProxyListener,
+		},
+		"open port 6 maps to the FQDN TLS port": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "6"}}}},
+				}),
+			},
+			err: config.ErrPortCollidesWithProxyListener,
+		},
+		"tcp forward port 6 maps to the FQDN TLS port": {
+			cfg: &config.Config{
+				TCPForwards: []config.TCPForward{{Port: 6, Host: "example.com"}},
+			},
+			err: config.ErrPortCollidesWithProxyListener,
+		},
 		"FQDN port 1 maps to the catch-all TCP port": {
 			cfg: &config.Config{
 				Egress: egressRules(config.EgressRule{

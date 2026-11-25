@@ -449,6 +449,15 @@ type PortRule struct {
 	// TLS connections to an address of the CIDRs whose SNI matches
 	// an entry. With toFQDNs, serverNames replaces the FQDN domains
 	// as the Envoy SNI allowlist.
+	//
+	// With toFQDNs, an entry with port 0 or without ports applies
+	// its serverNames on every TCP port. On a port without a
+	// listener of its own, Envoy passes only the TLS connections to
+	// an address of a domain of the rule whose SNI is a listed
+	// server name. Envoy accepts the server names of such entries of
+	// every rule with toFQDNs, because it does not learn which rule
+	// resolved the address. See
+	// [Config.ResolveCatchAllFQDNServerNames].
 	ServerNames []string `yaml:"serverNames,omitempty"`
 }
 
@@ -1153,28 +1162,46 @@ type FQDNRulePorts struct {
 
 // CatchAllFQDNRule is an FQDN egress rule that the firewall enforces
 // on every port with an ipset pair.
+//
+// A toPorts entry of the rule with serverNames allows only TLS
+// connections over TCP. It adds its server names to ServerNames, and
+// it does not count for AllProtocols, Protocols, or TCP.
 type CatchAllFQDNRule struct {
 	// Protocols lists the transport protocols that the firewall
-	// accepts to the domains of the rule. It is nil for a rule that
-	// allows every IP protocol, such as ICMP. A rule without toPorts
-	// allows every protocol, and so does a rule with a toPorts entry
-	// without ports. Every other catch-all rule holds only port 0,
-	// and Protocols then holds [ProtoTCP], [ProtoUDP], or both in
-	// that order. Port 0 with protocol ANY or without a protocol
-	// counts as both.
+	// accepts to the domains of the rule when AllProtocols is false.
+	// It holds [ProtoTCP], [ProtoUDP], or both in that order, by the
+	// port 0 entries of the rule. Port 0 with protocol ANY or without
+	// a protocol counts as both. Protocols is nil when AllProtocols
+	// is true, and when each toPorts entry of the rule has
+	// serverNames.
 	Protocols []string
+	// ServerNames holds the server names of the toPorts entries with
+	// serverNames that have no ports or have port 0. It holds each
+	// name one time, in sorted order. The firewall sends the TCP to
+	// the domains of the rule that no other NAT rule takes to the
+	// Envoy listener on [FQDNTLSPort]. That listener forwards only
+	// the TLS connections whose server name matches a name of
+	// [Config.ResolveCatchAllFQDNServerNames]. ServerNames is nil
+	// when TCP is true, because the rule then allows every TCP
+	// connection to its domains.
+	ServerNames []string
 	// RuleIndex counts the catch-all FQDN rules and names the ipset
 	// pair of the rule. See [CatchAllFQDNSetName].
 	RuleIndex int
 	// EgressIndex is the index of the rule in the egress list.
 	EgressIndex int
+	// AllProtocols reports whether the firewall accepts every IP
+	// protocol to the domains of the rule, such as ICMP. It is true
+	// for a rule without toPorts, and for a rule with a toPorts entry
+	// that has no ports.
+	AllProtocols bool
 	// TCP reports whether the rule allows TCP on every port without
 	// a serverNames restriction. It is true for a rule without
-	// toPorts. It is also true when a toPorts entry without
-	// serverNames has no ports or has port 0 with a protocol other
-	// than UDP. The firewall redirects the TCP of a rule with TCP set
-	// to the Envoy listener on [CIDRCatchAllPort]. That listener
-	// forwards the TCP and does not check the server name.
+	// toPorts. It is also true when a toPorts entry has no ports or
+	// has port 0 with a protocol other than UDP. The firewall
+	// redirects the TCP of a rule with TCP set to the Envoy listener
+	// on [CIDRCatchAllPort]. That listener forwards the TCP and does
+	// not check the server name.
 	TCP bool
 }
 

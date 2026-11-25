@@ -405,6 +405,13 @@ func (a alsConfig) tcpListenerLog(logName string) []envoy.AccessLog {
 // of the port then serves only the TCP to an address of the host, and
 // only the toFQDNs rules apply there.
 //
+// When a rule with toFQDNs applies serverNames on every port, the
+// bootstrap holds the listener of [envoy.BuildFQDNTLSListener] on
+// [config.FQDNTLSPort]. See
+// [config.Config.ResolveCatchAllFQDNServerNames]. The firewall sends
+// to that listener the TCP to the addresses of the domains of such a
+// rule, on each port without a listener of its own.
+//
 // With stats enabled, the bootstrap holds access loggers and the
 // access log cluster. The cluster names the socket of the config,
 // which defaults to [config.DefaultStatsSocket]. See [newALSConfig]
@@ -577,6 +584,16 @@ func generateEnvoyBootstrap(
 			als.tcpListenerLog("cidr_tls"),
 			als.httpListenerLog("cidr_tls_mitm"),
 			certsDir, vmMode))
+	}
+
+	// The listener for the TCP to the domains of the rules with
+	// toFQDNs that apply serverNames on every port. The firewall
+	// sends to it the TCP to the addresses of those domains, on each
+	// port without a listener of its own.
+	if names := cfg.ResolveCatchAllFQDNServerNames(); len(names) > 0 {
+		listeners = append(listeners, envoy.BuildFQDNTLSListener(
+			config.FQDNTLSPort, names,
+			als.tcpListenerLog("fqdn_tls"), vmMode))
 	}
 
 	// CIDR catch-all listener for forwarding TCP traffic via

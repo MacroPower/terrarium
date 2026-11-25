@@ -691,6 +691,40 @@ var vmTests = []vmTest{
 			pingDenied("target-allow", "fqdn-port-zero-tcp: ping to target-allow denied"),
 		},
 	},
+	// The serverNames of a toFQDNs rule without ports allow only the
+	// TLS connections to its domains. No rule names a port, so the
+	// firewall redirects the TCP to the domains to the FQDN TLS
+	// listener of Envoy. That listener forwards the connection with
+	// the server name of target-allow via original_dst. The connection
+	// to target-other fails because the rule does not list its server
+	// name. Plain HTTP and ping to target-allow fail because the rule
+	// allows only TLS. The services run on the remote host, because
+	// the firewall does not redirect TCP to an address of the VM to
+	// that listener.
+	{
+		name: "vm-fqdn-server-names",
+		config: `egress:
+  - toFQDNs:
+      - matchName: "target-allow"
+      - matchName: "target-other"
+    toPorts:
+      - serverNames:
+          - "target-allow"
+`,
+		services: []serviceSpec{
+			remoteNginxService("target-allow", defaultNginxConf),
+			remoteNginxService("target-other", defaultNginxConf),
+		},
+		assertions: []assertion{
+			httpsPassthrough("https://target-allow:443/", "OK", "fqdn-server-names: HTTPS to target-allow"),
+			networkDenied("https://target-other:443/",
+				"fqdn-server-names: HTTPS with a server name that the rule does not list denied"),
+			networkDenied("http://target-allow:80/", "fqdn-server-names: HTTP to target-allow denied"),
+		},
+		rootAssertions: []assertion{
+			pingDenied("target-allow", "fqdn-server-names: ping to target-allow denied"),
+		},
+	},
 	{
 		name: "vm-fqdn-multiple",
 		config: `egress:

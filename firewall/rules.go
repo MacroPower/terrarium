@@ -618,7 +618,9 @@ func addFilterRules(
 	// listener on [config.CIDRHTTPPort] does the same for each
 	// request that passes its HTTP rules, and the listener on
 	// [config.CIDRTLSPort] for each connection that passes its
-	// serverNames. In VM mode each of these
+	// serverNames. The listener on [config.FQDNTLSPort] does the same
+	// for each connection that passes the serverNames that the rules
+	// with toFQDNs apply on every port. In VM mode each of these
 	// listeners listens on its port of every address. Forwarded TCP
 	// to that port keeps its destination, so the FORWARD chain
 	// evaluates it. The INPUT chain drops the TCP to the port that
@@ -637,11 +639,17 @@ func addFilterRules(
 		originalDstPorts = append(originalDstPorts, port16(config.CIDRTLSPort))
 	}
 
+	if len(cfg.ResolveCatchAllFQDNServerNames()) > 0 {
+		originalDstPorts = append(originalDstPorts, port16(config.FQDNTLSPort))
+	}
+
 	// VM mode: NAT PREROUTING, FORWARD, and INPUT for forwarded
 	// container traffic.
 	if uids.VMMode {
-		addNATPreRouting(conn, table, resolvedPorts, openPortListeners, cidrHTTP, cidrTLSPorts, cfg.TCPForwards,
-			deny4, denyPortOnly, uids)
+		natPreRouting := addNATPreRouting(conn, table, resolvedPorts, openPortListeners, cidrHTTP, cidrTLSPorts,
+			cfg.TCPForwards, deny4, denyPortOnly, uids)
+		addFQDNTLSPreRouting(conn, table, natPreRouting, catchAllFQDNRules, catchAllSets,
+			cidr4, openPortRules, unrestricted)
 		addForwardChain(conn, table, terrariumChain)
 		addInputChain(conn, table, terrariumChain, originalDstPorts)
 	}

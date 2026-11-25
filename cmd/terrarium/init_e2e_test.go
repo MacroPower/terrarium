@@ -401,6 +401,7 @@ func TestInitE2EEnvoyListensOnBothLoopbacks(t *testing.T) {
 		"cidr catch-all": config.CIDRCatchAllPort,
 		"cidr http":      config.CIDRHTTPPort,
 		"cidr tls":       config.CIDRTLSPort,
+		"fqdn tls":       config.FQDNTLSPort,
 		"catch-all":      config.CatchAllProxyPort,
 	}
 
@@ -439,6 +440,11 @@ func TestInitE2EEnvoyListensOnBothLoopbacks(t *testing.T) {
 		"            protocol: TCP\n"+
 		"        serverNames:\n"+
 		"          - db.example.com\n"+
+		"  - toFQDNs:\n"+
+		"      - matchName: tls.example.com\n"+
+		"    toPorts:\n"+
+		"      - serverNames:\n"+
+		"          - tls.example.com\n"+
 		"  - toPorts:\n"+
 		"      - ports:\n"+
 		"          - port: \"9090\"\n"+

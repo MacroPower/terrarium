@@ -1750,12 +1750,13 @@ func isCatchAllFQDNRule(rule EgressRule) bool {
 
 // ResolveCatchAllFQDNRules returns the FQDN rules that
 // need all-port ipset-based enforcement (no toPorts or wildcard port 0
-// without L7). Each rule gets its own ipset pair. The Protocols field
-// of each rule lists the protocols that the firewall accepts to the
-// addresses of that pair. It is nil for a rule that allows every
-// protocol. The TCP field of each rule reports whether the firewall
-// also redirects the TCP of the rule to the Envoy listener on
-// [CIDRCatchAllPort]. Returns nil when egress is unrestricted,
+// without L7). Each rule gets its own ipset pair. The AllProtocols
+// field and the Protocols field of each rule give the protocols that
+// the firewall accepts to the addresses of that pair. The TCP field
+// of each rule reports whether the firewall also redirects the TCP of
+// the rule to the Envoy listener on [CIDRCatchAllPort]. The
+// ServerNames field of each rule holds the server names that the rule
+// applies on every port. Returns nil when egress is unrestricted,
 // blocked, or has no catch-all FQDN rules.
 func (c *Config) ResolveCatchAllFQDNRules() []CatchAllFQDNRule {
 	if c.IsEgressUnrestricted() {
@@ -1776,11 +1777,15 @@ func (c *Config) ResolveCatchAllFQDNRules() []CatchAllFQDNRule {
 			continue
 		}
 
+		all, protocols := catchAllFQDNRuleProtocols(rules[ri])
+
 		result = append(result, CatchAllFQDNRule{
-			Protocols:   catchAllFQDNRuleProtocols(rules[ri]),
-			RuleIndex:   ruleIdx,
-			EgressIndex: ri,
-			TCP:         catchAllFQDNRuleAllowsTCP(rules[ri]),
+			Protocols:    protocols,
+			ServerNames:  catchAllFQDNRuleServerNames(rules[ri]),
+			RuleIndex:    ruleIdx,
+			EgressIndex:  ri,
+			AllProtocols: all,
+			TCP:          catchAllFQDNRuleAllowsTCP(rules[ri]),
 		})
 		ruleIdx++
 	}
@@ -1788,23 +1793,58 @@ func (c *Config) ResolveCatchAllFQDNRules() []CatchAllFQDNRule {
 	return result
 }
 
-// catchAllFQDNRuleProtocols returns the transport protocols that the
-// firewall accepts to the domains of a catch-all FQDN rule. It
-// returns nil for a rule that allows every IP protocol. See
-// [isCatchAllFQDNRule] for the rules that it takes.
+// ResolveCatchAllFQDNServerNames returns the server names that the
+// Envoy listener on [FQDNTLSPort] allows. They are the ServerNames of
+// every rule of [Config.ResolveCatchAllFQDNRules], each name one
+// time, in sorted order. It returns nil when no rule has ServerNames.
+//
+// The firewall sends TCP to the listener when the destination address
+// is in the ipset pair of a rule with ServerNames. The listener does
+// not learn which rule selects the address. So it forwards a
+// connection to an address of one rule when the server name of the
+// connection is a server name of another rule.
+func (c *Config) ResolveCatchAllFQDNServerNames() []string {
+	var names []string
+
+	for _, rule := range c.ResolveCatchAllFQDNRules() {
+		names = append(names, rule.ServerNames...)
+	}
+
+	slices.Sort(names)
+
+	return slices.Compact(names)
+}
+
+// catchAllFQDNRuleProtocols returns the protocols that the firewall
+// accepts to the domains of a catch-all FQDN rule. The first result
+// reports whether the rule allows every IP protocol. When it is
+// false, the second result lists the transport protocols that the
+// rule allows. See [isCatchAllFQDNRule] for the rules that the
+// function takes.
 //
 // A rule without toPorts allows every protocol, as a rule without
 // toPorts does in Cilium. So does a rule with a toPorts entry
-// without ports. Every other catch-all rule holds only port 0, which
-// allows every port of the protocol of its entry and no other
-// protocol. Protocol ANY and an empty protocol stand for TCP and
-// UDP.
-func catchAllFQDNRuleProtocols(rule EgressRule) []string {
+// without ports. Port 0 allows every port of the protocol of its
+// entry and no other protocol. Protocol ANY and an empty protocol
+// stand for TCP and UDP.
+//
+// A toPorts entry with serverNames allows only TLS connections with
+// a listed server name. The firewall cannot read the server name, so
+// such an entry does not add a protocol.
+func catchAllFQDNRuleProtocols(rule EgressRule) (bool, []string) {
+	if len(rule.ToPorts) == 0 {
+		return true, nil
+	}
+
 	var tcp, udp bool
 
 	for _, pr := range rule.ToPorts {
+		if len(pr.ServerNames) > 0 {
+			continue
+		}
+
 		if len(pr.Ports) == 0 {
-			return nil
+			return true, nil
 		}
 
 		for _, p := range pr.Ports {
@@ -1833,7 +1873,7 @@ func catchAllFQDNRuleProtocols(rule EgressRule) []string {
 		protocols = append(protocols, ProtoUDP)
 	}
 
-	return protocols
+	return false, protocols
 }
 
 // catchAllFQDNRuleAllowsTCP reports whether a catch-all FQDN rule
@@ -1844,7 +1884,8 @@ func catchAllFQDNRuleProtocols(rule EgressRule) []string {
 //
 // A toPorts entry with serverNames allows only TLS connections with a
 // listed server name. The listener on [CIDRCatchAllPort] does not
-// check the server name, so such an entry does not count.
+// check the server name, so such an entry does not count. See
+// [catchAllFQDNRuleServerNames] for its server names.
 //
 // Among the ports of an entry, only port 0 counts. A catch-all rule
 // holds another port only in an entry after an entry without ports.
@@ -1871,6 +1912,42 @@ func catchAllFQDNRuleAllowsTCP(rule EgressRule) bool {
 	}
 
 	return false
+}
+
+// catchAllFQDNRuleServerNames returns the server names that a
+// catch-all FQDN rule applies on every TCP port, each name one time,
+// in sorted order. See [isCatchAllFQDNRule] for the rules that it
+// takes. The names come from each toPorts entry with serverNames that
+// has no ports or that has port 0. Validation rejects serverNames
+// beside a port with a protocol other than TCP, so port 0 of such an
+// entry stands for every TCP port.
+//
+// It returns nil for a rule that [catchAllFQDNRuleAllowsTCP] reports.
+// Another entry of that rule allows every TCP connection to the
+// domains, so the server names do not restrict the rule.
+func catchAllFQDNRuleServerNames(rule EgressRule) []string {
+	if catchAllFQDNRuleAllowsTCP(rule) {
+		return nil
+	}
+
+	var names []string
+
+	for _, pr := range rule.ToPorts {
+		if len(pr.ServerNames) == 0 {
+			continue
+		}
+
+		everyPort := len(pr.Ports) == 0 || slices.ContainsFunc(pr.Ports, func(p Port) bool {
+			return p.Port == "0"
+		})
+		if everyPort {
+			names = append(names, pr.ServerNames...)
+		}
+	}
+
+	slices.Sort(names)
+
+	return slices.Compact(names)
 }
 
 // ruleHasICMPs reports whether an egress rule has icmps. Under Cilium

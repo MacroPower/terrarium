@@ -754,16 +754,16 @@ func addFQDNPortRules(
 
 // addNATRules creates the NAT output chain. In order, it holds the
 // deny CIDR ACCEPT, deny port ACCEPT, allow CIDR REDIRECT, catch-all
-// FQDN REDIRECT, per-port REDIRECT, TCPForward REDIRECT, and
-// catch-all TCP REDIRECT rules. The deny CIDR chains and the deny
-// port chain keep denied traffic away from Envoy. An ACCEPT in NAT
-// leaves the packet unchanged, and the deny rules of the filter chain
-// DROP it. The allow CIDR chains and the catch-all FQDN chain
-// redirect matching TCP to the CIDR catch-all listener for forwarding
-// via original_dst. Those chains leave TCP to an address of the host
-// to the rules after them. See [addLocalDstReturn]. The catch-all
-// sends remaining non-policy-port traffic to Envoy's blackhole
-// listener.
+// FQDN REDIRECT, per-port REDIRECT, TCPForward REDIRECT, FQDN TLS
+// REDIRECT, and catch-all TCP REDIRECT rules. The deny CIDR chains
+// and the deny port chain keep denied traffic away from Envoy. An
+// ACCEPT in NAT leaves the packet unchanged, and the deny rules of
+// the filter chain DROP it. The allow CIDR chains and the catch-all
+// FQDN chain redirect matching TCP to the CIDR catch-all listener for
+// forwarding via original_dst. Those chains leave TCP to an address
+// of the host to the rules after them. See [addLocalDstReturn]. The
+// catch-all sends remaining non-policy-port traffic to Envoy's
+// blackhole listener.
 //
 // When cidrHTTP is true, the per-port rules hold one more REDIRECT
 // rule for port 80, before the rule that sends the TCP of the port to
@@ -771,6 +771,11 @@ func addFQDNPortRules(
 // hold one more REDIRECT rule for each port of cidrTLSPorts, before
 // the rule that sends the TCP of the port to the listener of the
 // port. See [cidrTLSRedirectMatch].
+//
+// The FQDN TLS REDIRECT rules send TCP to the listener on
+// [config.FQDNTLSPort]. See [fqdnTLSRedirectMatches]. They come after
+// the per-port rules and the TCPForward rules, so they take only the
+// TCP that otherwise goes to the blackhole listener.
 func addNATRules(
 	conn Conn, table *nftables.Table, cfg *config.Config,
 	resolvedPorts, openPortListeners []int, cidrHTTP bool, cidrTLSPorts []int,
@@ -874,7 +879,20 @@ func addNATRules(
 		})
 	}
 
-	// 7. Catch-all TCP REDIRECT -> catch-all TCP listener.
+	// 7. FQDN TLS REDIRECT rules: TCP to the domains of the FQDN
+	// rules that apply serverNames on every port.
+	for _, match := range fqdnTLSRedirectMatches(catchAllFQDNRules, catchAllSets, true) {
+		conn.AddRule(&nftables.Rule{
+			Table: table, Chain: natChain,
+			Exprs: flatExprs(
+				matchFilteredTraffic(uids),
+				match,
+				redirectToPort(port16(config.FQDNTLSPort)),
+			),
+		})
+	}
+
+	// 8. Catch-all TCP REDIRECT -> catch-all TCP listener.
 	// Traffic is logged and then rejected by Envoy (not forwarded).
 	conn.AddRule(&nftables.Rule{
 		Table: table, Chain: natChain,
@@ -884,6 +902,55 @@ func addNATRules(
 			redirectToPort(port16(config.CatchAllProxyPort)),
 		),
 	})
+}
+
+// fqdnTLSRedirectMatches returns the match of each rule that sends
+// TCP to the Envoy listener on [config.FQDNTLSPort]. Each catch-all
+// FQDN rule with the ServerNames field gets one match for its IPv4
+// set and, when ipv6 is true, one match for its IPv6 set. See
+// [config.CatchAllFQDNRule] for that field. A match takes the TCP of
+// every port to an address of the set that the host does not own.
+// The NAT output chain and the NAT prerouting chain hold one rule
+// for each match, after their per-port rules. A port with a listener
+// of its own therefore keeps that listener, which also allows the
+// server names. See [config.Config.ResolveRulesForPort].
+//
+// The listener forwards each TLS connection with an allowed server
+// name to its original destination. Envoy connects with its own UID,
+// and the firewall does not filter that UID. The sets hold the
+// addresses of DNS answers. Without the match on the address type, a
+// DNS answer with an address of the host lets the workload reach each
+// local TLS service through Envoy. The addresses of the host include
+// 127.0.0.0/8, ::1, and the addresses of the VM or of the container.
+// TCP to such an address goes on to the next rule of the chain.
+func fqdnTLSRedirectMatches(rules []config.CatchAllFQDNRule, sets map[int]setRef, ipv6 bool) [][]expr.Any {
+	var matches [][]expr.Any
+
+	for _, rule := range rules {
+		if len(rule.ServerNames) == 0 {
+			continue
+		}
+
+		ref := sets[rule.RuleIndex]
+
+		matches = append(matches, flatExprs(
+			matchNFProto(unix.NFPROTO_IPV4),
+			matchL4Proto(unix.IPPROTO_TCP),
+			setLookupDst(ref.set4),
+			matchNotLocalDst(),
+		))
+
+		if ipv6 {
+			matches = append(matches, flatExprs(
+				matchNFProto(unix.NFPROTO_IPV6),
+				matchL4Proto(unix.IPPROTO_TCP),
+				setLookupDst(ref.set6),
+				matchNotLocalDst(),
+			))
+		}
+	}
+
+	return matches
 }
 
 // addUnrestrictedNAT creates a NAT chain for unrestricted mode that
@@ -1157,27 +1224,42 @@ func addCIDRNATRedirect(
 	conn Conn, table *nftables.Table, parentChain *nftables.Chain,
 	cidrs []config.ResolvedCIDR, uids UIDs,
 ) {
+	addCIDRTCPChains(conn, table, parentChain, cidrs, "cidr_nat",
+		matchFilteredTraffic(uids), redirectToPort(port16(config.CIDRCatchAllPort)))
+}
+
+// addCIDRTCPChains creates one chain for each CIDR rule of cidrs that
+// [cidrNeedsTCPRedirect] reports, and adds a jump to each chain from
+// the parent chain. The name of each chain is namePrefix, an
+// underscore, and the number of the chain. Each chain returns TCP to
+// an address of the host to the parent chain ([addLocalDstReturn]).
+// It then returns the TCP to each except entry of the rule, and ends
+// the TCP of each TCP port of the rule with the terminal expressions.
+// See [emitCIDRTCPRules]. Each rule of a chain starts with the prefix
+// expressions.
+func addCIDRTCPChains(
+	conn Conn, table *nftables.Table, parentChain *nftables.Chain,
+	cidrs []config.ResolvedCIDR, namePrefix string, prefix, terminal []expr.Any,
+) {
 	groups := groupCIDRsByRule(cidrs)
-	prefix := matchFilteredTraffic(uids)
-	redirect := redirectToPort(port16(config.CIDRCatchAllPort))
 
 	for i, group := range groups {
 		if !slices.ContainsFunc(group, cidrNeedsTCPRedirect) {
 			continue
 		}
 
-		chainName := fmt.Sprintf("cidr_nat_%d", i)
+		chainName := fmt.Sprintf("%s_%d", namePrefix, i)
 		chain := conn.AddChain(&nftables.Chain{
 			Name:  chainName,
 			Table: table,
 		})
 
-		// Local RETURN: TCP to an address of the host skips this
-		// rule's redirect.
+		// Local RETURN: TCP to an address of the host skips the
+		// terminal rules of this chain.
 		addLocalDstReturn(conn, table, chain)
 
-		// Except RETURNs: excepted subnets skip this rule's
-		// redirect.
+		// Except RETURNs: excepted subnets skip the terminal rules of
+		// this chain.
 		for _, rule := range group {
 			if !cidrNeedsTCPRedirect(rule) {
 				continue
@@ -1193,8 +1275,7 @@ func addCIDRNATRedirect(
 			}
 		}
 
-		// CIDR REDIRECT: send matching TCP to the CIDR catch-all
-		// listener.
+		// Terminal rules for the TCP to the CIDRs of the rule.
 		for _, rule := range group {
 			if !cidrNeedsTCPRedirect(rule) {
 				continue
@@ -1205,7 +1286,7 @@ func addCIDRNATRedirect(
 				continue
 			}
 
-			emitCIDRTCPRules(conn, table, chain, rule, prefix, cidrNet, redirect)
+			emitCIDRTCPRules(conn, table, chain, rule, prefix, cidrNet, terminal)
 		}
 
 		// Jump from parent chain.
@@ -1473,17 +1554,19 @@ func addMangleOutputChain(conn Conn, table *nftables.Table, uids UIDs) {
 // check of the port that the sender chose. These listeners are the
 // listener on [config.CIDRCatchAllPort], the listener of each port of
 // [config.Config.ResolveOpenPortListeners], the listener on
-// [config.CIDRHTTPPort], and the listener on [config.CIDRTLSPort].
-// The kernel forwards that TCP to another host,
-// so the FORWARD chain evaluates it as other forwarded TCP. The INPUT
-// chain ([addInputChain]) drops that TCP to an address of the VM.
+// [config.CIDRHTTPPort], the listener on [config.CIDRTLSPort], and
+// the listener on [config.FQDNTLSPort]. The kernel forwards that TCP
+// to another host, so the FORWARD chain evaluates it as other
+// forwarded TCP. The INPUT chain ([addInputChain]) drops that TCP to
+// an address of the VM.
 //
 // These rules do not match the TCP that such a listener serves. Local
 // TCP reaches the listener through a REDIRECT of the NAT output
 // chain, and that TCP arrives on the loopback interface. Forwarded
 // TCP reaches the listener of an open port, the listener on
-// [config.CIDRHTTPPort], and the listener on [config.CIDRTLSPort]
-// through a DNAT of the NAT prerouting chain ([addNATPreRouting]).
+// [config.CIDRHTTPPort], the listener on [config.CIDRTLSPort], and
+// the listener on [config.FQDNTLSPort] through a DNAT of the NAT
+// prerouting chain ([addNATPreRouting]).
 // This chain sees that TCP before the DNAT, with the port that the
 // sender chose.
 func addManglePreRoutingChain(
@@ -2036,21 +2119,29 @@ func icmpProtos(family string) (byte, byte) {
 // rules enforce catch-all FQDN rules at the IP level, as the datapath
 // of Cilium enforces FQDN selectors without a port.
 //
-// The Protocols field of each rule sets the protocols that the rules
-// accept. See [config.CatchAllFQDNRule] for that field. A rule that
-// allows every protocol gets one group of rules without a protocol
-// match, so the group also accepts ICMP. Every other rule gets one
-// group for each of its protocols, and each rule of the group matches
-// that protocol. A group holds the ESTABLISHED accept, then the set
-// lookup of each address family.
+// The AllProtocols field and the Protocols field of each rule set the
+// protocols that the rules accept. See [config.CatchAllFQDNRule] for
+// those fields. A rule that allows every protocol gets one group of
+// rules without a protocol match, so the group also accepts ICMP.
+// Every other rule gets one group for each of its protocols, and each
+// rule of the group matches that protocol. A group holds the
+// ESTABLISHED accept, then the set lookup of each address family.
+//
+// A toPorts entry with serverNames does not add a protocol, so a rule
+// whose entries all have serverNames does not get an accept rule. The
+// firewall cannot read the server name of a connection. An accept
+// for such a rule lets UDP, ICMP, and the forwarded TCP of VM mode
+// reach the domains without a TLS check.
 //
 // The NAT output chain rewrites the destination of local TCP before
 // the filter chain sees it, so these rules never match that TCP.
 // [addCatchAllFQDNNATRedirect] sends the TCP of each rule with the
 // TCP field set to Envoy for forwarding. The NAT output chain sends
-// the TCP of each other rule to the per-port listeners or to the
-// blackhole listener. The emitter logs the first packet of each new
-// flow that a set lookup accepts, with the egress index of the rule.
+// the TCP of each other rule to the per-port listeners, to the
+// listener on [config.FQDNTLSPort], or to the blackhole listener.
+// See [fqdnTLSRedirectMatches]. The emitter logs the first packet of
+// each new flow that a set lookup accepts, with the egress index of
+// the rule.
 func addCatchAllFQDNRules(
 	conn Conn,
 	table *nftables.Table,
@@ -2096,11 +2187,11 @@ func addCatchAllFQDNRules(
 
 // catchAllFQDNProtoMatches returns the protocol match of each group
 // of filter rules that [addCatchAllFQDNRules] adds for a rule. A rule
-// that allows every protocol gets one group, and the match of that
+// with the AllProtocols field gets one group, and the match of that
 // group is nil. Every other rule gets one match for each protocol of
-// its Protocols field.
+// its Protocols field, and no match when that field is empty.
 func catchAllFQDNProtoMatches(rule config.CatchAllFQDNRule) [][]expr.Any {
-	if len(rule.Protocols) == 0 {
+	if rule.AllProtocols {
 		return [][]expr.Any{nil}
 	}
 
@@ -2253,12 +2344,15 @@ func dnsGuardExprs() []expr.Any {
 // host, so the ACCEPT rules leave that TCP to the DNAT rules. An
 // ACCEPT for it opens a direct path from a container to the services
 // of the host.
+//
+// The function returns the chain, so that [addFQDNTLSPreRouting] can
+// add its rules after the TCPForward DNAT rules.
 func addNATPreRouting(
 	conn Conn, table *nftables.Table,
 	resolvedPorts, openPortListeners []int, cidrHTTP bool, cidrTLSPorts []int,
 	tcpForwards []config.TCPForward,
 	denyCIDR4 []config.ResolvedCIDR, denyPorts []config.ResolvedDenyPort, uids UIDs,
-) {
+) *nftables.Chain {
 	chain := conn.AddChain(&nftables.Chain{
 		Name:     "nat_prerouting",
 		Table:    table,
@@ -2357,6 +2451,104 @@ func addNATPreRouting(
 				bridgeGuard,
 				matchDstPort(port16(fwd.Port)),
 				dnatToLocal(port16(config.ProxyPortBase+fwd.Port)),
+			),
+		})
+	}
+
+	return chain
+}
+
+// addFQDNTLSPreRouting adds to the NAT prerouting chain of VM mode
+// the rules for the listener on [config.FQDNTLSPort]. The chain gets
+// one DNAT rule for the IPv4 set of each catch-all FQDN rule with the
+// ServerNames field. Each DNAT rule sends forwarded TCP on every port
+// to an address of the set to that listener. See
+// [fqdnTLSRedirectMatches]. The function adds nothing when no rule
+// has ServerNames. The caller adds the rules after the per-port DNAT
+// rules and the TCPForward DNAT rules, so a port with a listener of
+// its own keeps that listener.
+//
+// Egress rules allow traffic when any of them allows it. The FORWARD
+// chain accepts forwarded TCP that another rule allows on every port
+// or on a port range, and that TCP keeps its destination. Before the
+// DNAT rules, the chain therefore ACCEPTs the forwarded IPv4 TCP that
+// the filter chain accepts through one of these rules:
+//
+//   - A catch-all FQDN rule with the TCP field set, by the IPv4 set of
+//     the rule. See [addCatchAllFQDNRules].
+//   - A CIDR rule of cidr4, on each TCP port of the rule without HTTP
+//     rules. Its except entries keep their TCP for the DNAT rules.
+//     See [addCIDRChains].
+//   - A rule without an L3 selector that lists a TCP port range. See
+//     [addOpenPortRule].
+//
+// When unrestricted is true, a rule without an L3 selector opens
+// every port, and the filter chain accepts all forwarded TCP. The
+// function then adds nothing.
+//
+// The ACCEPT rules and the DNAT rules match only TCP to an address
+// that the host does not own. The FORWARD chain never sees TCP to an
+// address of the host, and the listener must not forward a connection
+// to a local service. The chain DNATs only IPv4. The FORWARD chain
+// drops the forwarded IPv6 TCP to the domains of a rule with
+// ServerNames, unless another rule allows it.
+func addFQDNTLSPreRouting(
+	conn Conn, table *nftables.Table, chain *nftables.Chain,
+	catchAllFQDNRules []config.CatchAllFQDNRule, catchAllSets map[int]setRef,
+	cidr4 []config.ResolvedCIDR, openPorts []config.ResolvedOpenPort, unrestricted bool,
+) {
+	dnats := fqdnTLSRedirectMatches(catchAllFQDNRules, catchAllSets, false)
+	if len(dnats) == 0 || unrestricted {
+		return
+	}
+
+	guard := flatExprs(
+		matchNotIIFName("lo"),
+		matchNFProto(unix.NFPROTO_IPV4),
+		matchL4Proto(unix.IPPROTO_TCP),
+		matchNotLocalDst(),
+	)
+
+	accept := verdictExprs(expr.VerdictAccept)
+
+	// Catch-all FQDN ACCEPT: the CIDR catch-all listener does not
+	// serve forwarded TCP, so the FORWARD chain accepts that TCP.
+	for _, rule := range catchAllFQDNRules {
+		if !rule.TCP {
+			continue
+		}
+
+		conn.AddRule(&nftables.Rule{
+			Table: table, Chain: chain,
+			Exprs: flatExprs(guard, setLookupDst(catchAllSets[rule.RuleIndex].set4), accept),
+		})
+	}
+
+	// CIDR ACCEPT: one chain for each CIDR rule.
+	addCIDRTCPChains(conn, table, chain, cidr4, "fqdn_tls_cidr",
+		flatExprs(matchNotIIFName("lo"), matchNFProto(unix.NFPROTO_IPV4)), accept)
+
+	// Open TCP port range ACCEPT.
+	for _, op := range openPorts {
+		if op.Protocol != config.ProtoTCP || op.EndPort == 0 {
+			continue
+		}
+
+		conn.AddRule(&nftables.Rule{
+			Table: table, Chain: chain,
+			Exprs: flatExprs(guard, matchDstPortOrRange(port16(op.Port), port16(op.EndPort)), accept),
+		})
+	}
+
+	// FQDN TLS DNAT: the remaining forwarded TCP to the domains of
+	// the FQDN rules that apply serverNames on every port.
+	for _, match := range dnats {
+		conn.AddRule(&nftables.Rule{
+			Table: table, Chain: chain,
+			Exprs: flatExprs(
+				matchNotIIFName("lo"),
+				match,
+				dnatToLocal(port16(config.FQDNTLSPort)),
 			),
 		})
 	}
@@ -2711,12 +2903,12 @@ func addForwardChain(conn Conn, table *nftables.Table, terrariumChain *nftables.
 // forwards to the original destination of a connection. These
 // listeners are the listener on [config.CIDRCatchAllPort], the
 // listener of each port of [config.Config.ResolveOpenPortListeners],
-// the listener on [config.CIDRHTTPPort], and the listener on
-// [config.CIDRTLSPort]. Each listener listens on
-// its port of every address of the VM. So for TCP to an address of
-// the VM on that port, the original destination is the listener
-// itself. Envoy then connects to itself again for each connection
-// that it forwards.
+// the listener on [config.CIDRHTTPPort], the listener on
+// [config.CIDRTLSPort], and the listener on [config.FQDNTLSPort].
+// Each listener listens on its port of every address of the VM. So
+// for TCP to an address of the VM on that port, the original
+// destination is the listener itself. Envoy then connects to itself
+// again for each connection that it forwards.
 //
 // A NAT chain rewrites the destination of each connection that such
 // a listener serves, and conntrack records the rewrite. The NAT

@@ -224,6 +224,12 @@ func TestTCPListenerAddresses(t *testing.T) {
 				}}, nil, nil, "", transparent)
 			},
 		},
+		"fqdn tls": {
+			port: 15006,
+			build: func(transparent bool) envoy.Listener {
+				return envoy.BuildFQDNTLSListener(15006, []string{"db.example.com"}, nil, transparent)
+			},
+		},
 		"cidr http": {
 			port: 15004,
 			build: func(transparent bool) envoy.Listener {

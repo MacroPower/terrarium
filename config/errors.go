@@ -235,9 +235,9 @@ var (
 	// TCP listener. [ProxyPortBase] plus port 1 is
 	// [CatchAllProxyPort], [ProxyPortBase] plus port 3 is
 	// [CIDRCatchAllPort], [ProxyPortBase] plus port 4 is
-	// [CIDRHTTPPort], and [ProxyPortBase] plus port 5 is
-	// [CIDRTLSPort]. Envoy rejects a bootstrap that holds two
-	// listeners on one address.
+	// [CIDRHTTPPort], [ProxyPortBase] plus port 5 is [CIDRTLSPort],
+	// and [ProxyPortBase] plus port 6 is [FQDNTLSPort]. Envoy rejects
+	// a bootstrap that holds two listeners on one address.
 	ErrPortCollidesWithProxyListener = errors.New("port maps to the proxy port of a built-in listener")
 
 	// ErrInvalidTCPForward is returned when a [TCPForward] entry has a

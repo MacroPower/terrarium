@@ -707,6 +707,86 @@ func BuildCIDRTLSListener(
 	}
 }
 
+// The name of the listener of [BuildFQDNTLSListener], and the stat
+// prefix of its TCP proxies.
+const fqdnTLSName = "fqdn_tls"
+
+// BuildFQDNTLSListener creates the listener that applies the
+// serverNames that the rules with toFQDNs apply on every port. The
+// firewall sends to it the TCP to the addresses of the domains of
+// those rules, on each port without a listener of its own. The name
+// of the listener is "fqdn_tls".
+//
+// The serverNames are the result of
+// [config.Config.ResolveCatchAllFQDNServerNames]. The filter chain
+// matcher of the listener selects the chain of a connection by its
+// SNI, see [buildTLSFilterChainMatcher]. A connection gets one of
+// these results:
+//
+//   - A TLS connection whose SNI matches a name of serverNames
+//     passes. The listener forwards it to the original destination
+//     of the connection, via the original_dst cluster. It does not
+//     resolve the SNI, so the connection reaches only the address
+//     that the firewall matched.
+//   - Every other connection uses the default filter chain, which
+//     closes it. See [buildDefaultRejectFilterChain]. That includes
+//     a TLS connection without an SNI and a connection that is not
+//     TLS.
+//
+// The listener forwards to the original destination of a connection
+// without a check of that address against the addresses of the host.
+// The firewall must therefore send TCP to the listener only when its
+// destination is an address that the host does not own.
+//
+// The TLS inspector waits for the first bytes from the client. So a
+// connection in a protocol where the server sends first does not
+// pass.
+//
+// The accessLog is the access log slice of the TCP proxies. When
+// transparent is true, the listener binds to [::] (dual-stack) with
+// IP_TRANSPARENT for VM mode. When transparent is false, the listener
+// binds to 127.0.0.1 and to [::1] for the traffic that nftables
+// redirects in container mode.
+func BuildFQDNTLSListener(
+	listenPort int,
+	serverNames []string,
+	accessLog []AccessLog,
+	transparent bool,
+) Listener {
+	routes := make([]serverNameRoute, 0, len(serverNames))
+	for _, name := range serverNames {
+		routes = append(routes, serverNameRoute{domain: name, chain: originalDstChainName, originalDst: true})
+	}
+
+	defaultChain := buildDefaultRejectFilterChain(fqdnTLSName, accessLog)
+
+	return Listener{
+		Name:                fqdnTLSName,
+		Address:             &address{SocketAddress: listenSocketAddr(transparent, listenPort)},
+		AdditionalAddresses: listenAdditionalAddrs(transparent, listenPort),
+		Transparent:         transparent,
+		Freebind:            listenFreebind(transparent),
+		DefaultFilterChain:  &defaultChain,
+		FilterChainMatcher:  buildTLSFilterChainMatcher(routes, ""),
+		ListenerFilters: []NamedTyped{
+			originalDstListenerFilter(),
+			tlsInspectorListenerFilter(),
+		},
+		FilterChains: []filterChain{{
+			Name: originalDstChainName,
+			Filters: []filter{{
+				Name: tcpProxyFilterName,
+				TypedConfig: tcpProxyConfig{
+					AtType:     tcpProxyTypeURL,
+					StatPrefix: fqdnTLSName,
+					Cluster:    originalDstCluster,
+					AccessLog:  accessLog,
+				},
+			}},
+		}},
+	}
+}
+
 // buildHTTPForwardHCM builds the host-header-routed HTTP connection
 // manager shared by the container-mode HTTP listeners
 // ([BuildHTTPForwardListener], [BuildUnrestrictedHTTPListener], and

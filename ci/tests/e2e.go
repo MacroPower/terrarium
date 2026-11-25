@@ -81,6 +81,7 @@ var e2eTestFuncs = []struct {
 	{"fqdn-port-restrict", (*Tests).TestEgressFqdnPortRestrict},
 	{"fqdn-no-ports", (*Tests).TestEgressFqdnNoPorts},
 	{"fqdn-port-zero-tcp", (*Tests).TestEgressFqdnPortZeroTcp},
+	{"fqdn-server-names", (*Tests).TestEgressFqdnServerNames},
 	{"cidr-allow", (*Tests).TestEgressCidrAllow},
 	{"cidr-port-zero-tcp", (*Tests).TestEgressCidrPortZeroTcp},
 	{"cidr-logging", (*Tests).TestEgressCidrLogging},
@@ -394,6 +395,51 @@ func (m *Tests) TestEgressFqdnPortZeroTcp(ctx context.Context) error {
 		withRootAssertions(
 			pingAllowed("target-b", "fqdn-port-zero-tcp: ping to target-b"),
 			pingDenied("target-allow", "fqdn-port-zero-tcp: ping to target-allow denied"),
+		),
+	).run(ctx)
+}
+
+// TestEgressFqdnServerNames verifies that the serverNames of a toFQDNs rule
+// without ports allow only the TLS connections to its domains. No rule names
+// a port, so the firewall redirects the TCP to the domains of the first rule
+// to the FQDN TLS listener of Envoy. That listener forwards the connection
+// with the server name of target-allow via original_dst. The connection to
+// target-other fails because the rule does not list its server name. Plain
+// HTTP to target-allow fails because it is not TLS.
+//
+// The ping to target-allow fails, because the rule allows only TLS. The
+// second rule has no toPorts, so it allows every protocol to target-b, and
+// ping to target-b passes. The passed ping shows that the policy, not the
+// network of the test, stops the ping to target-allow.
+//
+// The HTTP assertions run as UID 1000, because the firewall of a container
+// applies the policy only to that UID. The ping assertions run as root, and
+// terrarium exec switches each ping to UID 1000.
+//
+//	dagger call -m ci/tests test-egress-fqdn-server-names
+func (m *Tests) TestEgressFqdnServerNames(ctx context.Context) error {
+	return newTestCase("fqdn-server-names", `egress:
+  - toFQDNs:
+      - matchName: "target-allow"
+      - matchName: "target-other"
+    toPorts:
+      - serverNames:
+          - "target-allow"
+  - toFQDNs:
+      - matchName: "target-b"
+`,
+		targetService("target-allow", defaultNginxConf),
+		targetService("target-other", defaultNginxConf),
+		targetService("target-b", defaultNginxConf),
+		withPackages("iputils-ping"),
+		withAssertions(
+			httpsPassthrough("https://target-allow:443/", "OK", "fqdn-server-names: HTTPS to target-allow"),
+			networkDenied("https://target-other:443/", "fqdn-server-names: HTTPS with a server name that the rule does not list denied"),
+			networkDenied("http://target-allow:80/", "fqdn-server-names: HTTP to target-allow denied"),
+		),
+		withRootAssertions(
+			pingAllowed("target-b", "fqdn-server-names: ping to target-b"),
+			pingDenied("target-allow", "fqdn-server-names: ping to target-allow denied"),
 		),
 	).run(ctx)
 }

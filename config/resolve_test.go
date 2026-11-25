@@ -3522,7 +3522,7 @@ func TestResolveCatchAllFQDNRules(t *testing.T) {
 					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
 				}),
 			},
-			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0, TCP: true}},
+			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0, AllProtocols: true, TCP: true}},
 		},
 		"wildcard port 0": {
 			cfg: &config.Config{
@@ -3602,7 +3602,7 @@ func TestResolveCatchAllFQDNRules(t *testing.T) {
 					},
 				}),
 			},
-			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0, TCP: true}},
+			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0, AllProtocols: true, TCP: true}},
 		},
 		"wildcard port 0 with UDP and with TCP": {
 			cfg: &config.Config{
@@ -3618,6 +3618,9 @@ func TestResolveCatchAllFQDNRules(t *testing.T) {
 				{Protocols: []string{"TCP", "UDP"}, RuleIndex: 0, EgressIndex: 0, TCP: true},
 			},
 		},
+		// An entry with serverNames allows only TLS, so it does not
+		// add a protocol. Port 0 without a protocol stands for every
+		// TCP port there.
 		"wildcard port 0 with serverNames": {
 			cfg: &config.Config{
 				Egress: egressRules(config.EgressRule{
@@ -3628,7 +3631,9 @@ func TestResolveCatchAllFQDNRules(t *testing.T) {
 					}},
 				}),
 			},
-			want: []config.CatchAllFQDNRule{{Protocols: []string{"TCP", "UDP"}, RuleIndex: 0, EgressIndex: 0}},
+			want: []config.CatchAllFQDNRule{
+				{ServerNames: []string{"allowed.example.com"}, RuleIndex: 0, EgressIndex: 0},
+			},
 		},
 		"wildcard port 0 with TCP and serverNames": {
 			cfg: &config.Config{
@@ -3640,7 +3645,9 @@ func TestResolveCatchAllFQDNRules(t *testing.T) {
 					}},
 				}),
 			},
-			want: []config.CatchAllFQDNRule{{Protocols: []string{"TCP"}, RuleIndex: 0, EgressIndex: 0}},
+			want: []config.CatchAllFQDNRule{
+				{ServerNames: []string{"allowed.example.com"}, RuleIndex: 0, EgressIndex: 0},
+			},
 		},
 		"serverNames without ports": {
 			cfg: &config.Config{
@@ -3649,7 +3656,49 @@ func TestResolveCatchAllFQDNRules(t *testing.T) {
 					ToPorts: []config.PortRule{{ServerNames: []string{"allowed.example.com"}}},
 				}),
 			},
-			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0}},
+			want: []config.CatchAllFQDNRule{
+				{ServerNames: []string{"allowed.example.com"}, RuleIndex: 0, EgressIndex: 0},
+			},
+		},
+		// The names of the entries come in sorted order, each name
+		// one time.
+		"serverNames in two entries": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{
+						{ServerNames: []string{"b.example.com", "a.example.com"}},
+						{
+							Ports:       []config.Port{{Port: "0", Protocol: "TCP"}},
+							ServerNames: []string{"*.example.com", "a.example.com"},
+						},
+					},
+				}),
+			},
+			want: []config.CatchAllFQDNRule{{
+				ServerNames: []string{"*.example.com", "a.example.com", "b.example.com"},
+				RuleIndex:   0,
+				EgressIndex: 0,
+			}},
+		},
+		// The UDP entry does not allow TCP, so the server names
+		// still restrict the TCP of the rule.
+		"serverNames beside a wildcard port 0 with UDP": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{
+						{ServerNames: []string{"allowed.example.com"}},
+						{Ports: []config.Port{{Port: "0", Protocol: "UDP"}}},
+					},
+				}),
+			},
+			want: []config.CatchAllFQDNRule{{
+				Protocols:   []string{"UDP"},
+				ServerNames: []string{"allowed.example.com"},
+				RuleIndex:   0,
+				EgressIndex: 0,
+			}},
 		},
 		"serverNames without ports before a port": {
 			cfg: &config.Config{
@@ -3661,8 +3710,12 @@ func TestResolveCatchAllFQDNRules(t *testing.T) {
 					},
 				}),
 			},
-			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0}},
+			want: []config.CatchAllFQDNRule{
+				{ServerNames: []string{"allowed.example.com"}, RuleIndex: 0, EgressIndex: 0},
+			},
 		},
+		// The entry without serverNames allows every TCP connection
+		// to the domains, so the server names restrict nothing.
 		"serverNames beside a wildcard port 0": {
 			cfg: &config.Config{
 				Egress: egressRules(config.EgressRule{
@@ -3690,7 +3743,7 @@ func TestResolveCatchAllFQDNRules(t *testing.T) {
 					},
 				}),
 			},
-			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0, TCP: true}},
+			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0, AllProtocols: true, TCP: true}},
 		},
 		"UDP rule before a rule without toPorts": {
 			cfg: &config.Config{
@@ -3706,7 +3759,7 @@ func TestResolveCatchAllFQDNRules(t *testing.T) {
 			},
 			want: []config.CatchAllFQDNRule{
 				{Protocols: []string{"UDP"}, RuleIndex: 0, EgressIndex: 0},
-				{RuleIndex: 1, EgressIndex: 1, TCP: true},
+				{RuleIndex: 1, EgressIndex: 1, AllProtocols: true, TCP: true},
 			},
 		},
 		"explicit ports not catch-all": {
@@ -3734,8 +3787,8 @@ func TestResolveCatchAllFQDNRules(t *testing.T) {
 				),
 			},
 			want: []config.CatchAllFQDNRule{
-				{RuleIndex: 0, EgressIndex: 0, TCP: true},
-				{RuleIndex: 1, EgressIndex: 2, TCP: true},
+				{RuleIndex: 0, EgressIndex: 0, AllProtocols: true, TCP: true},
+				{RuleIndex: 1, EgressIndex: 2, AllProtocols: true, TCP: true},
 			},
 		},
 		"ICMP rule not catch-all": {
@@ -3763,7 +3816,7 @@ func TestResolveCatchAllFQDNRules(t *testing.T) {
 					},
 				),
 			},
-			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 1, TCP: true}},
+			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 1, AllProtocols: true, TCP: true}},
 		},
 		"unrestricted returns nil": {
 			cfg:  &config.Config{},
@@ -3779,6 +3832,82 @@ func TestResolveCatchAllFQDNRules(t *testing.T) {
 
 			got := tt.cfg.ResolveCatchAllFQDNRules()
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// TestResolveCatchAllFQDNServerNames checks the server names of the
+// Envoy listener on [config.FQDNTLSPort]. They are the server names
+// that the catch-all FQDN rules apply on every port. A rule that
+// allows every TCP connection to its domains does not add a name.
+// Neither does a rule that applies serverNames only on a port.
+func TestResolveCatchAllFQDNServerNames(t *testing.T) {
+	t.Parallel()
+
+	fqdn := func(name string, toPorts ...config.PortRule) config.EgressRule {
+		return config.EgressRule{
+			ToFQDNs: []config.FQDNSelector{{MatchName: name}},
+			ToPorts: toPorts,
+		}
+	}
+
+	sni := func(port string, names ...string) config.PortRule {
+		pr := config.PortRule{ServerNames: names}
+		if port != "" {
+			pr.Ports = []config.Port{{Port: port, Protocol: "TCP"}}
+		}
+
+		return pr
+	}
+
+	tests := map[string]struct {
+		cfg  *config.Config
+		want []string
+	}{
+		"serverNames without ports": {
+			cfg:  &config.Config{Egress: egressRules(fqdn("example.com", sni("", "allowed.example.com")))},
+			want: []string{"allowed.example.com"},
+		},
+		"serverNames on port 0": {
+			cfg:  &config.Config{Egress: egressRules(fqdn("example.com", sni("0", "allowed.example.com")))},
+			want: []string{"allowed.example.com"},
+		},
+		"two rules share a name": {
+			cfg: &config.Config{Egress: egressRules(
+				fqdn("b.example.com", sni("", "shared.example.com", "b.example.com")),
+				fqdn("a.example.com", sni("0", "a.example.com", "shared.example.com")),
+			)},
+			want: []string{"a.example.com", "b.example.com", "shared.example.com"},
+		},
+		"serverNames on a port": {
+			cfg: &config.Config{Egress: egressRules(fqdn("example.com", sni("443", "allowed.example.com")))},
+		},
+		"serverNames beside an entry without ports": {
+			cfg: &config.Config{Egress: egressRules(
+				fqdn("example.com", sni("", "allowed.example.com"), config.PortRule{}),
+			)},
+		},
+		"rule without toPorts": {
+			cfg: &config.Config{Egress: egressRules(fqdn("example.com"))},
+		},
+		"CIDR rule with serverNames on port 0": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToCIDR:  []string{"10.0.0.0/8"},
+				ToPorts: []config.PortRule{sni("0", "allowed.example.com")},
+			})},
+		},
+		"unrestricted": {
+			cfg: &config.Config{},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			require.NoError(t, tt.cfg.Validate(t.Context()))
+
+			assert.Equal(t, tt.want, tt.cfg.ResolveCatchAllFQDNServerNames())
 		})
 	}
 }

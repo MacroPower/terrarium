@@ -48,9 +48,11 @@ type serverNameRoute struct {
 	// The mitm field reports whether the chain terminates TLS.
 	mitm bool
 
-	// The originalDst field reports whether the domain is a server
-	// name of a rule with toCIDR or toCIDRSet. The chain of such a
-	// route forwards the connection to its original destination.
+	// The originalDst field reports whether the chain of the route
+	// forwards the connection to its original destination.
+	// [BuildCIDRTLSListener] sets it for the server names of each rule
+	// with toCIDR or toCIDRSet. [BuildFQDNTLSListener] sets it for the
+	// server names that toFQDNs rules apply on every port.
 	originalDst bool
 }
 

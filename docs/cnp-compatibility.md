@@ -38,7 +38,7 @@ egress:
       # toPorts entries with L7 HTTP rules require a non-empty ports list.
       - ports:
           # Ports above 50535 are rejected on Envoy-proxied rules (proxy port overflow).
-          # Ports 1, 3, and 4 are rejected on Envoy-proxied rules (built-in listener ports).
+          # Ports 1, 3, 4, 5, and 6 are rejected on Envoy-proxied rules (built-in listener ports).
           - port: "443"
             # Empty protocol on L7 HTTP entries is treated as TCP.
           - port: "8443"
@@ -223,6 +223,25 @@ Cilium's treatment of serverNames as a restriction: resolve these FQDNs for
 IPs, but only allow TLS connections matching the specified SNIs. If another
 PortRule on the same port has no restrictions (plain L4), serverNames is
 skipped and the FQDN domains are used as unrestricted entries.
+
+A toPorts entry of a toFQDNs rule with serverNames and with port 0 or without
+ports applies its serverNames on every TCP port. On a port without a listener
+of its own, Envoy forwards each TLS connection with a listed server name to the
+destination address of the connection. The DNS proxy must have resolved that
+address for a domain of the rule. Such an entry does not allow UDP, ICMP, or
+TCP that is not TLS. See [FQDN server names](../README.md#fqdn-server-names).
+
+When another rule gives port 80 its HTTP listener, Envoy reads plain HTTP on
+port 80. So TLS with a listed server name does not pass on port 80. The
+listener matches the serverNames of such an entry against the Host header of
+each request instead. It forwards each request whose Host header names a listed
+server name. Cilium applies the serverNames to TLS on port 80.
+
+Cilium applies the serverNames of each rule only to the destinations of that
+rule. Terrarium serves every such entry with one Envoy listener, and that
+listener does not learn which rule resolved the destination address. So
+Terrarium also allows a TLS connection to a domain of one rule that names a
+server name of another rule with such an entry.
 
 A rule with toCIDR, toCIDRSet, or toEntities that has serverNames allows only
 TLS connections. Each connection that it allows goes to an address of the
@@ -707,7 +726,7 @@ rules and the port ranges of rules without an L3 selector do not get such a
 listener. So this limit does not apply to them. Cilium does not have this
 constraint, because its proxy port allocation works differently.
 
-Terrarium also rejects destination ports 1, 3, 4, and 5 when they require an
+Terrarium also rejects destination ports 1, 3, 4, 5, and 6 when they require an
 Envoy proxy listener. ProxyPortBase plus each of these ports is the port of a
 built-in TCP listener:
 
@@ -717,6 +736,7 @@ built-in TCP listener:
 | 3                | CIDR catch-all listener (15003) |
 | 4                | CIDR HTTP listener (15004)      |
 | 5                | CIDR TLS listener (15005)       |
+| 6                | FQDN TLS listener (15006)       |
 
 Envoy does not load a bootstrap that holds two listeners on one address. Cilium
 does not have this constraint.
@@ -868,8 +888,8 @@ STRICT_DNS routing to a single upstream host. This is useful for
 non-TLS TCP services (e.g. SSH to github.com) that cannot be expressed
 as FQDN-based egress rules since they lack TLS SNI for destination
 filtering. The proxy port limits of other Envoy-proxied rules apply to these
-ports too, so Terrarium rejects ports 1, 3, and 4 and each port that is greater
-than 50535.
+ports too, so Terrarium rejects ports 1, 3, 4, 5, and 6 and each port that is
+greater than 50535.
 
 Terrarium also rejects an entry whose port requires an Envoy proxy listener
 for a rule. An entry can name port 443 or port 80 when no rule requires a

@@ -3713,7 +3713,9 @@ func TestApplyRules_CatchAllFQDN_NATRedirect(t *testing.T) {
 			jumps: []string{chainName},
 		},
 		// The CIDR catch-all listener does not check the server name,
-		// so an entry with serverNames does not get a REDIRECT.
+		// so an entry with serverNames does not get a REDIRECT to
+		// it. See TestApplyRules_FQDNTLSListener for the rules that
+		// send its TCP to the FQDN TLS listener.
 		"wildcard port with serverNames": {
 			egress: []config.EgressRule{{
 				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
@@ -3999,12 +4001,47 @@ func TestApplyRules_CatchAllFQDN_FilterProtocols(t *testing.T) {
 			)},
 			want: group("any", 0),
 		},
+		// The firewall cannot read the server name of a connection.
+		// So an entry with serverNames does not add an accept rule.
+		// The filter chain then accepts neither UDP nor ICMP nor the
+		// forwarded TCP of VM mode for it.
 		"wildcard TCP port with serverNames": {
 			egress: []config.EgressRule{fqdn("example.com", config.PortRule{
 				Ports:       []config.Port{{Port: "0", Protocol: "TCP"}},
 				ServerNames: []string{"allowed.example.com"},
 			})},
-			want: group("TCP", 0),
+		},
+		"wildcard port without a protocol with serverNames": {
+			egress: []config.EgressRule{fqdn("example.com", config.PortRule{
+				Ports:       []config.Port{{Port: "0"}},
+				ServerNames: []string{"allowed.example.com"},
+			})},
+		},
+		"serverNames without ports": {
+			egress: []config.EgressRule{fqdn("example.com", config.PortRule{
+				ServerNames: []string{"allowed.example.com"},
+			})},
+		},
+		"serverNames without ports beside a wildcard UDP port": {
+			egress: []config.EgressRule{fqdn("example.com",
+				config.PortRule{ServerNames: []string{"allowed.example.com"}},
+				ports(config.Port{Port: "0", Protocol: "UDP"}),
+			)},
+			want: group("UDP", 0),
+		},
+		"serverNames without ports beside an entry without ports": {
+			egress: []config.EgressRule{fqdn("example.com",
+				config.PortRule{ServerNames: []string{"allowed.example.com"}},
+				config.PortRule{},
+			)},
+			want: group("any", 0),
+		},
+		"rule with serverNames before a rule without toPorts": {
+			egress: []config.EgressRule{
+				fqdn("sni.example.com", config.PortRule{ServerNames: []string{"allowed.example.com"}}),
+				fqdn("example.com"),
+			},
+			want: group("any", 1),
 		},
 		"each rule keeps its own protocols": {
 			egress: []config.EgressRule{
@@ -4795,8 +4832,8 @@ func TestApplyRules_VMMode_MangleOriginalDstPort(t *testing.T) {
 // mangle PREROUTING chain accepts forwarded TCP to the port of the
 // listener without a mark. The INPUT chain drops the TCP to that port
 // that no NAT chain rewrote. The two chains guard the listener on
-// [config.CIDRHTTPPort] and the listener on [config.CIDRTLSPort] the
-// same way.
+// [config.CIDRHTTPPort], the listener on [config.CIDRTLSPort], and
+// the listener on [config.FQDNTLSPort] the same way.
 func TestApplyRules_VMMode_OpenPortListenerPorts(t *testing.T) {
 	t.Parallel()
 
@@ -4874,6 +4911,7 @@ func TestApplyRules_VMMode_OpenPortListenerPorts(t *testing.T) {
 		cidrCatchAll = uint16(config.CIDRCatchAllPort)
 		cidrHTTP     = uint16(config.CIDRHTTPPort)
 		cidrTLS      = uint16(config.CIDRTLSPort)
+		fqdnTLS      = uint16(config.FQDNTLSPort)
 	)
 
 	tcs := map[string]struct {
@@ -4996,6 +5034,30 @@ func TestApplyRules_VMMode_OpenPortListenerPorts(t *testing.T) {
 			uids:    testVMUIDs,
 			want:    []uint16{cidrCatchAll},
 			notWant: []uint16{cidrTLS, 15443},
+		},
+		// The listener on the FQDN TLS port forwards each connection
+		// that passes its serverNames to the original destination.
+		"VM FQDN rule with serverNames on every port": {
+			egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{{ServerNames: []string{"allowed.example.com"}}},
+			}),
+			uids: testVMUIDs,
+			want: []uint16{cidrCatchAll, fqdnTLS},
+		},
+		// The listener of the port applies the serverNames, so the
+		// bootstrap does not hold the listener on the FQDN TLS port.
+		"VM FQDN rule with serverNames on a port": {
+			egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{{
+					Ports:       []config.Port{{Port: "443", Protocol: "TCP"}},
+					ServerNames: []string{"allowed.example.com"},
+				}},
+			}),
+			uids:    testVMUIDs,
+			want:    []uint16{cidrCatchAll},
+			notWant: []uint16{fqdnTLS, 15443},
 		},
 		"container TCP ports": {
 			egress: open(
@@ -5744,6 +5806,8 @@ func TestApplyRules_VMMode_IPv6TCPDNS(t *testing.T) {
 // ruleExcludesIIFName reports whether a rule skips packets from the
 // named input interface: a Meta load of IIFNAME followed by a Cmp Neq
 // against the name padded to IFNAMSIZ.
+//
+//nolint:unparam // name is a parameter as in matchNotIIFName, which the function checks.
 func ruleExcludesIIFName(r *nftables.Rule, name string) bool {
 	want := make([]byte, 16)
 	copy(want, name)

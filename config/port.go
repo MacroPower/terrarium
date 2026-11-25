@@ -62,17 +62,29 @@ const CIDRHTTPPort = 15004
 // via the ORIGINAL_DST cluster.
 const CIDRTLSPort = 15005
 
+// FQDNTLSPort is the Envoy listener port that handles the TCP of the
+// toFQDNs rules that apply serverNames on every port. The firewall
+// sends to the listener the TCP to the addresses of the domains of
+// those rules, on each port that no other NAT rule takes. The
+// listener forwards each TLS connection whose server name matches a
+// name of [Config.ResolveCatchAllFQDNServerNames] to its original
+// destination via the ORIGINAL_DST cluster.
+const FQDNTLSPort = 15006
+
 // collidesWithBuiltinListener reports whether the proxy port of
 // destination port p is [CatchAllProxyPort], [CIDRCatchAllPort],
-// [CIDRHTTPPort], or [CIDRTLSPort]. The proxy port is [ProxyPortBase]
-// plus p. The bootstrap can hold a TCP listener on each of those
-// ports, and Envoy rejects a bootstrap that holds two listeners on one
-// address. [CatchAllUDPProxyPort] does not count, because a UDP
-// listener and a TCP listener can share a port.
+// [CIDRHTTPPort], [CIDRTLSPort], or [FQDNTLSPort]. The proxy port is
+// [ProxyPortBase] plus p. The bootstrap can hold a TCP listener on
+// each of those ports, and Envoy rejects a bootstrap that holds two
+// listeners on one address. [CatchAllUDPProxyPort] does not count,
+// because a UDP listener and a TCP listener can share a port.
 func collidesWithBuiltinListener(p int) bool {
 	proxyPort := ProxyPortBase + p
 
-	return slices.Contains([]int{CatchAllProxyPort, CIDRCatchAllPort, CIDRHTTPPort, CIDRTLSPort}, proxyPort)
+	return slices.Contains(
+		[]int{CatchAllProxyPort, CIDRCatchAllPort, CIDRHTTPPort, CIDRTLSPort, FQDNTLSPort},
+		proxyPort,
+	)
 }
 
 const (
