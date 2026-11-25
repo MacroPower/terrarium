@@ -45,6 +45,8 @@
 // The result holds the stored policy document and its `egress` and
 // `egressDeny` rules, each rule with its index in its list. The rule
 // index and the reason of a firewall event name a rule by that index.
+// The keys of the document that are not rules, such as `logging`, are
+// only in the document.
 //
 // A reload switches the firewall rules and the DNS proxy before the
 // instance records the snapshot of the reload. An event from that time
@@ -80,13 +82,24 @@
 // get_policy tool.
 //
 // [MaxPolicyBytes] bounds the policy document of the get_policy tool
-// and each rule of its two rule lists. A rule whose JSON form is
-// longer than the bound is a truncated rule, and it is the only rule
-// of its list. Every other rule list ends before the rule that
-// takes the JSON forms of its rules past the bound. The result still
-// holds the number of rules in the policy. The `first_rule`
-// argument selects the first rule of both lists, so a client reads
-// the remaining rules with another call.
+// and each rule of its two rule lists.
+//
+// The result holds one part of the policy document, which is at most
+// [MaxPolicyBytes] bytes of it. The part does not end in
+// [TruncationMarker]. The `yaml_offset` argument is the byte offset
+// in the document at which the part starts. The result names the
+// length of the document and, when the document holds more bytes, the
+// offset of the byte that follows the part. A client therefore reads
+// every byte of the document with one call for each part, and the
+// parts join to the document. A part starts and ends at a rune
+// boundary.
+//
+// A rule whose JSON form is longer than the bound is a truncated
+// rule, and it is the only rule of its list. Every other rule list
+// ends before the rule that takes the JSON forms of its rules past
+// the bound. The result still holds the number of rules in the
+// policy. The `first_rule` argument selects the first rule of both
+// lists, so a client reads the remaining rules with another call.
 //
 // The result holds a truncated rule as a string, which is one part
 // of the JSON form of the rule. A part holds at most [MaxPolicyBytes]
@@ -106,7 +119,8 @@
 //
 // A call without `at` reads the latest snapshot, and a reload between
 // two calls changes that snapshot. A client that reads the parts of a
-// rule therefore passes the time of the snapshot as `at` in each call.
+// rule or of the document therefore passes the time of the snapshot
+// as `at` in each call.
 //
 // # Untrusted values
 //

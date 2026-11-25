@@ -12,8 +12,13 @@ import (
 )
 
 // MaxPolicyBytes bounds each value of the policy that the get_policy
-// tool returns. A policy document longer than MaxPolicyBytes ends in
-// [TruncationMarker] after at most that many bytes.
+// tool returns.
+//
+// The policy document of a result is one part of the stored document.
+// Each part holds MaxPolicyBytes bytes or fewer, from the document
+// offset of the call on. The result names the offset of the part that
+// follows, so a client reads the whole document with one call for
+// each part.
 //
 // A rule whose JSON form is longer than MaxPolicyBytes is a string
 // that holds one part of that JSON form. Each part holds
@@ -47,6 +52,7 @@ type GetPolicyInput struct {
 	At         string `json:"at,omitempty"`
 	FirstRule  int    `json:"first_rule,omitempty"`
 	RuleOffset int    `json:"rule_offset,omitempty"`
+	YAMLOffset int    `json:"yaml_offset,omitempty"`
 }
 
 // PolicyRule is one rule of a rule list in the result of the
@@ -62,16 +68,19 @@ type PolicyRule struct {
 
 // Policy is one policy snapshot in the result of the get_policy tool.
 type Policy struct {
-	AppliedAt       string       `json:"applied_at"            jsonschema:"time at which the instance finished applying the policy, as an RFC 3339 time"`
-	ConfigPath      string       `json:"config_path,omitempty" jsonschema:"path of the config file that held the policy"`
-	SHA256          string       `json:"sha256"                jsonschema:"SHA-256 of the stored policy document, in hexadecimal digits"`
-	SecurityMode    string       `json:"security_mode"         jsonschema:"how the policy treats egress: unrestricted allows all of it, blocked denies all of it, and filtered allows what the egress rules allow"`
-	YAML            string       `json:"yaml"                  jsonschema:"the policy document that the instance stored, which is its parsed config and not the text of the config file. A document longer than 16384 bytes ends in ...[truncated]. Read the rules of such a document from egress and egress_deny"`
-	Egress          []PolicyRule `json:"egress"                jsonschema:"the rules of the egress list from first_rule on, in the order of the document. An egress rule allows traffic. The list ends early when the next rule takes the JSON of the list past 16384 bytes. Only a list of one rule can be longer"`
-	EgressDeny      []PolicyRule `json:"egress_deny"           jsonschema:"the rules of the egressDeny list from first_rule on, in the order of the document. An egressDeny rule drops traffic. The list ends early when the next rule takes the JSON of the list past 16384 bytes. Only a list of one rule can be longer"`
-	ID              int64        `json:"id"                    jsonschema:"row ID of the snapshot. A later snapshot has a larger ID"`
-	EgressTotal     int          `json:"egress_total"          jsonschema:"number of rules in the egress list of the policy, which can be more than the number of returned rules"`
-	EgressDenyTotal int          `json:"egress_deny_total"     jsonschema:"number of rules in the egressDeny list of the policy, which can be more than the number of returned rules"`
+	AppliedAt       string       `json:"applied_at"                 jsonschema:"time at which the instance finished applying the policy, as an RFC 3339 time"`
+	ConfigPath      string       `json:"config_path,omitempty"      jsonschema:"path of the config file that held the policy"`
+	SHA256          string       `json:"sha256"                     jsonschema:"SHA-256 of the stored policy document, in hexadecimal digits"`
+	SecurityMode    string       `json:"security_mode"              jsonschema:"how the policy treats egress: unrestricted allows all of it, blocked denies all of it, and filtered allows what the egress rules allow"`
+	YAML            string       `json:"yaml"                       jsonschema:"one part of the policy document that the instance stored, which is its parsed config and not the text of the config file. The part holds at most 16384 bytes of the document, from yaml_offset on. The parts of the document, in the order of their offsets, join to the document. Only yaml holds the keys of the document that are not rules. Read the rules from egress and egress_deny, which hold the index of each rule"`
+	Egress          []PolicyRule `json:"egress"                     jsonschema:"the rules of the egress list from first_rule on, in the order of the document. An egress rule allows traffic. The list ends early when the next rule takes the JSON of the list past 16384 bytes. Only a list of one rule can be longer"`
+	EgressDeny      []PolicyRule `json:"egress_deny"                jsonschema:"the rules of the egressDeny list from first_rule on, in the order of the document. An egressDeny rule drops traffic. The list ends early when the next rule takes the JSON of the list past 16384 bytes. Only a list of one rule can be longer"`
+	ID              int64        `json:"id"                         jsonschema:"row ID of the snapshot. A later snapshot has a larger ID"`
+	EgressTotal     int          `json:"egress_total"               jsonschema:"number of rules in the egress list of the policy, which can be more than the number of returned rules"`
+	EgressDenyTotal int          `json:"egress_deny_total"          jsonschema:"number of rules in the egressDeny list of the policy, which can be more than the number of returned rules"`
+	YAMLTotalBytes  int          `json:"yaml_total_bytes"           jsonschema:"length in bytes of the stored policy document"`
+	YAMLOffset      int          `json:"yaml_offset,omitempty"      jsonschema:"byte offset in the stored policy document at which yaml starts. It is the yaml_offset of the call, the start of the character that holds that byte, or yaml_total_bytes for a larger yaml_offset. Absent when the offset is 0"`
+	YAMLNextOffset  int          `json:"yaml_next_offset,omitempty" jsonschema:"byte offset in the stored policy document of the byte that follows yaml. Pass it as yaml_offset to read the part that follows. Absent when yaml holds the end of the document"`
 }
 
 // PolicyResult is the result of the get_policy tool.
@@ -163,15 +172,23 @@ func getPolicy(ctx context.Context, db *database, in GetPolicyInput) (PolicyResu
 		return PolicyResult{}, fmt.Errorf("parsing the policy document of snapshot %d: %w", stored.ID, err)
 	}
 
+	start, end := partBounds(stored.YAML, in.YAMLOffset)
+
 	policy := &Policy{
 		AppliedAt:       formatTime(stored.AppliedAt),
 		ConfigPath:      truncate(stored.ConfigPath),
 		SHA256:          stored.SHA256,
 		SecurityMode:    string(stored.Mode),
-		YAML:            truncateAt(stored.YAML, MaxPolicyBytes),
+		YAML:            stored.YAML[start:end],
 		ID:              stored.ID,
 		EgressTotal:     len(rules.Egress),
 		EgressDenyTotal: len(rules.EgressDeny),
+		YAMLTotalBytes:  len(stored.YAML),
+		YAMLOffset:      start,
+	}
+
+	if end < len(stored.YAML) {
+		policy.YAMLNextOffset = end
 	}
 
 	policy.Egress, err = policyRules(rules.Egress, in.FirstRule, in.RuleOffset)
@@ -287,24 +304,34 @@ func policyRules(rules []any, first, offset int) ([]PolicyRule, error) {
 	return out, nil
 }
 
-// rulePart returns the truncated rule at index of a rule list. The
-// JSON form of the rule is raw, which is valid UTF-8 and longer than
-// [MaxPolicyBytes]. The rule of the result is the string of at most
-// [MaxPolicyBytes] bytes of raw that starts at offset, or at the
-// start of the rune that holds that byte. The string ends at a rune
-// boundary, and it is empty for an offset at or after the end of
-// raw. Each part holds at least one byte past its offset when raw
-// holds one, so the offsets of consecutive parts grow.
-func rulePart(raw string, index, offset int) PolicyRule {
-	start := min(max(offset, 0), len(raw))
-	if start < len(raw) {
-		start = runeStart(raw, start)
+// partBounds returns the start and the end of the part of text that
+// a call for offset reads, so the part is text[start:end]. The part
+// starts at offset, or at the start of the rune that holds that byte,
+// and it holds at most [MaxPolicyBytes] bytes. The part ends at a
+// rune boundary or at the end of text. It is empty, at the end of
+// text, for an offset at or after that end. Each part holds at least
+// one byte past its start when text holds one, so the starts of
+// consecutive parts grow.
+func partBounds(text string, offset int) (int, int) {
+	start := min(max(offset, 0), len(text))
+	if start < len(text) {
+		start = runeStart(text, start)
 	}
 
-	end := len(raw)
+	end := len(text)
 	if end-start > MaxPolicyBytes {
-		end = runeStart(raw, start+MaxPolicyBytes)
+		end = runeStart(text, start+MaxPolicyBytes)
 	}
+
+	return start, end
+}
+
+// rulePart returns the truncated rule at index of a rule list. The
+// JSON form of the rule is raw, which is valid UTF-8 and longer than
+// [MaxPolicyBytes]. The rule of the result is the string of raw
+// within the bounds that [partBounds] returns for offset.
+func rulePart(raw string, index, offset int) PolicyRule {
+	start, end := partBounds(raw, offset)
 
 	rule := PolicyRule{
 		Rule:       raw[start:end],

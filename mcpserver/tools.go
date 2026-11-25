@@ -31,8 +31,7 @@ const (
 	MaxFieldBytes = 256
 
 	// TruncationMarker ends a string value that a tool cut at
-	// [MaxFieldBytes], and a policy document that the get_policy
-	// tool cut at [MaxPolicyBytes].
+	// [MaxFieldBytes].
 	TruncationMarker = "...[truncated]"
 )
 
@@ -346,7 +345,12 @@ func (s *Server) addTools() {
 			"A rule whose JSON form is longer than 16384 bytes has `truncated` set, " +
 			"and its `rule` is a string that holds one part of that JSON form. " +
 			"To read the next part, call the tool again with the `index` of the rule as `first_rule` " +
-			"and its `next_offset` as `rule_offset`. Also pass the `instance` of the result as `instance` " +
+			"and its `next_offset` as `rule_offset`. " +
+			"`yaml` holds one part of the policy document, which is at most 16384 bytes of it. " +
+			"Only `yaml` holds the keys of the document that are not rules, such as `logging` and `tcpForwards`. " +
+			"When the result holds `yaml_next_offset`, the document holds more bytes. " +
+			"To read the next part, call the tool again with that value as `yaml_offset`. " +
+			"In each call for a next part, also pass the `instance` of the result as `instance` " +
 			"and the `applied_at` of the policy as `at`, so that each call reads the same snapshot. " +
 			"A reload switches the firewall before the run records its snapshot, " +
 			"so an event from shortly before the `applied_at` of the next snapshot " +
@@ -365,6 +369,10 @@ func (s *Server) addTools() {
 				"Pass the `next_offset` of a truncated rule to read the part that follows. "+
 				"The offset applies to the first rule of `egress` and to the first rule of `egress_deny`. "+
 				"A rule that is not truncated ignores it.").
+				minimum(0)
+			p.describe("yaml_offset", "Byte offset in the policy document at which `yaml` starts. "+
+				"Defaults to 0. Pass the `yaml_next_offset` of a result to read the part of the document "+
+				"that follows.").
 				minimum(0)
 		}),
 	}, handler(s, getPolicy))
@@ -732,21 +740,15 @@ func formatTime(t time.Time) string {
 	return t.UTC().Format(time.RFC3339Nano)
 }
 
-// truncate returns s when it holds [MaxFieldBytes] bytes or fewer,
-// and the result of [truncateAt] at that length for a longer s.
-func truncate(s string) string {
-	return truncateAt(s, MaxFieldBytes)
-}
-
-// truncateAt returns s when it holds limit bytes or fewer. It cuts a
-// longer s at the last rune boundary within that length, which
+// truncate returns s when it holds [MaxFieldBytes] bytes or fewer. It
+// cuts a longer s at the last rune boundary within that length, which
 // [runeStart] finds, and appends [TruncationMarker].
-func truncateAt(s string, limit int) string {
-	if len(s) <= limit {
+func truncate(s string) string {
+	if len(s) <= MaxFieldBytes {
 		return s
 	}
 
-	return s[:runeStart(s, limit)] + TruncationMarker
+	return s[:runeStart(s, MaxFieldBytes)] + TruncationMarker
 }
 
 // runeStart returns the index of the first byte of the rune of s that

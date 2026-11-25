@@ -235,6 +235,9 @@ func TestGetPolicy(t *testing.T) {
 	assert.Equal(t, digest(seedPolicy), policy.SHA256)
 	assert.Equal(t, "filtered", policy.SecurityMode)
 	assert.Equal(t, seedPolicy, policy.YAML)
+	assert.Equal(t, len(seedPolicy), policy.YAMLTotalBytes)
+	assert.Zero(t, policy.YAMLOffset)
+	assert.Zero(t, policy.YAMLNextOffset)
 	assert.Equal(t, 3, policy.EgressTotal)
 	assert.Equal(t, 2, policy.EgressDenyTotal)
 
@@ -939,9 +942,9 @@ func firstPart(index int, ruleJSON string) mcpserver.PolicyRule {
 }
 
 // TestGetPolicyBounds reads a policy that is longer than
-// [mcpserver.MaxPolicyBytes]. The result must bound the document,
-// each rule, and each rule list, and first_rule must reach every
-// rule.
+// [mcpserver.MaxPolicyBytes]. The result must bound the part of the
+// document, each rule, and each rule list, and first_rule must reach
+// every rule.
 func TestGetPolicyBounds(t *testing.T) {
 	t.Parallel()
 
@@ -1005,7 +1008,11 @@ func TestGetPolicyBounds(t *testing.T) {
 				assert.Equal(t, len(want), policy.EgressTotal)
 				assert.Equal(t, 1, policy.EgressDenyTotal)
 
-				assert.Equal(t, doc[:mcpserver.MaxPolicyBytes]+mcpserver.TruncationMarker, policy.YAML)
+				// first_rule does not select the part of the document.
+				assert.Equal(t, doc[:mcpserver.MaxPolicyBytes], policy.YAML)
+				assert.Equal(t, len(doc), policy.YAMLTotalBytes)
+				assert.Zero(t, policy.YAMLOffset)
+				assert.Equal(t, mcpserver.MaxPolicyBytes, policy.YAMLNextOffset)
 
 				// A call returns at least one rule.
 				require.NotEmpty(t, policy.Egress)
@@ -1423,6 +1430,272 @@ func partAt(ruleJSON string, offset int) []mcpserver.PolicyRule {
 	}
 
 	return []mcpserver.PolicyRule{rule}
+}
+
+// notRules is the end of a policy document that holds keys that are
+// not rules.
+const notRules = `logging:
+  firewall:
+    enabled: true
+tcpForwards:
+  - port: 22
+    host: git.example.com
+`
+
+// TestGetPolicyYAMLParts reads a policy document that is longer than
+// [mcpserver.MaxPolicyBytes]. The document holds keys that are not
+// rules after its rules. The parts that yaml_offset selects must join
+// to the whole document, and each result must stay bounded.
+func TestGetPolicyYAMLParts(t *testing.T) {
+	t.Parallel()
+
+	cidrDoc, _ := manyRules(repeat(1, 1500)...)
+
+	// The first character of three bytes starts at byte 45 of this
+	// document, so byte 16384 is inside a character. The first part
+	// ends before that character.
+	euroYAML, _ := patternRule("x" + strings.Repeat("\u20ac", mcpserver.MaxPolicyBytes))
+	euroDoc := "egress:\n" + euroYAML
+	firstEuro := strings.Index(euroDoc, "\u20ac")
+
+	require.NotZero(t, (mcpserver.MaxPolicyBytes-firstEuro)%3)
+
+	// A comment pads this document to the bound.
+	boundDoc := "egress:\n  - toCIDR:\n      - 192.0.2.0/24\n" + notRules
+	boundDoc = "# " + strings.Repeat("x", mcpserver.MaxPolicyBytes-len(boundDoc)-len("# \n")) + "\n" + boundDoc
+
+	require.Len(t, boundDoc, mcpserver.MaxPolicyBytes)
+
+	tcs := map[string]struct {
+		doc string
+		// The length in bytes of the first part.
+		wantFirst int
+		// The number of calls that read the whole document.
+		wantCalls int
+	}{
+		// The document is longer than three times the bound.
+		"many short rules": {
+			doc:       cidrDoc + notRules,
+			wantFirst: mcpserver.MaxPolicyBytes,
+			wantCalls: 4,
+		},
+		// The document is longer than three times the bound, and
+		// each part ends at a character boundary.
+		"characters of three bytes": {
+			doc:       euroDoc + notRules,
+			wantFirst: mcpserver.MaxPolicyBytes - (mcpserver.MaxPolicyBytes-firstEuro)%3,
+			wantCalls: 4,
+		},
+		// A document of the length of the bound is one part.
+		"document of the bound": {
+			doc:       boundDoc,
+			wantFirst: mcpserver.MaxPolicyBytes,
+			wantCalls: 1,
+		},
+	}
+
+	for name, tc := range tcs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			// The keys that are not rules start after the first part
+			// of each document of more than one part.
+			if tc.wantCalls > 1 {
+				require.Greater(t, strings.Index(tc.doc, notRules), mcpserver.MaxPolicyBytes)
+			}
+
+			path := filepath.Join(t.TempDir(), "stats.db")
+			store := openStore(t, path)
+
+			recordPolicies(t, store, path, eventstore.PolicySnapshot{
+				Mode: eventstore.SecurityFiltered,
+				YAML: tc.doc,
+			})
+
+			session := connect(t, locateAt(path))
+
+			whole := call[mcpserver.PolicyResult](t, session, "get_policy", nil)
+			require.NotNil(t, whole.Policy)
+
+			var (
+				parts  strings.Builder
+				offset int
+				calls  int
+			)
+
+			for more := true; more; calls++ {
+				require.Less(t, calls, 2*tc.wantCalls, "the offsets must reach the end of the document")
+
+				got := call[mcpserver.PolicyResult](t, session, "get_policy", map[string]any{
+					"at":          whole.Policy.AppliedAt,
+					"yaml_offset": offset,
+				})
+				require.NotNil(t, got.Policy)
+
+				policy := got.Policy
+
+				assert.Equal(t, whole.Policy.ID, policy.ID)
+				assert.Equal(t, digest(tc.doc), policy.SHA256)
+				assert.Equal(t, len(tc.doc), policy.YAMLTotalBytes)
+				assert.Equal(t, offset, policy.YAMLOffset)
+
+				assert.LessOrEqual(t, len(policy.YAML), mcpserver.MaxPolicyBytes)
+				assert.True(t, utf8.ValidString(policy.YAML))
+				assert.NotContains(t, policy.YAML, mcpserver.TruncationMarker)
+
+				if offset == 0 {
+					assert.Len(t, policy.YAML, tc.wantFirst)
+				}
+
+				// yaml_offset does not select the rules.
+				assert.Equal(t, whole.Policy.Egress, policy.Egress)
+				assert.Equal(t, whole.Policy.EgressTotal, policy.EgressTotal)
+
+				parts.WriteString(policy.YAML)
+
+				more = policy.YAMLNextOffset != 0
+				if more {
+					require.Equal(t, offset+len(policy.YAML), policy.YAMLNextOffset)
+
+					offset = policy.YAMLNextOffset
+				}
+			}
+
+			// The parts join to the stored document, so a client
+			// reads the keys that are not rules.
+			assert.Equal(t, tc.doc, parts.String())
+			assert.Equal(t, whole.Policy.SHA256, digest(parts.String()))
+			assert.True(t, strings.HasSuffix(parts.String(), notRules))
+			assert.Equal(t, tc.wantCalls, calls)
+		})
+	}
+}
+
+// TestGetPolicyYAMLOffset passes offsets to get_policy that are not
+// the yaml_next_offset of a result.
+func TestGetPolicyYAMLOffset(t *testing.T) {
+	t.Parallel()
+
+	// A document of one rule that is longer than the bound.
+	longYAML, longJSON := patternRule(strings.Repeat("\u20ac", mcpserver.MaxPolicyBytes))
+	long := "egress:\n" + longYAML + notRules
+	firstEuro := strings.Index(long, "\u20ac")
+
+	longPath := filepath.Join(t.TempDir(), "long.db")
+	recordPolicies(t, openStore(t, longPath), longPath, eventstore.PolicySnapshot{
+		Mode: eventstore.SecurityFiltered,
+		YAML: long,
+	})
+
+	shortPath := filepath.Join(t.TempDir(), "short.db")
+	recordPolicies(t, openStore(t, shortPath), shortPath, eventstore.PolicySnapshot{
+		Mode: eventstore.SecurityFiltered,
+		YAML: seedPolicy,
+	})
+
+	sessions := map[string]*mcp.ClientSession{
+		long:       connect(t, locateAt(longPath)),
+		seedPolicy: connect(t, locateAt(shortPath)),
+	}
+
+	tcs := map[string]struct {
+		doc    string
+		offset int
+		// The bounds of the part in the document.
+		wantStart, wantEnd int
+	}{
+		// The part starts at the first byte of the character that
+		// holds the byte at the offset. It ends before the character
+		// whose last byte is past the bound.
+		"inside a character": {
+			doc:       long,
+			offset:    firstEuro + 3*5000 + 2,
+			wantStart: firstEuro + 3*5000,
+			wantEnd:   firstEuro + 3*5000 + mcpserver.MaxPolicyBytes - 1,
+		},
+		"keys that are not rules": {
+			doc:       long,
+			offset:    len(long) - len(notRules),
+			wantStart: len(long) - len(notRules),
+			wantEnd:   len(long),
+		},
+		"last byte": {
+			doc:       long,
+			offset:    len(long) - 1,
+			wantStart: len(long) - 1,
+			wantEnd:   len(long),
+		},
+		"end of the document": {
+			doc:       long,
+			offset:    len(long),
+			wantStart: len(long),
+			wantEnd:   len(long),
+		},
+		"past the end of the document": {
+			doc:       long,
+			offset:    len(long) + 1,
+			wantStart: len(long),
+			wantEnd:   len(long),
+		},
+		// The offset also applies to a document that fits one part.
+		"short document": {
+			doc:       seedPolicy,
+			offset:    8,
+			wantStart: 8,
+			wantEnd:   len(seedPolicy),
+		},
+		"past the end of a short document": {
+			doc:       seedPolicy,
+			offset:    mcpserver.MaxPolicyBytes,
+			wantStart: len(seedPolicy),
+			wantEnd:   len(seedPolicy),
+		},
+	}
+
+	for name, tc := range tcs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			got := call[mcpserver.PolicyResult](t, sessions[tc.doc], "get_policy", map[string]any{
+				"yaml_offset": tc.offset,
+			})
+			require.NotNil(t, got.Policy)
+
+			policy := got.Policy
+
+			assert.Equal(t, tc.doc[tc.wantStart:tc.wantEnd], policy.YAML)
+			assert.Equal(t, len(tc.doc), policy.YAMLTotalBytes)
+			assert.Equal(t, tc.wantStart, policy.YAMLOffset)
+
+			wantNext := 0
+			if tc.wantEnd < len(tc.doc) {
+				wantNext = tc.wantEnd
+			}
+
+			assert.Equal(t, wantNext, policy.YAMLNextOffset)
+
+			// The rules of the result do not depend on the offset.
+			assert.Equal(t, digest(tc.doc), policy.SHA256)
+			assert.NotEmpty(t, policy.Egress)
+			assert.Zero(t, policy.Egress[0].Offset)
+		})
+	}
+
+	// yaml_offset selects the part of the document, and rule_offset
+	// selects the part of the rule.
+	t.Run("with rule_offset", func(t *testing.T) {
+		t.Parallel()
+
+		got := call[mcpserver.PolicyResult](t, sessions[long], "get_policy", map[string]any{
+			"rule_offset": len(longJSON) - 2,
+			"yaml_offset": len(long) - len(notRules),
+		})
+		require.NotNil(t, got.Policy)
+
+		assert.Equal(t, notRules, got.Policy.YAML)
+		assert.Equal(t, len(long)-len(notRules), got.Policy.YAMLOffset)
+		assert.Equal(t, partAt(longJSON, len(longJSON)-2), got.Policy.Egress)
+	})
 }
 
 // TestGetPolicyNotYAML reads a snapshot whose document is not YAML.

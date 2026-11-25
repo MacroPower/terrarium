@@ -1800,7 +1800,8 @@ The result holds these values:
 | `applied_at`        | The time at which the run applied the policy.                  |
 | `config_path`       | The path of the config file.                                   |
 | `sha256`            | The SHA-256 of the stored YAML.                                |
-| `yaml`              | The stored YAML.                                               |
+| `yaml`              | One part of the stored YAML, at most 16384 bytes.              |
+| `yaml_total_bytes`  | The length of the stored YAML, in bytes.                       |
 | `egress`            | The rules of `egress`, each as its `index` and the `rule`.     |
 | `egress_deny`       | The rules of `egressDeny`, each as its `index` and the `rule`. |
 | `egress_total`      | The number of rules in `egress`.                               |
@@ -1862,10 +1863,30 @@ and a call with that value as `cursor` returns the next page. String values
 longer than 256 bytes end in `...[truncated]`, except in the `yaml` and the
 rules of `get_policy`.
 
-`get_policy` bounds the `yaml` value at 16384 bytes, and longer `yaml`
-values end in `...[truncated]`. It returns each rule whose JSON is longer than
-16384 bytes in parts, so a client can read every string value of a rule in
-full.
+`get_policy` returns the stored YAML in parts of 16384 bytes or fewer. It
+also returns each rule whose JSON is longer than 16384 bytes in parts.
+Clients can therefore read every byte of the stored YAML and every string
+value of a rule.
+
+The `yaml` of a call without `yaml_offset` is the first part of the stored
+YAML. That part is the whole of a stored YAML of 16384 bytes or fewer. Only
+the stored YAML holds the keys of the policy that are not rules, such as
+`logging` and `tcpForwards`. When the stored YAML holds bytes after the part,
+the result holds `yaml_next_offset`, which is the byte offset of the byte that
+follows the part. To read the part that follows, call `get_policy` with these
+arguments:
+
+- `instance`: the `instance` of the result.
+- `at`: the `applied_at` of the result. A call without `at` reads the latest
+  snapshot, and a reload between two calls changes that snapshot.
+- `yaml_offset`: the `yaml_next_offset` of the result.
+
+The parts join, in the order of their offsets, to the stored YAML, whose
+SHA-256 is the `sha256` of the result. The `yaml_offset` of a result holds the
+byte offset of its part and is absent for the offset 0. Each part starts and
+ends at a character boundary. When the `yaml_offset` of a call names a byte
+inside a character, the part starts at the first byte of that character. When
+it is at or after the end of the stored YAML, `yaml` is the empty string.
 
 The JSON of each rule list, with the `index` of each rule, holds 16384 bytes
 or fewer when the list holds more than one rule. Each rule list ends before
