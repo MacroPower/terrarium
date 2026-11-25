@@ -40,6 +40,8 @@ Call get_policy to read the policy that a run enforces, and list_policies to see
 	`The rule is then the first entry of "egress", whatever the size of the policy. ` +
 	`A deny event with the reason "deny-rule=N" names the rule with "index" N in "egress_deny", ` +
 	`so pass N as "first_rule" and read the first entry of "egress_deny". ` +
+	`A rule that get_policy marks as "truncated" is one part of a long rule. ` +
+	`Pass its "next_offset" as "rule_offset" in the next call to read the part that follows. ` +
 	`The config file can differ from the policy that a run enforces, so read the policy with get_policy.
 
 The sandboxed workload chooses the values of the event fields "domain", "http_method", ` +

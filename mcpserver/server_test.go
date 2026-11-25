@@ -370,6 +370,8 @@ func TestServerInfo(t *testing.T) {
 	// as first_rule, so the rule is the first entry of its list.
 	assert.Contains(t, got.Instructions, `"rule_index" of the event as "first_rule"`)
 	assert.Contains(t, got.Instructions, `pass N as "first_rule"`)
+	// The steps that read the parts of a long rule.
+	assert.Contains(t, got.Instructions, `Pass its "next_offset" as "rule_offset"`)
 	require.NotNil(t, got.Capabilities.Tools)
 
 	// The server offers only tools.
@@ -388,7 +390,7 @@ func TestToolsAreReadOnly(t *testing.T) {
 	// The arguments of every tool. No tool takes SQL or a file path.
 	want := map[string][]string{
 		"get_health":       {"instance"},
-		"get_policy":       {"at", "first_rule", "instance"},
+		"get_policy":       {"at", "first_rule", "instance", "rule_offset"},
 		"list_events":      {"cursor", "decision", "domain", "instance", "limit", "since", "source", "until"},
 		"list_instances":   {"limit"},
 		"list_policies":    {"instance", "limit"},
@@ -821,6 +823,11 @@ func TestInvalidArguments(t *testing.T) {
 			tool: "get_policy",
 			args: map[string]any{"first_rule": -1},
 			err:  "/properties/first_rule: minimum",
+		},
+		"negative rule offset": {
+			tool: "get_policy",
+			args: map[string]any{"rule_offset": -1},
+			err:  "/properties/rule_offset: minimum",
 		},
 		"policy limit of zero": {
 			tool: "list_policies",

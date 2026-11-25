@@ -11,15 +11,20 @@ import (
 	"go.jacobcolvin.com/terrarium/eventstore"
 )
 
-// MaxPolicyBytes bounds each part of the policy that the get_policy
+// MaxPolicyBytes bounds each value of the policy that the get_policy
 // tool returns. A policy document longer than MaxPolicyBytes ends in
-// [TruncationMarker] after at most that many bytes. A rule whose JSON
-// form is longer than MaxPolicyBytes is a string that holds the first
-// MaxPolicyBytes bytes of that JSON form and ends in
-// [TruncationMarker]. The JSON form of each rule list, with the index
-// of each rule, holds MaxPolicyBytes bytes or fewer, unless the list
-// holds one rule. A rule list therefore holds at least one rule when
-// the policy holds a rule at its first index.
+// [TruncationMarker] after at most that many bytes.
+//
+// A rule whose JSON form is longer than MaxPolicyBytes is a string
+// that holds one part of that JSON form. Each part holds
+// MaxPolicyBytes bytes or fewer, from the offset of the call on, and
+// the rule names the offset of the part that follows. A client
+// therefore reads the whole JSON form with one call for each part.
+//
+// The JSON form of each rule list, with the index of each rule, holds
+// MaxPolicyBytes bytes or fewer, unless the list holds one rule. A
+// rule list therefore holds at least one rule when the policy holds a
+// rule at its first index.
 const MaxPolicyBytes = 16 * 1024
 
 // The descriptions that the policy tools share.
@@ -38,17 +43,21 @@ const (
 
 // GetPolicyInput holds the arguments of the get_policy tool.
 type GetPolicyInput struct {
-	Instance  string `json:"instance,omitempty"`
-	At        string `json:"at,omitempty"`
-	FirstRule int    `json:"first_rule,omitempty"`
+	Instance   string `json:"instance,omitempty"`
+	At         string `json:"at,omitempty"`
+	FirstRule  int    `json:"first_rule,omitempty"`
+	RuleOffset int    `json:"rule_offset,omitempty"`
 }
 
 // PolicyRule is one rule of a rule list in the result of the
 // get_policy tool.
 type PolicyRule struct {
-	Rule      any  `json:"rule"                jsonschema:"the rule, as the JSON form of its entry in the policy document. A string when truncated is true"`
-	Index     int  `json:"index"               jsonschema:"index of the rule in its list of the policy. The first rule has index 0. It is the number that rule_index and the reason of a firewall event name"`
-	Truncated bool `json:"truncated,omitempty" jsonschema:"true when the JSON form of the rule is longer than 16384 bytes. The rule is then a string that holds the first 16384 bytes of that JSON form and ends in ...[truncated]. Absent otherwise"`
+	Rule       any  `json:"rule"                  jsonschema:"the rule, as the JSON form of its entry in the policy document. A string when truncated is true"`
+	Index      int  `json:"index"                 jsonschema:"index of the rule in its list of the policy. The first rule has index 0. It is the number that rule_index and the reason of a firewall event name"`
+	TotalBytes int  `json:"total_bytes,omitempty" jsonschema:"length in bytes of the JSON form of a truncated rule. Absent when the rule is not truncated"`
+	Offset     int  `json:"offset,omitempty"      jsonschema:"byte offset in the JSON form of a truncated rule at which the string of the rule starts. It is the rule_offset of the call, the start of the character that holds that byte, or total_bytes for a larger rule_offset. Absent when the offset is 0 and when the rule is not truncated"`
+	NextOffset int  `json:"next_offset,omitempty" jsonschema:"byte offset in the JSON form of a truncated rule of the byte that follows the string of the rule. Pass it as rule_offset, with the index of the rule as first_rule, to read the part that follows. Absent when the string holds the end of the JSON form and when the rule is not truncated"`
+	Truncated  bool `json:"truncated,omitempty"   jsonschema:"true when the JSON form of the rule is longer than 16384 bytes. The rule is then a string that holds at most 16384 bytes of that JSON form, from offset on. The parts of the rule, in the order of their offsets, join to that JSON form, which holds \\u003c, \\u003e, and \\u0026 for the characters <, >, and &. Absent otherwise"`
 }
 
 // Policy is one policy snapshot in the result of the get_policy tool.
@@ -57,7 +66,7 @@ type Policy struct {
 	ConfigPath      string       `json:"config_path,omitempty" jsonschema:"path of the config file that held the policy"`
 	SHA256          string       `json:"sha256"                jsonschema:"SHA-256 of the stored policy document, in hexadecimal digits"`
 	SecurityMode    string       `json:"security_mode"         jsonschema:"how the policy treats egress: unrestricted allows all of it, blocked denies all of it, and filtered allows what the egress rules allow"`
-	YAML            string       `json:"yaml"                  jsonschema:"the policy document that the instance stored, which is its parsed config and not the text of the config file. A document longer than 16384 bytes ends in ...[truncated]"`
+	YAML            string       `json:"yaml"                  jsonschema:"the policy document that the instance stored, which is its parsed config and not the text of the config file. A document longer than 16384 bytes ends in ...[truncated]. Read the rules of such a document from egress and egress_deny"`
 	Egress          []PolicyRule `json:"egress"                jsonschema:"the rules of the egress list from first_rule on, in the order of the document. An egress rule allows traffic. The list ends early when the next rule takes the JSON of the list past 16384 bytes. Only a list of one rule can be longer"`
 	EgressDeny      []PolicyRule `json:"egress_deny"           jsonschema:"the rules of the egressDeny list from first_rule on, in the order of the document. An egressDeny rule drops traffic. The list ends early when the next rule takes the JSON of the list past 16384 bytes. Only a list of one rule can be longer"`
 	ID              int64        `json:"id"                    jsonschema:"row ID of the snapshot. A later snapshot has a larger ID"`
@@ -165,12 +174,12 @@ func getPolicy(ctx context.Context, db *database, in GetPolicyInput) (PolicyResu
 		EgressDenyTotal: len(rules.EgressDeny),
 	}
 
-	policy.Egress, err = policyRules(rules.Egress, in.FirstRule)
+	policy.Egress, err = policyRules(rules.Egress, in.FirstRule, in.RuleOffset)
 	if err != nil {
 		return PolicyResult{}, fmt.Errorf("egress rules of snapshot %d: %w", stored.ID, err)
 	}
 
-	policy.EgressDeny, err = policyRules(rules.EgressDeny, in.FirstRule)
+	policy.EgressDeny, err = policyRules(rules.EgressDeny, in.FirstRule, in.RuleOffset)
 	if err != nil {
 		return PolicyResult{}, fmt.Errorf("egressDeny rules of snapshot %d: %w", stored.ID, err)
 	}
@@ -218,15 +227,20 @@ func noPolicyMessage(
 // policyRules returns the rules of one list of a policy document from
 // the index first on, each with its index in the list. A rule whose
 // JSON form is longer than [MaxPolicyBytes] becomes the result of
-// [truncateAt] for that JSON form. The result ends before the entry
-// that takes the JSON form of the list past [MaxPolicyBytes]. It
-// holds at least one rule when the list holds the index first, so
-// only a list of one rule can be longer than [MaxPolicyBytes].
-func policyRules(rules []any, first int) ([]PolicyRule, error) {
+// [rulePart] for that JSON form. The part of the rule at the index
+// first starts at offset, and the part of each other rule starts at
+// 0. The result ends before the entry that takes the JSON form of the
+// list past [MaxPolicyBytes]. It holds at least one rule when the
+// list holds the index first, so only a list of one rule can be
+// longer than [MaxPolicyBytes]. A truncated rule is the only rule of
+// the result.
+func policyRules(rules []any, first, offset int) ([]PolicyRule, error) {
 	out := []PolicyRule{}
 
+	first = max(first, 0)
+
 	// The size starts with the brackets of the list.
-	for i, size := max(first, 0), len("[]"); i < len(rules); i++ {
+	for i, size := first, len("[]"); i < len(rules); i++ {
 		raw, err := json.Marshal(rules[i])
 		if err != nil {
 			return nil, fmt.Errorf("encoding rule %d: %w", i, err)
@@ -235,7 +249,12 @@ func policyRules(rules []any, first int) ([]PolicyRule, error) {
 		rule := PolicyRule{Rule: rules[i], Index: i}
 
 		if len(raw) > MaxPolicyBytes {
-			rule.Rule, rule.Truncated = truncateAt(string(raw), MaxPolicyBytes), true
+			start := 0
+			if i == first {
+				start = offset
+			}
+
+			rule = rulePart(string(raw), i, start)
 		}
 
 		entry, err := json.Marshal(rule)
@@ -256,9 +275,50 @@ func policyRules(rules []any, first int) ([]PolicyRule, error) {
 		size += n
 
 		out = append(out, rule)
+
+		// The last part of a rule can be short. The rules that
+		// follow it wait for the next call, so that a client reads
+		// the parts of one rule without the rules around it.
+		if rule.Truncated {
+			break
+		}
 	}
 
 	return out, nil
+}
+
+// rulePart returns the truncated rule at index of a rule list. The
+// JSON form of the rule is raw, which is valid UTF-8 and longer than
+// [MaxPolicyBytes]. The rule of the result is the string of at most
+// [MaxPolicyBytes] bytes of raw that starts at offset, or at the
+// start of the rune that holds that byte. The string ends at a rune
+// boundary, and it is empty for an offset at or after the end of
+// raw. Each part holds at least one byte past its offset when raw
+// holds one, so the offsets of consecutive parts grow.
+func rulePart(raw string, index, offset int) PolicyRule {
+	start := min(max(offset, 0), len(raw))
+	if start < len(raw) {
+		start = runeStart(raw, start)
+	}
+
+	end := len(raw)
+	if end-start > MaxPolicyBytes {
+		end = runeStart(raw, start+MaxPolicyBytes)
+	}
+
+	rule := PolicyRule{
+		Rule:       raw[start:end],
+		Index:      index,
+		TotalBytes: len(raw),
+		Offset:     start,
+		Truncated:  true,
+	}
+
+	if end < len(raw) {
+		rule.NextOffset = end
+	}
+
+	return rule
 }
 
 // listPolicies implements the list_policies tool.

@@ -31,7 +31,8 @@ const (
 	MaxFieldBytes = 256
 
 	// TruncationMarker ends a string value that a tool cut at
-	// [MaxFieldBytes] or at [MaxPolicyBytes].
+	// [MaxFieldBytes], and a policy document that the get_policy
+	// tool cut at [MaxPolicyBytes].
 	TruncationMarker = "...[truncated]"
 )
 
@@ -342,6 +343,11 @@ func (s *Server) addTools() {
 			"and a reason of deny-rule=N is an index into `egress_deny`. " +
 			"Pass that index as `first_rule`, so the rule is the first entry of its list " +
 			"whatever the size of the policy. " +
+			"A rule whose JSON form is longer than 16384 bytes has `truncated` set, " +
+			"and its `rule` is a string that holds one part of that JSON form. " +
+			"To read the next part, call the tool again with the `index` of the rule as `first_rule` " +
+			"and its `next_offset` as `rule_offset`. Also pass the `instance` of the result as `instance` " +
+			"and the `applied_at` of the policy as `at`, so that each call reads the same snapshot. " +
 			"A reload switches the firewall before the run records its snapshot, " +
 			"so an event from shortly before the `applied_at` of the next snapshot " +
 			"can come from that next policy. When the rule does not match the event, " +
@@ -353,6 +359,12 @@ func (s *Server) addTools() {
 				"such as the `time` of an event. Defaults to the latest snapshot of the instance.")
 			p.describe("first_rule", "Index of the first rule to return in `egress` and in `egress_deny`. "+
 				"Defaults to 0. Set it to read the rules that follow a list that ended early.").
+				minimum(0)
+			p.describe("rule_offset", "Byte offset in the JSON form of the rule at `first_rule` "+
+				"at which the string of a truncated rule starts. Defaults to 0. "+
+				"Pass the `next_offset` of a truncated rule to read the part that follows. "+
+				"The offset applies to the first rule of `egress` and to the first rule of `egress_deny`. "+
+				"A rule that is not truncated ignores it.").
 				minimum(0)
 		}),
 	}, handler(s, getPolicy))
@@ -727,30 +739,30 @@ func truncate(s string) string {
 }
 
 // truncateAt returns s when it holds limit bytes or fewer. It cuts a
-// longer s at the last rune boundary within that length and appends
-// [TruncationMarker]. The workload chooses the value of an event
-// field, so s can hold bytes that are not UTF-8. A valid rune has at
-// most [utf8.UTFMax]-1 continuation bytes, so truncateAt looks back
-// that many bytes for the start of a rune. When it finds none, the
-// bytes there are not UTF-8, and it cuts s at limit. An unbounded
-// scan drops the valid text before a long run of such bytes.
+// longer s at the last rune boundary within that length, which
+// [runeStart] finds, and appends [TruncationMarker].
 func truncateAt(s string, limit int) string {
 	if len(s) <= limit {
 		return s
 	}
 
-	cut := limit
-	for range utf8.UTFMax - 1 {
-		if utf8.RuneStart(s[cut]) {
-			break
+	return s[:runeStart(s, limit)] + TruncationMarker
+}
+
+// runeStart returns the index of the first byte of the rune of s that
+// holds the byte at index i. The index i must be less than the length
+// of s. The workload chooses the value of an event field, so s can
+// hold bytes that are not UTF-8. A valid rune has at most
+// [utf8.UTFMax]-1 continuation bytes, so runeStart looks back that
+// many bytes for the start of a rune. When it finds none, the bytes
+// there are not UTF-8, and it returns i. An unbounded scan drops the
+// valid text before a long run of such bytes.
+func runeStart(s string, i int) int {
+	for start := i; start >= 0 && start > i-utf8.UTFMax; start-- {
+		if utf8.RuneStart(s[start]) {
+			return start
 		}
-
-		cut--
 	}
 
-	if !utf8.RuneStart(s[cut]) {
-		cut = limit
-	}
-
-	return s[:cut] + TruncationMarker
+	return i
 }

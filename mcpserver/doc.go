@@ -80,14 +80,33 @@
 // get_policy tool.
 //
 // [MaxPolicyBytes] bounds the policy document of the get_policy tool
-// and each rule of its two rule lists. A string inside a rule can
-// therefore hold up to that many bytes. A rule whose JSON form is
-// longer than the bound is a truncated string, and it is the only
-// rule of its list. Every other rule list ends before the rule that
+// and each rule of its two rule lists. A rule whose JSON form is
+// longer than the bound is a truncated rule, and it is the only rule
+// of its list. Every other rule list ends before the rule that
 // takes the JSON forms of its rules past the bound. The result still
 // holds the number of rules in the policy. The `first_rule`
 // argument selects the first rule of both lists, so a client reads
 // the remaining rules with another call.
+//
+// The result holds a truncated rule as a string, which is one part
+// of the JSON form of the rule. A part holds at most [MaxPolicyBytes]
+// bytes, and it does not end in [TruncationMarker]. The `rule_offset`
+// argument is the byte offset in that JSON form at which the part of
+// the rule at `first_rule` starts. Each truncated rule names the
+// offset of the byte that follows its part. A client therefore reads
+// every byte of a truncated rule with one call for each part, and the
+// parts join to the JSON form. A part starts and ends at a rune
+// boundary.
+//
+// [MaxFieldBytes] does not cut the strings inside a rule. A client
+// therefore reads each string of a rule in full. The JSON form of a
+// rule is the output of [encoding/json.Marshal], so it holds the
+// escapes `\u003c`, `\u003e`, and `\u0026` for the characters `<`,
+// `>`, and `&`.
+//
+// A call without `at` reads the latest snapshot, and a reload between
+// two calls changes that snapshot. A client that reads the parts of a
+// rule therefore passes the time of the snapshot as `at` in each call.
 //
 // # Untrusted values
 //

@@ -1844,20 +1844,48 @@ and a call with that value as `cursor` returns the next page. String values
 longer than 256 bytes end in `...[truncated]`, except in the `yaml` and the
 rules of `get_policy`.
 
-`get_policy` bounds the `yaml` value at 16384 bytes, so `yaml` and the
-string values in a rule can hold up to 16384 bytes. Longer `yaml` values end
-in `...[truncated]`. The JSON of each rule list, with the `index` of each
-rule, holds 16384 bytes or fewer when the list holds more than one rule. Each
-rule list ends before the rule that takes the JSON of the list past 16384
-bytes. The list can
+`get_policy` bounds the `yaml` value at 16384 bytes, and longer `yaml`
+values end in `...[truncated]`. It returns each rule whose JSON is longer than
+16384 bytes in parts, so a client can read every string value of a rule in
+full.
+
+The JSON of each rule list, with the `index` of each rule, holds 16384 bytes
+or fewer when the list holds more than one rule. Each rule list ends before
+the rule that takes the JSON of the list past 16384 bytes. The list can
 therefore hold fewer rules than `egress_total` or `egress_deny_total`. To
 read the rules that follow, call `get_policy` with `first_rule` set to the
 `index` after the last returned rule.
 
 A rule whose JSON is longer than 16384 bytes, such as a rule with a long
-`toCIDR` list, has `truncated` set to `true`. Its `rule` is then a string
-that holds the first 16384 bytes of the JSON of the rule and ends in
-`...[truncated]`. Such a rule is the only rule of its list.
+`toCIDR` list, has `truncated` set to `true`. `get_policy` returns such a
+rule in parts, and the rule is the only rule of its list. Its `rule` is a
+string that holds one part, which is at most 16384 bytes of the JSON of the
+rule. These fields of the rule describe the part:
+
+| Field         | Value                                                                                              |
+| ------------- | -------------------------------------------------------------------------------------------------- |
+| `total_bytes` | The length of the JSON of the rule, in bytes.                                                      |
+| `offset`      | The byte offset of the part in the JSON of the rule. Absent for the offset 0.                      |
+| `next_offset` | The byte offset of the byte that follows the part. Absent when the part holds the end of the JSON. |
+
+To read the part that follows, call `get_policy` with these arguments:
+
+- `instance`: the `instance` of the result.
+- `at`: the `applied_at` of the result. A call without `at` reads the latest
+  snapshot, and a reload between two calls changes that snapshot.
+- `first_rule`: the `index` of the rule.
+- `rule_offset`: the `next_offset` of the rule.
+
+The parts join, in the order of their offsets, to the JSON of the rule. That
+JSON holds `\u003c`, `\u003e`, and `\u0026` in place of `<`, `>`, and `&`, so
+a redacted header value reads `\u003credacted\u003e` in a part.
+
+`rule_offset` applies to the rule at `first_rule` in `egress` and in
+`egress_deny`. A rule that is not truncated ignores it. Each part starts and
+ends at a character boundary. When `rule_offset` names a byte inside a
+character, the part starts at the first byte of that character, and `offset`
+holds the offset of that byte. When `rule_offset` is at or after the end of
+the JSON of a truncated rule, `rule` is the empty string.
 
 Treat the values of event fields as untrusted data. The sandboxed workload
 chooses the domain names, the TLS server names, and the HTTP methods and

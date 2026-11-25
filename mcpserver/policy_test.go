@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
@@ -923,6 +924,20 @@ func repeat(v, n int) []int {
 	return out
 }
 
+// firstPart returns the rule of a get_policy result for the rule at
+// index whose JSON form is ruleJSON, when a call without rule_offset
+// returns it. The JSON form must hold only ASCII and more than
+// [mcpserver.MaxPolicyBytes] bytes.
+func firstPart(index int, ruleJSON string) mcpserver.PolicyRule {
+	return mcpserver.PolicyRule{
+		Rule:       ruleJSON[:mcpserver.MaxPolicyBytes],
+		Index:      index,
+		TotalBytes: len(ruleJSON),
+		NextOffset: mcpserver.MaxPolicyBytes,
+		Truncated:  true,
+	}
+}
+
 // TestGetPolicyBounds reads a policy that is longer than
 // [mcpserver.MaxPolicyBytes]. The result must bound the document,
 // each rule, and each rule list, and first_rule must reach every
@@ -1012,8 +1027,7 @@ func TestGetPolicyBounds(t *testing.T) {
 
 					// A rule longer than the bound is a truncated
 					// string, and it is the only rule of its list.
-					assert.True(t, rule.Truncated, "rule %d", rule.Index)
-					assert.Equal(t, wantRule[:mcpserver.MaxPolicyBytes]+mcpserver.TruncationMarker, rule.Rule)
+					assert.Equal(t, firstPart(rule.Index, wantRule), rule)
 					assert.Len(t, policy.Egress, 1)
 				}
 
@@ -1032,8 +1046,7 @@ func TestGetPolicyBounds(t *testing.T) {
 				if last+1 < len(want) {
 					next := mcpserver.PolicyRule{Rule: json.RawMessage(want[last+1]), Index: last + 1}
 					if len(want[last+1]) > mcpserver.MaxPolicyBytes {
-						next.Rule = want[last+1][:mcpserver.MaxPolicyBytes] + mcpserver.TruncationMarker
-						next.Truncated = true
+						next = firstPart(last+1, want[last+1])
 					}
 
 					longer, err := json.Marshal(append(slices.Clone(policy.Egress), next))
@@ -1070,6 +1083,346 @@ func TestGetPolicyBounds(t *testing.T) {
 			assert.Equal(t, ruleIndex, got.Policy.Egress[0].Index)
 		})
 	}
+}
+
+// patternRule returns the YAML of a rule list entry that allows the
+// FQDN pattern, and the JSON form of that rule.
+func patternRule(pattern string) (string, string) {
+	// The JSON encoder of Go writes these characters as escapes.
+	escaped := strings.NewReplacer("<", `\u003c`, ">", `\u003e`, "&", `\u0026`).Replace(pattern)
+
+	return "  - toFQDNs:\n      - matchPattern: \"" + pattern + "\"\n",
+		`{"toFQDNs":[{"matchPattern":"` + escaped + `"}]}`
+}
+
+// TestGetPolicyRuleParts reads a rule whose JSON form is longer than
+// [mcpserver.MaxPolicyBytes]. The parts that rule_offset selects must
+// join to the whole JSON form, and each result must stay bounded.
+func TestGetPolicyRuleParts(t *testing.T) {
+	t.Parallel()
+
+	tcs := map[string]struct {
+		pattern string
+		// The length in bytes of the first part.
+		wantFirst int
+		// The number of calls that read the whole rule.
+		wantCalls int
+	}{
+		"ASCII": {
+			pattern:   strings.Repeat("a", 3*mcpserver.MaxPolicyBytes),
+			wantFirst: mcpserver.MaxPolicyBytes,
+			wantCalls: 4,
+		},
+		// The first character of three bytes starts at byte 29 of
+		// the JSON form, so byte 16384 is inside a character. The
+		// part ends before that character.
+		"characters of three bytes": {
+			pattern:   strings.Repeat("\u20ac", mcpserver.MaxPolicyBytes),
+			wantFirst: mcpserver.MaxPolicyBytes - 2,
+			wantCalls: 4,
+		},
+		// The JSON form holds six bytes for each of these
+		// characters, so it is longer than six times the bound.
+		"characters that JSON escapes": {
+			pattern:   strings.Repeat("<&>", mcpserver.MaxPolicyBytes/3),
+			wantFirst: mcpserver.MaxPolicyBytes,
+			wantCalls: 7,
+		},
+	}
+
+	for name, tc := range tcs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			// The long rule has index 1, after a short rule.
+			shortYAML, shortJSON := patternRule("short.example")
+			longYAML, want := patternRule(tc.pattern)
+			doc := "egress:\n" + shortYAML + longYAML + shortYAML
+
+			path := filepath.Join(t.TempDir(), "stats.db")
+			store := openStore(t, path)
+
+			recordPolicies(t, store, path, eventstore.PolicySnapshot{
+				Mode: eventstore.SecurityFiltered,
+				YAML: doc,
+			})
+
+			session := connect(t, locateAt(path))
+
+			// The long rule does not fit after the short rule.
+			whole := call[mcpserver.PolicyResult](t, session, "get_policy", nil)
+			require.NotNil(t, whole.Policy)
+			assertRules(t, []string{shortJSON}, 0, whole.Policy.Egress)
+
+			var (
+				parts  strings.Builder
+				offset int
+				calls  int
+			)
+
+			for more := true; more; calls++ {
+				require.Less(t, calls, 2*tc.wantCalls, "the offsets must reach the end of the rule")
+
+				got := call[mcpserver.PolicyResult](t, session, "get_policy", map[string]any{
+					"at":          whole.Policy.AppliedAt,
+					"first_rule":  1,
+					"rule_offset": offset,
+				})
+				require.NotNil(t, got.Policy)
+				assert.Equal(t, whole.Policy.ID, got.Policy.ID)
+
+				// A truncated rule is the only rule of its list,
+				// also when its last part is short.
+				require.Len(t, got.Policy.Egress, 1)
+
+				rule := got.Policy.Egress[0]
+
+				assert.True(t, rule.Truncated)
+				assert.Equal(t, 1, rule.Index)
+				assert.Equal(t, len(want), rule.TotalBytes)
+				assert.Equal(t, offset, rule.Offset)
+
+				part, ok := rule.Rule.(string)
+				require.True(t, ok, "a truncated rule is a string")
+
+				assert.LessOrEqual(t, len(part), mcpserver.MaxPolicyBytes)
+				assert.True(t, utf8.ValidString(part))
+				assert.NotContains(t, part, mcpserver.TruncationMarker)
+
+				if offset == 0 {
+					assert.Len(t, part, tc.wantFirst)
+				}
+
+				parts.WriteString(part)
+
+				more = rule.NextOffset != 0
+				if more {
+					require.Equal(t, offset+len(part), rule.NextOffset)
+
+					offset = rule.NextOffset
+				}
+			}
+
+			assert.Equal(t, want, parts.String())
+			assert.Equal(t, tc.wantCalls, calls)
+
+			// The parts join to a JSON document that holds the rule.
+			var rule struct {
+				ToFQDNs []struct {
+					MatchPattern string `json:"matchPattern"`
+				} `json:"toFQDNs"`
+			}
+
+			require.NoError(t, json.Unmarshal([]byte(parts.String()), &rule))
+			require.Len(t, rule.ToFQDNs, 1)
+			assert.Equal(t, tc.pattern, rule.ToFQDNs[0].MatchPattern)
+
+			// The rule after the long rule starts the next call.
+			after := call[mcpserver.PolicyResult](t, session, "get_policy", map[string]any{"first_rule": 2})
+			require.NotNil(t, after.Policy)
+			assertRules(t, []string{shortJSON}, 2, after.Policy.Egress)
+		})
+	}
+}
+
+// TestGetPolicyRuleOffset passes offsets to get_policy that are not
+// the next_offset of a part.
+func TestGetPolicyRuleOffset(t *testing.T) {
+	t.Parallel()
+
+	// The egress rule at index 0 is longer than the egressDeny rule
+	// at index 0, and both are longer than the bound. The lists also
+	// hold a short rule at index 1.
+	euros := strings.Repeat("\u20ac", mcpserver.MaxPolicyBytes)
+	shortYAML, shortJSON := patternRule("short.example")
+	egressYAML, egressJSON := patternRule(euros)
+	denyYAML, denyJSON := patternRule(strings.Repeat("b", 2*mcpserver.MaxPolicyBytes))
+	doc := "egress:\n" + egressYAML + shortYAML + "egressDeny:\n" + denyYAML + shortYAML
+
+	// The offset of the first byte of the first character of three
+	// bytes in the JSON form of the egress rule.
+	firstEuro := strings.Index(egressJSON, "\u20ac")
+
+	path := filepath.Join(t.TempDir(), "stats.db")
+	store := openStore(t, path)
+
+	recordPolicies(t, store, path, eventstore.PolicySnapshot{
+		Mode: eventstore.SecurityFiltered,
+		YAML: doc,
+	})
+
+	session := connect(t, locateAt(path))
+
+	tcs := map[string]struct {
+		first, offset  int
+		wantEgress     []mcpserver.PolicyRule
+		wantEgressDeny []mcpserver.PolicyRule
+	}{
+		// The part starts at the first byte of the character that
+		// holds the byte at the offset.
+		"inside a character": {
+			offset: firstEuro + 3*5000 + 2,
+			wantEgress: []mcpserver.PolicyRule{{
+				Rule:       egressJSON[firstEuro+3*5000 : firstEuro+3*5000+mcpserver.MaxPolicyBytes-1],
+				TotalBytes: len(egressJSON),
+				Offset:     firstEuro + 3*5000,
+				NextOffset: firstEuro + 3*5000 + mcpserver.MaxPolicyBytes - 1,
+				Truncated:  true,
+			}},
+			wantEgressDeny: partAt(denyJSON, firstEuro+3*5000+2),
+		},
+		"last bytes": {
+			offset:         len(denyJSON) - 3,
+			wantEgress:     partAt(egressJSON, len(denyJSON)-3),
+			wantEgressDeny: partAt(denyJSON, len(denyJSON)-3),
+		},
+		// The offset is past the end of the egressDeny rule, which
+		// is then the empty string. The egress rule still returns
+		// its part.
+		"end of the shorter rule": {
+			offset:         len(denyJSON),
+			wantEgress:     partAt(egressJSON, len(denyJSON)),
+			wantEgressDeny: partAt(denyJSON, len(denyJSON)),
+		},
+		"past the end of both rules": {
+			offset:         len(egressJSON) + 1,
+			wantEgress:     partAt(egressJSON, len(egressJSON)),
+			wantEgressDeny: partAt(denyJSON, len(denyJSON)),
+		},
+	}
+
+	for name, tc := range tcs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			got := call[mcpserver.PolicyResult](t, session, "get_policy", map[string]any{
+				"first_rule":  tc.first,
+				"rule_offset": tc.offset,
+			})
+			require.NotNil(t, got.Policy)
+
+			assert.Equal(t, tc.wantEgress, got.Policy.Egress)
+			assert.Equal(t, tc.wantEgressDeny, got.Policy.EgressDeny)
+		})
+	}
+
+	// A rule that is not truncated ignores the offset.
+	t.Run("short rules", func(t *testing.T) {
+		t.Parallel()
+
+		got := call[mcpserver.PolicyResult](t, session, "get_policy", map[string]any{
+			"first_rule":  1,
+			"rule_offset": 7,
+		})
+		require.NotNil(t, got.Policy)
+
+		assertRules(t, []string{shortJSON}, 1, got.Policy.Egress)
+		assertRules(t, []string{shortJSON}, 1, got.Policy.EgressDeny)
+
+		for _, rule := range slices.Concat(got.Policy.Egress, got.Policy.EgressDeny) {
+			assert.False(t, rule.Truncated)
+			assert.Zero(t, rule.TotalBytes)
+			assert.Zero(t, rule.Offset)
+			assert.Zero(t, rule.NextOffset)
+		}
+	})
+}
+
+// TestGetPolicyRuleOffsetFirstRule reads a list whose long rule
+// follows a short rule. rule_offset applies only to the rule at
+// first_rule, so the long rule starts at offset 0 when first_rule
+// names the short rule.
+func TestGetPolicyRuleOffsetFirstRule(t *testing.T) {
+	t.Parallel()
+
+	shortYAML, shortJSON := patternRule("short.example")
+	longYAML, longJSON := patternRule(strings.Repeat("a", 2*mcpserver.MaxPolicyBytes))
+
+	path := filepath.Join(t.TempDir(), "stats.db")
+	store := openStore(t, path)
+
+	recordPolicies(t, store, path, eventstore.PolicySnapshot{
+		Mode: eventstore.SecurityFiltered,
+		YAML: "egress:\n" + shortYAML + longYAML,
+	})
+
+	session := connect(t, locateAt(path))
+
+	tcs := map[string]struct {
+		first, offset int
+		want          func(t *testing.T, rules []mcpserver.PolicyRule)
+	}{
+		// The first part of the long rule takes the list past the
+		// bound, so the list holds only the short rule. An offset on
+		// the long rule makes its part empty, and that part fits.
+		"offset at the end of the long rule": {
+			offset: len(longJSON),
+			want: func(t *testing.T, rules []mcpserver.PolicyRule) {
+				t.Helper()
+
+				assertRules(t, []string{shortJSON}, 0, rules)
+				assert.False(t, rules[0].Truncated)
+			},
+		},
+		"offset past the end of the long rule": {
+			offset: len(longJSON) + 1,
+			want: func(t *testing.T, rules []mcpserver.PolicyRule) {
+				t.Helper()
+
+				assertRules(t, []string{shortJSON}, 0, rules)
+				assert.False(t, rules[0].Truncated)
+			},
+		},
+		"long rule at first_rule": {
+			first: 1,
+			want: func(t *testing.T, rules []mcpserver.PolicyRule) {
+				t.Helper()
+
+				want := partAt(longJSON, 0)
+				want[0].Index = 1
+
+				assert.Equal(t, want, rules)
+			},
+		},
+	}
+
+	for name, tc := range tcs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			got := call[mcpserver.PolicyResult](t, session, "get_policy", map[string]any{
+				"first_rule":  tc.first,
+				"rule_offset": tc.offset,
+			})
+			require.NotNil(t, got.Policy)
+
+			assert.Equal(t, 2, got.Policy.EgressTotal)
+			assert.Empty(t, got.Policy.EgressDeny)
+			tc.want(t, got.Policy.Egress)
+		})
+	}
+}
+
+// partAt returns the rule list of a get_policy result that holds the
+// truncated rule at index 0 whose JSON form is ruleJSON. The rule
+// holds the bytes of that JSON form from offset on, up to
+// [mcpserver.MaxPolicyBytes] of them. Both ends of that string must
+// be the first byte of a character or the end of the JSON form.
+func partAt(ruleJSON string, offset int) []mcpserver.PolicyRule {
+	end := min(offset+mcpserver.MaxPolicyBytes, len(ruleJSON))
+
+	rule := mcpserver.PolicyRule{
+		Rule:       ruleJSON[offset:end],
+		TotalBytes: len(ruleJSON),
+		Offset:     offset,
+		Truncated:  true,
+	}
+
+	if end < len(ruleJSON) {
+		rule.NextOffset = end
+	}
+
+	return []mcpserver.PolicyRule{rule}
 }
 
 // TestGetPolicyNotYAML reads a snapshot whose document is not YAML.
