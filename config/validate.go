@@ -706,14 +706,15 @@ func validateFQDNConstraints(ctx context.Context, rule EgressRule, ruleIdx int, 
 	for _, pr := range rule.ToPorts {
 		for _, p := range pr.Ports {
 			if p.Port == "0" {
-				// Wildcard port 0 with L7 is rejected (Envoy
-				// needs concrete ports). Without L7, port 0 is
-				// treated as catch-all.
+				// Validation rejects port 0 with L7, because
+				// Envoy needs concrete ports. Without L7, port 0
+				// opens every port of its protocol, and the loop
+				// still checks the other ports of the rule.
 				if hasL7 {
 					return fmt.Errorf("%w: rule %d", ErrFQDNWildcardPort, ruleIdx)
 				}
 
-				return nil
+				continue
 			}
 
 			// Limit FQDN port ranges to prevent creating thousands

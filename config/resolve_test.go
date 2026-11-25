@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"slices"
 	"sort"
 	"testing"
 
@@ -4114,6 +4115,132 @@ func TestResolveCatchAllFQDNRules(t *testing.T) {
 				{RuleIndex: 1, EgressIndex: 1, AllProtocols: true, TCP: true},
 			},
 		},
+		// The entries of toPorts are alternatives, so an entry
+		// without ports opens every port after an entry with a port
+		// too.
+		"port before a toPorts entry without ports": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{
+						{Ports: []config.Port{{Port: "9090"}}},
+						{},
+					},
+				}),
+			},
+			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0, AllProtocols: true, TCP: true}},
+		},
+		"toPorts entry without ports before a port": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{
+						{},
+						{Ports: []config.Port{{Port: "9090"}}},
+					},
+				}),
+			},
+			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0, AllProtocols: true, TCP: true}},
+		},
+		// The ports of an entry are alternatives, so port 0 opens
+		// every port of its protocol beside another port.
+		"wildcard port 0 with TCP before a port": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{
+						{Port: "0", Protocol: "TCP"},
+						{Port: "8443", Protocol: "TCP"},
+					}}},
+				}),
+			},
+			want: []config.CatchAllFQDNRule{{Protocols: []string{"TCP"}, RuleIndex: 0, EgressIndex: 0, TCP: true}},
+		},
+		"wildcard port 0 with TCP after a port": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{
+						{Port: "8443", Protocol: "TCP"},
+						{Port: "0", Protocol: "TCP"},
+					}}},
+				}),
+			},
+			want: []config.CatchAllFQDNRule{{Protocols: []string{"TCP"}, RuleIndex: 0, EgressIndex: 0, TCP: true}},
+		},
+		"wildcard port 0 with TCP in an entry after a port": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{
+						{Ports: []config.Port{{Port: "8443", Protocol: "TCP"}}},
+						{Ports: []config.Port{{Port: "0", Protocol: "TCP"}}},
+					},
+				}),
+			},
+			want: []config.CatchAllFQDNRule{{Protocols: []string{"TCP"}, RuleIndex: 0, EgressIndex: 0, TCP: true}},
+		},
+		// The UDP port does not add TCP to the protocols that port 0
+		// opens.
+		"wildcard port 0 with TCP beside a UDP port": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{
+						{Port: "5353", Protocol: "UDP"},
+						{Port: "0", Protocol: "TCP"},
+					}}},
+				}),
+			},
+			want: []config.CatchAllFQDNRule{{Protocols: []string{"TCP"}, RuleIndex: 0, EgressIndex: 0, TCP: true}},
+		},
+		"wildcard port 0 with UDP after a TCP port": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{
+						{Port: "8443", Protocol: "TCP"},
+						{Port: "0", Protocol: "UDP"},
+					}}},
+				}),
+			},
+			want: []config.CatchAllFQDNRule{{Protocols: []string{"UDP"}, RuleIndex: 0, EgressIndex: 0}},
+		},
+		"port with serverNames before serverNames without ports": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{
+						{
+							Ports:       []config.Port{{Port: "8443", Protocol: "TCP"}},
+							ServerNames: []string{"port.example.com"},
+						},
+						{ServerNames: []string{"allowed.example.com"}},
+					},
+				}),
+			},
+			want: []config.CatchAllFQDNRule{
+				{ServerNames: []string{"allowed.example.com"}, RuleIndex: 0, EgressIndex: 0},
+			},
+		},
+		// The entry without ports and without HTTP rules allows
+		// every connection. So the HTTP rules of the other entry do
+		// not keep the rule from every port.
+		"port with HTTP rules before a toPorts entry without ports": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{
+						{
+							Ports: []config.Port{{Port: "8080", Protocol: "TCP"}},
+							Rules: &config.L7Rules{HTTP: []config.HTTPRule{{Method: "GET"}}},
+						},
+						{},
+					},
+				}),
+			},
+			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0, AllProtocols: true, TCP: true}},
+		},
 		"explicit ports not catch-all": {
 			cfg: &config.Config{
 				Egress: egressRules(config.EgressRule{
@@ -4184,6 +4311,136 @@ func TestResolveCatchAllFQDNRules(t *testing.T) {
 
 			got := tt.cfg.ResolveCatchAllFQDNRules()
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// TestResolveCatchAllFQDNRulesIgnoreOrder checks that the order of
+// the toPorts entries of a toFQDNs rule does not change the catch-all
+// rule. The order of the ports of an entry does not change it either.
+// Each order also gives the same patterns and the same ports of the
+// other resolvers.
+func TestResolveCatchAllFQDNRulesIgnoreOrder(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		toPorts []config.PortRule
+		want    []config.CatchAllFQDNRule
+	}{
+		"port and entry without ports": {
+			toPorts: []config.PortRule{
+				{Ports: []config.Port{{Port: "9090"}}},
+				{},
+			},
+			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0, AllProtocols: true, TCP: true}},
+		},
+		"TCP port and entry without ports": {
+			toPorts: []config.PortRule{
+				{Ports: []config.Port{{Port: "443", Protocol: "TCP"}}},
+				{},
+			},
+			want: []config.CatchAllFQDNRule{{RuleIndex: 0, EgressIndex: 0, AllProtocols: true, TCP: true}},
+		},
+		"TCP port and wildcard port 0 with TCP in one entry": {
+			toPorts: []config.PortRule{{Ports: []config.Port{
+				{Port: "8443", Protocol: "TCP"},
+				{Port: "0", Protocol: "TCP"},
+			}}},
+			want: []config.CatchAllFQDNRule{{Protocols: []string{"TCP"}, RuleIndex: 0, EgressIndex: 0, TCP: true}},
+		},
+		"TCP port and wildcard port 0 with TCP in two entries": {
+			toPorts: []config.PortRule{
+				{Ports: []config.Port{{Port: "8443", Protocol: "TCP"}}},
+				{Ports: []config.Port{{Port: "0", Protocol: "TCP"}}},
+			},
+			want: []config.CatchAllFQDNRule{{Protocols: []string{"TCP"}, RuleIndex: 0, EgressIndex: 0, TCP: true}},
+		},
+		"UDP port and wildcard port 0 with TCP": {
+			toPorts: []config.PortRule{{Ports: []config.Port{
+				{Port: "5353", Protocol: "UDP"},
+				{Port: "0", Protocol: "TCP"},
+			}}},
+			want: []config.CatchAllFQDNRule{{Protocols: []string{"TCP"}, RuleIndex: 0, EgressIndex: 0, TCP: true}},
+		},
+		"ports and wildcard port 0 without a protocol": {
+			toPorts: []config.PortRule{
+				{Ports: []config.Port{{Port: "8443", Protocol: "TCP"}, {Port: "0"}}},
+				{Ports: []config.Port{{Port: "5353", Protocol: "UDP"}}},
+			},
+			want: []config.CatchAllFQDNRule{
+				{Protocols: []string{"TCP", "UDP"}, RuleIndex: 0, EgressIndex: 0, TCP: true},
+			},
+		},
+		"port with serverNames and serverNames without ports": {
+			toPorts: []config.PortRule{
+				{
+					Ports:       []config.Port{{Port: "8443", Protocol: "TCP"}},
+					ServerNames: []string{"port.example.com"},
+				},
+				{ServerNames: []string{"allowed.example.com"}},
+			},
+			want: []config.CatchAllFQDNRule{
+				{ServerNames: []string{"allowed.example.com"}, RuleIndex: 0, EgressIndex: 0},
+			},
+		},
+		"ports without wildcard port 0": {
+			toPorts: []config.PortRule{
+				{Ports: []config.Port{{Port: "443", Protocol: "TCP"}, {Port: "5353", Protocol: "UDP"}}},
+				{Ports: []config.Port{{Port: "8443", Protocol: "TCP"}}},
+			},
+		},
+	}
+
+	// reversed returns the entries of toPorts in the opposite order.
+	// With ports set, it also reverses the ports of each entry.
+	reversed := func(toPorts []config.PortRule, entries, ports bool) []config.PortRule {
+		out := slices.Clone(toPorts)
+		if entries {
+			slices.Reverse(out)
+		}
+
+		if ports {
+			for i := range out {
+				out[i].Ports = slices.Clone(out[i].Ports)
+				slices.Reverse(out[i].Ports)
+			}
+		}
+
+		return out
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			newConfig := func(toPorts []config.PortRule) *config.Config {
+				cfg := &config.Config{
+					Egress: egressRules(config.EgressRule{
+						ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+						ToPorts: toPorts,
+					}),
+				}
+				require.NoError(t, cfg.Validate(t.Context()))
+
+				return cfg
+			}
+
+			first := newConfig(tt.toPorts)
+			assert.Equal(t, tt.want, first.ResolveCatchAllFQDNRules())
+			assert.Len(t, first.CompileCatchAllFQDNPatterns(), len(tt.want))
+
+			for _, order := range []struct{ entries, ports bool }{
+				{entries: true}, {ports: true}, {entries: true, ports: true},
+			} {
+				cfg := newConfig(reversed(tt.toPorts, order.entries, order.ports))
+
+				assert.Equal(t, tt.want, cfg.ResolveCatchAllFQDNRules(),
+					"entries reversed: %t, ports reversed: %t", order.entries, order.ports)
+				assert.Len(t, cfg.CompileCatchAllFQDNPatterns(), len(tt.want))
+				assert.Equal(t, first.ResolvePorts(t.Context()), cfg.ResolvePorts(t.Context()))
+				assert.Equal(t, first.ResolveFQDNNonTCPPorts(t.Context()),
+					cfg.ResolveFQDNNonTCPPorts(t.Context()))
+			}
 		})
 	}
 }

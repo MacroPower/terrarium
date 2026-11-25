@@ -827,13 +827,13 @@ order:
    addresses of the VM or of the container.
 4. The FQDN chain REDIRECTs the TCP of each FQDN rule without ports to the
    same listener. Its rules match every port of the addresses that the DNS
-   proxy resolved for the domains of the rule. A rule whose ports all have the
-   protocol UDP does not allow TCP, so the chain does not hold a REDIRECT rule
-   for it. The listener does not check the server name, so the chain also
-   skips a rule when each `toPorts` entry of the rule that opens every TCP
-   port has `serverNames`. The rule for the FQDN TLS listener takes the TCP of
-   such a rule. TCP to an address of the host skips this chain too, even when a
-   DNS answer holds such an address.
+   proxy resolved for the domains of the rule. The chain skips a rule whose
+   `toPorts` entries all hold ports and that lists port `0` only with the
+   protocol UDP, because such a rule does not open every TCP port. The listener
+   does not check the server name, so the chain also skips a rule when each
+   `toPorts` entry that opens every TCP port has `serverNames`. The rule for the
+   FQDN TLS listener takes the TCP of such a rule. TCP to an address of the
+   host skips this chain too, even when a DNS answer holds such an address.
 5. When a CIDR rule applies HTTP rules on port 80, a rule REDIRECTs the TCP of
    port 80 to the CIDR HTTP listener (port 15004). TCP to an address of the
    host skips that rule and goes on to the rule of port 80. See
@@ -970,10 +970,10 @@ those rows. CIDR rules whose `toPorts` entries all hold ports do not allow ICMP.
 So ping to their CIDRs works only when another rule allows it, such as a rule
 with `icmps`. A CIDR rule with `icmps` allows only its ICMP types to its CIDRs.
 
-An FQDN rule without ports allows this traffic to the addresses of its domains.
-A `toPorts` entry with `serverNames` does not count for the table. It allows
-only the TLS connections that [FQDN server names](#fqdn-server-names)
-describes:
+An FQDN rule without ports is an FQDN rule that matches a row of this table. It
+allows the traffic of that row to the addresses of its domains. A `toPorts`
+entry with `serverNames` does not count for the table. It allows only the TLS
+connections that [FQDN server names](#fqdn-server-names) describes:
 
 | Ports of the FQDN rule                               | Allowed traffic                      |
 | ---------------------------------------------------- | ------------------------------------ |
@@ -984,10 +984,15 @@ describes:
 | Port `0` with the protocol ANY or without a protocol | TCP and UDP on every port            |
 
 Rules whose `toPorts` entries match several rows allow the traffic of each of
-those rows. FQDN rules whose `toPorts` entries all hold port `0` do not allow
-ICMP. So ping to their domains works only when another rule allows it, such as a
-rule with `icmps`. An FQDN rule with `icmps` allows only its ICMP types to its
-domains.
+those rows. The entries of `toPorts` and the ports of an entry are
+alternatives, as in Cilium. So a rule matches a row whatever the order of its
+entries and of their ports. A rule that also lists a port other than `0` still
+matches the row. For example, a rule that lists port `0` and port 8443 for TCP
+allows TCP on every port.
+
+FQDN rules whose `toPorts` entries all hold ports do not allow ICMP. So ping to
+their domains works only when another rule allows it, such as a rule with
+`icmps`. An FQDN rule with `icmps` allows only its ICMP types to its domains.
 
 #### Open TCP ports
 

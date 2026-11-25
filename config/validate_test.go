@@ -1347,6 +1347,57 @@ func TestValidate(t *testing.T) {
 			},
 			err: config.ErrFQDNPortRangeTooLarge,
 		},
+		"FQDN endPort range too large after port 0 in same entry rejected": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{{
+						Ports: []config.Port{
+							{Port: "0", Protocol: "UDP"},
+							{Port: "1000", EndPort: 3000, Protocol: "TCP"},
+						},
+					}},
+				}),
+			},
+			err: config.ErrFQDNPortRangeTooLarge,
+		},
+		"FQDN endPort range too large after port 0 in later entry rejected": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{
+						{Ports: []config.Port{{Port: "0"}}},
+						{Ports: []config.Port{{Port: "1000", EndPort: 5000}}},
+					},
+				}),
+			},
+			err: config.ErrFQDNPortRangeTooLarge,
+		},
+		"FQDN endPort range too large before port 0 rejected": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{
+						{Ports: []config.Port{{Port: "1000", EndPort: 5000}}},
+						{Ports: []config.Port{{Port: "0"}}},
+					},
+				}),
+			},
+			err: config.ErrFQDNPortRangeTooLarge,
+		},
+		"FQDN port 0 beside endPort range within limit valid": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{{
+						Ports: []config.Port{
+							{Port: "0"},
+							{Port: "8000", EndPort: 8100},
+						},
+					}},
+				}),
+			},
+		},
 		"path regex too long rejected": {
 			cfg: &config.Config{
 				Egress: egressRules(config.EgressRule{

@@ -132,11 +132,11 @@ const (
 	ICMPFQDNSetPrefix6 = "terrarium_fqdnicmp6_"
 
 	// CatchAllFQDNSetPrefix4 prefixes IPv4 set names for catch-all
-	// FQDN rules (no toPorts or wildcard port 0).
+	// FQDN rules. See [Config.ResolveCatchAllFQDNRules] for those rules.
 	CatchAllFQDNSetPrefix4 = "terrarium_fqdnca4_"
 
 	// CatchAllFQDNSetPrefix6 prefixes IPv6 set names for catch-all
-	// FQDN rules (no toPorts or wildcard port 0).
+	// FQDN rules. See [Config.ResolveCatchAllFQDNRules] for those rules.
 	CatchAllFQDNSetPrefix6 = "terrarium_fqdnca6_"
 )
 
@@ -168,7 +168,8 @@ func ICMPFQDNSetName(ruleIdx int, ipv6 bool) string {
 // CatchAllFQDNSetName returns the nftables set name for a catch-all
 // FQDN rule index and address family. Names follow
 // terrarium_fqdnca{4,6}_R where R is the 0-indexed position among
-// catch-all FQDN rules (those without toPorts or with wildcard port 0).
+// catch-all FQDN rules. See [Config.ResolveCatchAllFQDNRules] for
+// those rules.
 func CatchAllFQDNSetName(ruleIdx int, ipv6 bool) string {
 	prefix := CatchAllFQDNSetPrefix4
 	if ipv6 {
@@ -1769,11 +1770,17 @@ func (c *Config) ResolveDenyPortOnlyRules(ctx context.Context) []ResolvedDenyPor
 	return result
 }
 
-// isCatchAllFQDNRule reports whether an egress rule has toFQDNs but no
-// explicit ports, meaning it should allow all ports to matched domains.
-// This includes rules with no toPorts at all, and rules where all ports
-// are wildcard port 0 (without L7). A rule with icmps is not a
+// isCatchAllFQDNRule reports whether an egress rule with toFQDNs
+// applies on every port to its domains. A rule without toPorts does.
+// So does a rule with a toPorts entry that has no ports or that lists
+// port 0. The entries of toPorts and the ports of an entry are
+// alternatives. So their order does not change the result, and
+// neither does another port of the rule. A rule with icmps is not a
 // catch-all rule, because it allows only ICMP to its domains.
+//
+// A catch-all rule can also list ports other than 0.
+// [Config.ResolvePorts] and [Config.ResolveFQDNNonTCPPorts] resolve
+// those ports as they do for every other rule with toFQDNs.
 func isCatchAllFQDNRule(rule EgressRule) bool {
 	if len(rule.ToFQDNs) == 0 || ruleHasICMPs(rule) {
 		return false
@@ -1783,25 +1790,21 @@ func isCatchAllFQDNRule(rule EgressRule) bool {
 		return true
 	}
 
-	// Check if all port entries are wildcard 0.
-	for _, pr := range rule.ToPorts {
-		if len(pr.Ports) == 0 {
-			return true
-		}
-
-		for _, p := range pr.Ports {
-			if p.Port != "0" {
-				return false
-			}
-		}
-	}
-
-	return true
+	return slices.ContainsFunc(rule.ToPorts, func(pr PortRule) bool {
+		return len(pr.Ports) == 0 || slices.ContainsFunc(pr.Ports, func(p Port) bool {
+			return p.Port == "0"
+		})
+	})
 }
 
-// ResolveCatchAllFQDNRules returns the FQDN rules that
-// need all-port ipset-based enforcement (no toPorts or wildcard port 0
-// without L7). Each rule gets its own ipset pair. The AllProtocols
+// ResolveCatchAllFQDNRules returns the FQDN rules that need all-port
+// ipset-based enforcement. Each of them has toFQDNs and no icmps. It
+// also has no toPorts, a toPorts entry without ports, or a toPorts
+// entry that lists port 0. The order of the toPorts entries and of
+// the ports of an entry does not change the result. Another port of
+// the rule does not change it either.
+//
+// Each rule gets its own ipset pair. The AllProtocols
 // field and the Protocols field of each rule give the protocols that
 // the firewall accepts to the addresses of that pair. The TCP field
 // of each rule reports whether the firewall also redirects the TCP of
@@ -1938,9 +1941,9 @@ func catchAllFQDNRuleProtocols(rule EgressRule) (bool, []string) {
 // check the server name, so such an entry does not count. See
 // [catchAllFQDNRuleServerNames] for its server names.
 //
-// Among the ports of an entry, only port 0 counts. A catch-all rule
-// holds another port only in an entry after an entry without ports.
-// [Config.ResolvePorts] gives such a port a listener of its own.
+// Among the ports of an entry, only port 0 counts.
+// [Config.ResolvePorts] gives each other TCP port of the rule a
+// listener of its own.
 func catchAllFQDNRuleAllowsTCP(rule EgressRule) bool {
 	if len(rule.ToPorts) == 0 {
 		return true
@@ -2096,9 +2099,9 @@ func (c *Config) CompileICMPFQDNPatterns() []FQDNPattern {
 }
 
 // CompileCatchAllFQDNPatterns returns compiled regexes for all
-// [FQDNSelector] entries in catch-all FQDN rules (no toPorts or
-// wildcard port 0). Each pattern carries a RuleIndex matching the
-// index used by [Config.ResolveCatchAllFQDNRules], so DNS responses
+// [FQDNSelector] entries in the catch-all FQDN rules, which
+// [Config.ResolveCatchAllFQDNRules] describes. Each pattern carries a
+// RuleIndex matching the index used by that method, so DNS responses
 // can populate the correct per-rule ipset.
 func (c *Config) CompileCatchAllFQDNPatterns() []FQDNPattern {
 	var patterns []FQDNPattern

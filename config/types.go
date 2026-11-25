@@ -1167,7 +1167,10 @@ type FQDNRulePorts struct {
 }
 
 // CatchAllFQDNRule is an FQDN egress rule that the firewall enforces
-// on every port with an ipset pair.
+// on every port with an ipset pair. A rule with toFQDNs and without
+// icmps is such a rule when it has no toPorts, a toPorts entry without
+// ports, or a toPorts entry that lists port 0. The rule can list
+// other ports beside port 0, in any order.
 //
 // A toPorts entry of the rule with serverNames allows only TLS
 // connections over TCP. It adds its server names to ServerNames, and

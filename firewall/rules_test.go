@@ -3807,6 +3807,46 @@ func TestApplyRules_CatchAllFQDN_NATRedirect(t *testing.T) {
 			want:   sets0,
 			jumps:  []string{chainName},
 		},
+		// The order of the toPorts entries and of the ports of an
+		// entry does not change the traffic that the rule allows.
+		"port before a toPorts entry without ports": {
+			egress: []config.EgressRule{{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{
+					{Ports: []config.Port{{Port: "9090"}}},
+					{},
+				},
+			}},
+			want:  sets0,
+			jumps: []string{chainName},
+		},
+		"toPorts entry without ports before a port": {
+			egress: []config.EgressRule{{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{
+					{},
+					{Ports: []config.Port{{Port: "9090"}}},
+				},
+			}},
+			want:  sets0,
+			jumps: []string{chainName},
+		},
+		"wildcard TCP port before a port": {
+			egress: []config.EgressRule{fqdn("example.com",
+				config.Port{Port: "0", Protocol: "TCP"},
+				config.Port{Port: "8443", Protocol: "TCP"},
+			)},
+			want:  sets0,
+			jumps: []string{chainName},
+		},
+		"wildcard TCP port after a port": {
+			egress: []config.EgressRule{fqdn("example.com",
+				config.Port{Port: "8443", Protocol: "TCP"},
+				config.Port{Port: "0", Protocol: "TCP"},
+			)},
+			want:  sets0,
+			jumps: []string{chainName},
+		},
 		"wildcard UDP port": {
 			egress: []config.EgressRule{fqdn("example.com", config.Port{Port: "0", Protocol: "UDP"})},
 		},
@@ -4106,6 +4146,43 @@ func TestApplyRules_CatchAllFQDN_FilterProtocols(t *testing.T) {
 				config.PortRule{},
 			)},
 			want: group("any", 0),
+		},
+		// The order of the toPorts entries and of the ports of an
+		// entry does not change the protocols that the rule allows.
+		"port before an entry without ports": {
+			egress: []config.EgressRule{fqdn("example.com",
+				ports(config.Port{Port: "443", Protocol: "TCP"}),
+				config.PortRule{},
+			)},
+			want: group("any", 0),
+		},
+		"entry without ports before a port": {
+			egress: []config.EgressRule{fqdn("example.com",
+				config.PortRule{},
+				ports(config.Port{Port: "443", Protocol: "TCP"}),
+			)},
+			want: group("any", 0),
+		},
+		"wildcard TCP port before a port": {
+			egress: []config.EgressRule{fqdn("example.com", ports(
+				config.Port{Port: "0", Protocol: "TCP"},
+				config.Port{Port: "8443", Protocol: "TCP"},
+			))},
+			want: group("TCP", 0),
+		},
+		"wildcard TCP port after a port": {
+			egress: []config.EgressRule{fqdn("example.com", ports(
+				config.Port{Port: "8443", Protocol: "TCP"},
+				config.Port{Port: "0", Protocol: "TCP"},
+			))},
+			want: group("TCP", 0),
+		},
+		"wildcard UDP port after a port": {
+			egress: []config.EgressRule{fqdn("example.com",
+				ports(config.Port{Port: "8443", Protocol: "TCP"}),
+				ports(config.Port{Port: "0", Protocol: "UDP"}),
+			)},
+			want: group("UDP", 0),
 		},
 		// The firewall cannot read the server name of a connection.
 		// So an entry with serverNames does not add an accept rule.
