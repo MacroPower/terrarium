@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"go.jacobcolvin.com/niceyaml"
 
@@ -76,6 +77,14 @@ func warnICMPFamilyMismatches(ctx context.Context, cfg *config.Config) {
 // trust the CA therefore keep working after a restart and after a
 // reload of the daemon. Such clients include the container images
 // that hold the CA certificate.
+//
+// For a policy with L7 rules, Generate also writes the roots file of
+// the bootstrap. The bootstrap names that file as the roots that
+// verify upstream servers. See [writeUpstreamRoots] for its content.
+// The file does not hold the CA in usr.CADir, so Envoy rejects an
+// upstream server certificate that the CA signed. Container mode and
+// VM mode install the CA certificate in the system CA bundle, and
+// Envoy does not read that bundle.
 func Generate(ctx context.Context, usr *config.User, vmMode bool) (*config.Config, error) {
 	data, err := os.ReadFile(usr.ConfigPath)
 	if err != nil {
@@ -105,15 +114,23 @@ func Generate(ctx context.Context, usr *config.User, vmMode bool) (*config.Confi
 		certsDir = usr.CertsDir
 	}
 
-	caBundlePath := certs.FindCABundle()
-	envoyConf, err := GenerateEnvoyFromConfig(ctx, cfg, certsDir, caBundlePath, vmMode)
-	if err != nil {
-		return nil, fmt.Errorf("generating envoy config: %w", err)
-	}
-
 	err = os.MkdirAll(filepath.Dir(usr.EnvoyConfigPath), 0o755)
 	if err != nil {
 		return nil, fmt.Errorf("creating envoy config directory: %w", err)
+	}
+
+	// The bootstrap names the roots only in the MITM cluster.
+	rootsPath := ""
+	if envoy.HasMITMRules(cfg.ResolveRules(ctx)) {
+		rootsPath, err = writeUpstreamRoots(usr)
+		if err != nil {
+			return nil, fmt.Errorf("writing upstream roots: %w", err)
+		}
+	}
+
+	envoyConf, err := GenerateEnvoyFromConfig(ctx, cfg, certsDir, rootsPath, vmMode)
+	if err != nil {
+		return nil, fmt.Errorf("generating envoy config: %w", err)
 	}
 
 	err = os.WriteFile(usr.EnvoyConfigPath, []byte(envoyConf), 0o644) //nolint:gosec // G703: path from config.User.
@@ -122,6 +139,42 @@ func Generate(ctx context.Context, usr *config.User, vmMode bool) (*config.Confi
 	}
 
 	return cfg, nil
+}
+
+// upstreamRootsPath returns the path of the roots file that [Generate]
+// writes for the bootstrap at bootstrapPath. The file sits next to the
+// bootstrap and takes its name without the extension, followed by
+// "-roots.pem". The roots file of envoy.yaml is envoy-roots.pem.
+func upstreamRootsPath(bootstrapPath string) string {
+	return strings.TrimSuffix(bootstrapPath, filepath.Ext(bootstrapPath)) + "-roots.pem"
+}
+
+// writeUpstreamRoots writes the roots file of the bootstrap of usr and
+// returns its absolute path. See [upstreamRootsPath] for the path. The
+// file holds the system CA bundle that [certs.FindCABundle] finds,
+// without the CA in usr.CADir, as [certs.ExportRoots] describes.
+// Without a system CA bundle, writeUpstreamRoots returns an empty path.
+// It returns an error that wraps [certs.ErrNoRoots] when the bundle
+// does not hold another certificate.
+func writeUpstreamRoots(usr *config.User) (string, error) {
+	bundle := certs.FindCABundle()
+	if bundle == "" {
+		return "", nil
+	}
+
+	// Envoy resolves a relative path against its own working
+	// directory, which can differ from the one of this call.
+	path, err := filepath.Abs(upstreamRootsPath(usr.EnvoyConfigPath))
+	if err != nil {
+		return "", fmt.Errorf("resolving roots path: %w", err)
+	}
+
+	err = certs.ExportRoots(bundle, filepath.Join(usr.CADir, "ca.pem"), path)
+	if err != nil {
+		return "", fmt.Errorf("copying %s: %w", bundle, err)
+	}
+
+	return path, nil
 }
 
 // collectMITMRules returns the deduplicated restricted rules (those

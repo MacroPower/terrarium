@@ -29,7 +29,10 @@ const dynamicForwardProxyCluster = "dynamic_forward_proxy_cluster"
 // validates the upstream certificate against the CA bundle.
 const mitmForwardProxyCluster = "mitm_forward_proxy_cluster"
 
-func hasMITMRules(rules []config.ResolvedRule) bool {
+// HasMITMRules reports whether rules hold a rule with L7 restrictions.
+// [BuildClusters] and [BuildProxyClusters] build the MITM cluster for
+// such rules, so they need a CA bundle for them.
+func HasMITMRules(rules []config.ResolvedRule) bool {
 	for _, r := range rules {
 		if r.IsRestricted() {
 			return true
@@ -80,7 +83,7 @@ func BuildClusters(
 		clusters = append(clusters, buildDFPCluster(sharedDNSCacheConfig))
 	}
 
-	if hasMITMRules(rules) {
+	if HasMITMRules(rules) {
 		mitm, err := buildMITMCluster(caBundlePath, sharedDNSCacheConfig)
 		if err != nil {
 			return nil, fmt.Errorf("building MITM cluster: %w", err)

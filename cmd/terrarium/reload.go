@@ -400,9 +400,10 @@ func removeEnvoyBootstrap(path string) error {
 // that those steps reject reads nothing else from the host, and it
 // does not change the mode of a directory.
 //
-// It does write files. [Generate] replaces the Envoy bootstrap and
-// the leaf certificates in usr.CertsDir. The running Envoy keeps the
-// bootstrap and the certificates that it loaded at its start.
+// It does write files. [Generate] replaces the Envoy bootstrap, the
+// roots file of the bootstrap, and the leaf certificates in
+// usr.CertsDir. The running Envoy keeps the bootstrap, the roots, and
+// the certificates that it loaded at its start.
 //
 // [Generate] keeps the CA in usr.CADir, so the new leaves have the
 // issuer of the leaves that the running Envoy serves. Clients that

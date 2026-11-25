@@ -940,6 +940,10 @@ func stopDNSProxy(ctx context.Context, proxy *dnsproxy.Proxy) {
 // with [certs.InstallToBundle]. Every start and every reload that has
 // a CA calls it. The bundle holds the certificate one time after each
 // call, without the CA certificate of an earlier call.
+//
+// Envoy does not verify upstream servers against that bundle. It
+// reads the roots file that [Generate] writes, which does not hold the
+// CA certificate.
 func installCA(ctx context.Context, caCertPath string) error {
 	err := copyFile(caCertPath, caTrustStorePath)
 	if err != nil {

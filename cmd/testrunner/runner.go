@@ -201,9 +201,16 @@ func validateEnvoy(ctx context.Context, configPath string) error {
 		return fmt.Errorf("envoy validate: %w", err)
 	}
 
-	rmErr := os.Remove("/tmp/envoy-validate.yaml")
-	if rmErr != nil {
-		slog.DebugContext(ctx, "removing envoy config", slog.Any("err", rmErr))
+	// For a policy with L7 rules, terrarium generate also writes the
+	// roots file of the bootstrap.
+	for _, path := range []string{"/tmp/envoy-validate.yaml", "/tmp/envoy-validate-roots.pem"} {
+		rmErr := os.Remove(path)
+		if rmErr != nil {
+			slog.DebugContext(ctx, "removing envoy config",
+				slog.String("path", path),
+				slog.Any("err", rmErr),
+			)
+		}
 	}
 
 	return nil

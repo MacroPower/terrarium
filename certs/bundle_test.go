@@ -271,6 +271,201 @@ func TestInstallToBundle(t *testing.T) {
 	})
 }
 
+// TestExportRoots checks that [certs.ExportRoots] copies a CA bundle
+// without the CA of terrarium. Envoy verifies upstream servers against
+// the copy, so a copy that holds the CA lets a holder of a leaf key
+// impersonate a server.
+func TestExportRoots(t *testing.T) {
+	t.Parallel()
+
+	caPath, ca := generateCAPEM(t)
+	_, replaced := generateCAPEM(t)
+	_, root := generateCAPEM(t)
+	_, otherRoot := generateCAPEM(t)
+
+	absent := filepath.Join(t.TempDir(), "absent.pem")
+
+	tests := map[string]struct {
+		caPath string
+		before string
+		want   string
+	}{
+		"bundle of system roots": {
+			caPath: caPath,
+			before: root + otherRoot,
+			want:   root + otherRoot,
+		},
+		"bundle without a final newline": {
+			caPath: caPath,
+			before: strings.TrimSuffix(root, "\n"),
+			want:   strings.TrimSuffix(root, "\n"),
+		},
+		"section of the CA": {
+			caPath: caPath,
+			before: root + bundleSection(ca),
+			want:   root,
+		},
+		"section of a replaced CA": {
+			caPath: caPath,
+			before: root + bundleSection(replaced),
+			want:   root,
+		},
+		"section before another certificate": {
+			caPath: caPath,
+			before: root + bundleSection(ca) + otherRoot,
+			want:   root + otherRoot,
+		},
+		"copies of the CA outside a section": {
+			caPath: caPath,
+			before: ca + root + ca + otherRoot + ca,
+			want:   root + otherRoot,
+		},
+		"copy of the CA and its section": {
+			caPath: caPath,
+			before: root + ca + bundleSection(ca),
+			want:   root,
+		},
+		"certificate of another CA outside a section": {
+			caPath: caPath,
+			before: root + replaced,
+			want:   root + replaced,
+		},
+		"text outside the certificates": {
+			caPath: caPath,
+			before: "Root\n====\n" + root + "\nA note\n" + bundleSection(ca),
+			want:   "Root\n====\n" + root + "\nA note\n",
+		},
+		"begin line without an end line": {
+			caPath: caPath,
+			before: root + "# BEGIN terrarium CA\n" + otherRoot,
+			want:   root + "# BEGIN terrarium CA\n" + otherRoot,
+		},
+		"section without a CA file": {
+			caPath: absent,
+			before: root + bundleSection(ca) + otherRoot,
+			want:   root + otherRoot,
+		},
+		"certificate outside a section without a CA file": {
+			caPath: absent,
+			before: root + ca,
+			want:   root + ca,
+		},
+		"section with a CA file that holds a key": {
+			caPath: filepath.Join(filepath.Dir(caPath), "ca-key.pem"),
+			before: root + bundleSection(ca) + otherRoot,
+			want:   root + otherRoot,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			bundle := filepath.Join(dir, "bundle.pem")
+			require.NoError(t, os.WriteFile(bundle, []byte(tc.before), 0o600))
+
+			dst := filepath.Join(dir, "roots.pem")
+			require.NoError(t, certs.ExportRoots(bundle, tc.caPath, dst))
+
+			got, err := os.ReadFile(dst)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, string(got))
+
+			kept, err := os.ReadFile(bundle)
+			require.NoError(t, err)
+			assert.Equal(t, tc.before, string(kept), "the call changed the bundle")
+		})
+	}
+
+	// Envoy refuses roots without a certificate.
+	noRoots := map[string]struct {
+		before string
+	}{
+		"empty bundle": {
+			before: "",
+		},
+		"only the CA": {
+			before: ca,
+		},
+		"only the section of the CA": {
+			before: bundleSection(ca),
+		},
+		"text and a key outside the CA": {
+			before: "A note\n" + bundleSection(ca) + "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+		},
+	}
+
+	for name, tc := range noRoots {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			bundle := filepath.Join(dir, "bundle.pem")
+			require.NoError(t, os.WriteFile(bundle, []byte(tc.before), 0o600))
+
+			// A file of an earlier call stays in place.
+			dst := filepath.Join(dir, "roots.pem")
+			require.NoError(t, os.WriteFile(dst, []byte(root), 0o600))
+
+			require.ErrorIs(t, certs.ExportRoots(bundle, caPath, dst), certs.ErrNoRoots)
+
+			got, err := os.ReadFile(dst)
+			require.NoError(t, err)
+			assert.Equal(t, root, string(got), "the call changed the roots file")
+		})
+	}
+
+	t.Run("replaces the file of an earlier call", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		bundle := filepath.Join(dir, "bundle.pem")
+		require.NoError(t, os.WriteFile(bundle, []byte(root+bundleSection(ca)), 0o600))
+
+		// An earlier call copied a bundle that held more roots.
+		dst := filepath.Join(dir, "roots.pem")
+		require.NoError(t, os.WriteFile(dst, []byte(root+otherRoot+ca), 0o600))
+
+		require.NoError(t, certs.ExportRoots(bundle, caPath, dst))
+
+		got, err := os.ReadFile(dst)
+		require.NoError(t, err)
+		assert.Equal(t, root, string(got))
+
+		// Envoy runs as its own user in container mode.
+		info, err := os.Stat(dst)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o644), info.Mode().Perm())
+
+		entries, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		assert.Len(t, entries, 2, "the call left a temporary file next to the roots")
+	})
+
+	t.Run("CA file that cannot be read", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		bundle := filepath.Join(dir, "bundle.pem")
+		require.NoError(t, os.WriteFile(bundle, []byte(root), 0o600))
+
+		// A read of a directory fails with another error than
+		// [fs.ErrNotExist].
+		dst := filepath.Join(dir, "roots.pem")
+		require.Error(t, certs.ExportRoots(bundle, dir, dst))
+		assert.NoFileExists(t, dst)
+	})
+
+	t.Run("missing bundle", func(t *testing.T) {
+		t.Parallel()
+
+		dst := filepath.Join(t.TempDir(), "roots.pem")
+		require.ErrorIs(t, certs.ExportRoots(absent, caPath, dst), fs.ErrNotExist)
+		assert.NoFileExists(t, dst)
+	})
+}
+
 // TestInstallInBundleReplaceFails covers a replacement of the bundle
 // file that fails. A bind mount over the bundle refuses the rename,
 // and a read-only directory refuses the temporary file.

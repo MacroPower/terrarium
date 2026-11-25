@@ -705,7 +705,7 @@ func BuildProxyClusters(
 		clusters = append(clusters, buildDFPCluster(dnsCache))
 	}
 
-	if hasMITMRules(rules) {
+	if HasMITMRules(rules) {
 		mitm, err := buildMITMCluster(caBundlePath, dnsCache)
 		if err != nil {
 			return nil, fmt.Errorf("building MITM cluster: %w", err)

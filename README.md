@@ -2057,9 +2057,45 @@ the CA certificate. For example, in container mode a container runtime can
 mount the bundle file from the host into the terrarium container. The file on
 the host then receives the CA certificate.
 
-MITM inspection also requires a system CA bundle on the host, which Envoy
-uses to verify upstream server certificates when it re-encrypts traffic.
-Generation fails closed with an error when none is found.
+MITM inspection also requires a system CA bundle on the host. When terrarium
+generates the Envoy bootstrap, it writes a copy of the bundle next to the
+bootstrap. The copy for the bootstrap `envoy.yaml` is `envoy-roots.pem`. Envoy
+verifies the certificates of upstream servers against the copy when it
+re-encrypts traffic.
+
+The copy holds the bundle without the CA certificate of the daemon, so Envoy
+rejects an upstream server that presents a certificate of that CA. The
+following table shows which content of the bundle the copy holds.
+
+| Content of the bundle                                                | In the copy |
+| -------------------------------------------------------------------- | ----------- |
+| The lines from `# BEGIN terrarium CA` to `# END terrarium CA`        | No          |
+| Each other copy of the CA certificate that `--ca-dir` holds          | No          |
+| Each other certificate, such as one of a CA that the daemon replaced | Yes         |
+
+Envoy therefore trusts the certificate of a replaced CA that terrarium v0.7.0
+or earlier appended, until you remove that certificate from the bundle.
+
+Terrarium fails closed with an error when it does not find a system CA bundle.
+Envoy refuses roots without a certificate, so terrarium also fails when the
+bundle does not hold a certificate other than the CA certificate of the daemon.
+
+Envoy reads the copy when it starts. After a change to the system CA bundle,
+run `terrarium daemon reload`. The reload writes the copy again and starts an
+Envoy that reads it. `terrarium init` and `terrarium generate` write the same
+copy for the Envoy of container mode.
+
+The daemon and `terrarium init` write the copy only when they generate the
+bootstrap, and they generate it only when it does not exist. Every start that
+finds an existing bootstrap loads that bootstrap and the copy that it names. A
+restart of the daemon therefore does not copy the bundle again. The bootstrap of
+the daemon stays in place across restarts of the daemon and of the VM.
+
+A bootstrap that terrarium v0.7.0 or earlier generated names the system CA
+bundle itself, so its Envoy trusts the CA of the daemon. After you upgrade from
+such a version, restart the daemon and then run `terrarium daemon reload`. You
+may instead remove the Envoy bootstrap before the restart. In container mode,
+run `terrarium generate` again for each bootstrap that an image holds.
 
 #### Workload confinement
 
@@ -2472,7 +2508,9 @@ When one of the checks does not pass, the command returns an error and
 does not send the signal. A daemon that an older build of terrarium
 started writes no status file, so restart the daemon after you upgrade
 terrarium. Until that restart, `terrarium daemon reload` and
-`systemctl reload terrarium` return an error.
+`systemctl reload terrarium` return an error. The restart keeps the Envoy
+bootstrap of the older build, so run `terrarium daemon reload` after the
+restart. The reload generates the bootstrap of the new build.
 
 After the signal, the command waits until the daemon finishes the reload
 or exits. The command does not limit the time of that wait. It returns

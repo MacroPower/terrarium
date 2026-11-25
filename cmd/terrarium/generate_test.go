@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -350,6 +351,195 @@ func TestGenerateKeepsCA(t *testing.T) {
 
 	secondLeaf := requireLeafOfCA(t, caCert, usr.CertsDir)
 	assert.NotEqual(t, string(firstLeaf), string(secondLeaf), "the second call must create a new leaf")
+}
+
+// httpL7Policy is a policy with one L7 rule on port 80. [Generate]
+// does not create a MITM leaf from it, but the bootstrap still holds
+// the cluster that verifies upstream servers.
+const httpL7Policy = "egress:\n" +
+	"  - toFQDNs:\n" +
+	"      - matchName: " + mitmDomain + "\n" +
+	"    toPorts:\n" +
+	"      - ports:\n" +
+	"          - port: \"80\"\n" +
+	"        rules:\n" +
+	"          http:\n" +
+	"            - method: GET\n"
+
+// trustedCAFilenames returns the file of each trusted_ca field in the
+// Envoy bootstrap at path.
+func trustedCAFilenames(t *testing.T, path string) []string {
+	t.Helper()
+
+	bootstrap, err := os.ReadFile(path) //nolint:gosec // test path.
+	require.NoError(t, err)
+
+	var files []string
+
+	for _, m := range regexp.MustCompile(`(?m)^ *trusted_ca:\n *filename: (.*)$`).
+		FindAllSubmatch(bootstrap, -1) {
+		files = append(files, string(m[1]))
+	}
+
+	return files
+}
+
+// TestGenerateUpstreamRoots checks the roots that verify upstream
+// servers in the bootstrap of [Generate]. Container mode and VM mode
+// install the CA certificate in the system CA bundle after each
+// [Generate]. The workload of container mode can read the leaf keys.
+// Roots that hold the CA therefore let a holder of a leaf key
+// impersonate a server to Envoy.
+//
+// TestGenerateUpstreamRoots uses t.Setenv, which does not allow a
+// parallel test.
+//
+//nolint:paralleltest // see comment above.
+func TestGenerateUpstreamRoots(t *testing.T) {
+	rootPath, _, err := certs.GenerateCA(t.TempDir())
+	require.NoError(t, err)
+
+	root, err := os.ReadFile(rootPath) //nolint:gosec // test path.
+	require.NoError(t, err)
+
+	// newUser writes policy and a system CA bundle that holds root.
+	// It returns the paths of [Generate] and the path of the bundle.
+	newUser := func(t *testing.T, policy string) (*config.User, string) {
+		t.Helper()
+
+		dir := t.TempDir()
+
+		bundle := filepath.Join(dir, "bundle.pem")
+		require.NoError(t, os.WriteFile(bundle, root, 0o600))
+		t.Setenv("SSL_CERT_FILE", bundle)
+		t.Setenv("NIX_SSL_CERT_FILE", "")
+
+		usr := &config.User{
+			ConfigPath:      filepath.Join(dir, "config.yaml"),
+			CADir:           filepath.Join(dir, "ca"),
+			CertsDir:        filepath.Join(dir, "certs"),
+			EnvoyConfigPath: filepath.Join(dir, "envoy", "envoy.yaml"),
+		}
+		require.NoError(t, os.WriteFile(usr.ConfigPath, []byte(policy), 0o600))
+
+		return usr, bundle
+	}
+
+	t.Run("bundle that holds the CA", func(t *testing.T) {
+		usr, bundle := newUser(t, mitmPolicy)
+
+		rootsPath := filepath.Join(filepath.Dir(usr.EnvoyConfigPath), "envoy-roots.pem")
+		caCertPath := filepath.Join(usr.CADir, "ca.pem")
+
+		// The start of the daemon generates the configs and then
+		// installs the CA, and each reload does the same. From the
+		// second call on, the bundle holds the CA.
+		for call := 1; call <= 3; call++ {
+			_, err := Generate(t.Context(), usr, false)
+			require.NoError(t, err)
+
+			assert.Equal(t, []string{rootsPath}, trustedCAFilenames(t, usr.EnvoyConfigPath),
+				"trusted_ca after call %d", call)
+
+			got, err := os.ReadFile(rootsPath)
+			require.NoError(t, err)
+			assert.Equal(t, string(root), string(got), "roots after call %d", call)
+
+			require.NoError(t, certs.InstallToBundle(caCertPath))
+
+			ca, err := os.ReadFile(caCertPath) //nolint:gosec // test path.
+			require.NoError(t, err)
+
+			installed, err := os.ReadFile(bundle) //nolint:gosec // test path.
+			require.NoError(t, err)
+			require.Contains(t, string(installed), string(ca), "the bundle must hold the CA after the install")
+
+			got, err = os.ReadFile(rootsPath)
+			require.NoError(t, err)
+			assert.Equal(t, string(root), string(got), "roots after install %d", call)
+		}
+	})
+
+	t.Run("L7 rule on port 80", func(t *testing.T) {
+		usr, _ := newUser(t, httpL7Policy)
+
+		_, err := Generate(t.Context(), usr, false)
+		require.NoError(t, err)
+
+		rootsPath := filepath.Join(filepath.Dir(usr.EnvoyConfigPath), "envoy-roots.pem")
+		assert.Equal(t, []string{rootsPath}, trustedCAFilenames(t, usr.EnvoyConfigPath))
+
+		got, err := os.ReadFile(rootsPath)
+		require.NoError(t, err)
+		assert.Equal(t, string(root), string(got))
+	})
+
+	t.Run("policy without L7 rules", func(t *testing.T) {
+		usr, _ := newUser(t, "egress:\n"+
+			"  - toFQDNs:\n"+
+			"      - matchName: "+mitmDomain+"\n")
+
+		_, err := Generate(t.Context(), usr, false)
+		require.NoError(t, err)
+
+		assert.Empty(t, trustedCAFilenames(t, usr.EnvoyConfigPath))
+
+		entries, err := os.ReadDir(filepath.Dir(usr.EnvoyConfigPath))
+		require.NoError(t, err)
+		require.Len(t, entries, 1, "the call wrote another file than the bootstrap")
+		assert.Equal(t, "envoy.yaml", entries[0].Name())
+	})
+
+	t.Run("relative bootstrap path", func(t *testing.T) {
+		usr, _ := newUser(t, mitmPolicy)
+
+		// Envoy resolves a relative roots path against its own
+		// working directory, which can differ from the one of the
+		// call.
+		dir := filepath.Dir(filepath.Dir(usr.EnvoyConfigPath))
+		t.Chdir(dir)
+
+		usr.EnvoyConfigPath = filepath.Join("envoy", "envoy.yaml")
+
+		_, err := Generate(t.Context(), usr, false)
+		require.NoError(t, err)
+
+		rootsPath := filepath.Join(dir, "envoy", "envoy-roots.pem")
+		assert.Equal(t, []string{rootsPath}, trustedCAFilenames(t, usr.EnvoyConfigPath))
+
+		got, err := os.ReadFile(rootsPath) //nolint:gosec // test path.
+		require.NoError(t, err)
+		assert.Equal(t, string(root), string(got))
+	})
+
+	t.Run("bundle without other roots", func(t *testing.T) {
+		usr, bundle := newUser(t, mitmPolicy)
+
+		// Envoy refuses roots without a certificate, so Generate
+		// fails before it writes a bootstrap that names them.
+		require.NoError(t, os.WriteFile(bundle, nil, 0o600))
+
+		_, err := Generate(t.Context(), usr, false)
+		require.ErrorIs(t, err, certs.ErrNoRoots)
+		require.ErrorContains(t, err, bundle)
+
+		assert.NoFileExists(t, usr.EnvoyConfigPath)
+		assert.NoFileExists(t, filepath.Join(filepath.Dir(usr.EnvoyConfigPath), "envoy-roots.pem"))
+	})
+
+	t.Run("roots file that cannot be written", func(t *testing.T) {
+		usr, _ := newUser(t, mitmPolicy)
+
+		// A directory at the path of the roots file makes the
+		// replacement of the file fail.
+		rootsPath := filepath.Join(filepath.Dir(usr.EnvoyConfigPath), "envoy-roots.pem")
+		require.NoError(t, os.MkdirAll(rootsPath, 0o750))
+
+		_, err := Generate(t.Context(), usr, false)
+		require.ErrorContains(t, err, "writing upstream roots")
+
+		assert.NoFileExists(t, usr.EnvoyConfigPath)
+	})
 }
 
 // TestGeneratedBootstrapsSetRE2ProgramSize checks that the bootstraps

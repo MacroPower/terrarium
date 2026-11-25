@@ -5,6 +5,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -36,6 +37,12 @@ var (
 
 	// The calls of package os.
 	osFileOps = fileOps{createTemp: os.CreateTemp, rename: os.Rename}
+
+	// ErrNoRoots means that a CA bundle does not hold a certificate
+	// other than the CA of terrarium. Envoy refuses roots without a
+	// certificate, so [ExportRoots] returns ErrNoRoots instead of
+	// writing such roots.
+	ErrNoRoots = errors.New("CA bundle does not hold a certificate other than the terrarium CA")
 )
 
 // FindCABundle returns the path to the system CA certificate bundle.
@@ -46,6 +53,10 @@ var (
 // exclude. Callers pass the files that they write from the MITM CA.
 // Terrarium then never trusts its own CA for upstream servers, even
 // when SSL_CERT_FILE points at one of those files.
+//
+// Container mode and VM mode install the MITM CA in the bundle itself,
+// with [InstallToBundle]. They verify upstream servers against the
+// copy of the bundle that [ExportRoots] writes.
 func FindCABundle(exclude ...string) string {
 	candidates := []string{
 		os.Getenv("SSL_CERT_FILE"),
@@ -127,14 +138,9 @@ func sameFileAsAny(info os.FileInfo, paths []string) bool {
 // InstallToBundle returns an error that wraps [ErrInvalidCA] when the
 // file at caCertPath does not hold a certificate.
 func InstallToBundle(caCertPath string) error {
-	caData, err := os.ReadFile(caCertPath)
+	der, err := readCertificate(caCertPath)
 	if err != nil {
-		return fmt.Errorf("reading CA cert: %w", err)
-	}
-
-	block, _ := pem.Decode(caData)
-	if block == nil || block.Type != certificateBlock {
-		return fmt.Errorf("%w: %s holds no certificate", ErrInvalidCA, caCertPath)
+		return err
 	}
 
 	// Collect candidate bundle paths: SSL_CERT_FILE first (what TLS
@@ -173,7 +179,7 @@ func InstallToBundle(caCertPath string) error {
 			continue
 		}
 
-		err := installInBundle(bundle, block.Bytes, osFileOps)
+		err := installInBundle(bundle, der, osFileOps)
 		if err != nil {
 			slog.Warn("installing CA in bundle", //nolint:gosec // G706: bundle path from hardcoded candidates.
 				slog.String("bundle", bundle),
@@ -194,6 +200,91 @@ func InstallToBundle(caCertPath string) error {
 	}
 
 	return fmt.Errorf("no system CA bundle found")
+}
+
+// ExportRoots writes the content of the CA bundle at bundlePath to dst,
+// without the CA of terrarium. Envoy verifies upstream servers against
+// dst in container mode and in VM mode. In those modes,
+// [InstallToBundle] writes the CA certificate into the bundle, and the
+// workload can read the keys of the leaves that the CA signed. Envoy
+// therefore must not trust the CA for an upstream server.
+//
+// ExportRoots leaves out each section that [InstallToBundle] wrote,
+// whichever CA certificate the section holds. It also leaves out every
+// other copy of the certificate at caCertPath. It leaves out only the
+// sections when caCertPath does not name a file, or names a file that
+// does not hold a certificate. [InstallToBundle] does not install such
+// a file. ExportRoots keeps every other byte of the bundle, including
+// the certificate of another CA outside a section.
+//
+// ExportRoots returns [ErrNoRoots], and leaves dst as it was, when the
+// copy does not hold a certificate.
+//
+// ExportRoots replaces dst with a rename, so a reader never finds a
+// partial file. The new file has mode 0o644.
+func ExportRoots(bundlePath, caCertPath, dst string) error {
+	roots, err := os.ReadFile(bundlePath) //nolint:gosec // G304: path from caller.
+	if err != nil {
+		return fmt.Errorf("reading CA bundle: %w", err)
+	}
+
+	roots = withoutSection(roots)
+
+	der, err := readCertificate(caCertPath)
+
+	switch {
+	case err == nil:
+		roots = withoutCertificate(roots, der)
+
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, ErrInvalidCA):
+		// [InstallToBundle] does not install such a file, so the
+		// bundle does not hold a copy of its content.
+
+	default:
+		return err
+	}
+
+	if !holdsCertificate(roots) {
+		return ErrNoRoots
+	}
+
+	return replaceFile(dst, roots, 0o644, osFileOps)
+}
+
+// holdsCertificate reports whether bundle holds a PEM block of a
+// certificate. A block of another type, such as a key, does not count.
+func holdsCertificate(bundle []byte) bool {
+	rest := bundle
+
+	for {
+		block, after := pem.Decode(rest)
+		if block == nil {
+			return false
+		}
+
+		if block.Type == certificateBlock {
+			return true
+		}
+
+		rest = after
+	}
+}
+
+// readCertificate returns the DER of the first PEM block in the file
+// at path. It returns an error that wraps [ErrInvalidCA] when that
+// block is not a certificate or the file does not hold a PEM block.
+func readCertificate(path string) ([]byte, error) {
+	data, err := os.ReadFile(path) //nolint:gosec // G304: path from caller.
+	if err != nil {
+		return nil, fmt.Errorf("reading CA cert: %w", err)
+	}
+
+	block, _ := pem.Decode(data)
+	if block == nil || block.Type != certificateBlock {
+		return nil, fmt.Errorf("%w: %s holds no certificate", ErrInvalidCA, path)
+	}
+
+	return block.Bytes, nil
 }
 
 // installInBundle makes the bundle file hold the certificate der one

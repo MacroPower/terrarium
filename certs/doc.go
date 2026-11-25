@@ -25,4 +25,12 @@
 // that terrarium v0.7.0 or earlier appended without the section stays.
 // On systems where the bundle is a symlink to a read-only file, such as
 // NixOS, the call replaces the symlink with a writable file.
+//
+// The bundle then holds the CA, so Envoy must not verify upstream
+// servers against it. A party that holds the key of a leaf can
+// otherwise impersonate a server to Envoy. [ExportRoots] writes a copy
+// of the bundle without the CA. The Envoy of container mode and of VM
+// mode verifies upstream servers against that copy. Proxy mode does
+// not write into the system bundle. It passes the files that it writes
+// from the CA to [FindCABundle], which skips them.
 package certs
