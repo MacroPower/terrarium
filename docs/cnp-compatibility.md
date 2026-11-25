@@ -277,7 +277,8 @@ all destinations). Terrarium needs L3 context for Envoy filter chain routing.
 All ports in a toPorts entry with serverNames must use TCP (or empty
 protocol). Cilium does not explicitly check protocol for serverNames. SNI
 inspection is inherently TLS/TCP, so non-TCP protocols with serverNames have
-no meaningful semantics.
+no meaningful semantics. A port without a protocol in such an entry stands for
+TCP, so the entry does not allow UDP to the port.
 
 Bare wildcard serverNames entries (`*`, `**`) are normalized away during
 preprocessing. A bare wildcard matches every SNI, which is identical to having

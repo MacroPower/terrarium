@@ -1170,7 +1170,8 @@ A `toPorts` entry of a `toFQDNs` rule with `serverNames` allows only the TLS
 connections that name one of its server names. An entry that lists a port other
 than `0` applies its `serverNames` on that port. The listener of the port, on
 ProxyPortBase (15000) + port, forwards each connection that passes to the
-server that the server name resolves to. See
+server that the server name resolves to. A port of the entry without a
+`protocol` stands for TCP, so the entry does not allow UDP to the port. See
 [ServerNames constraints](docs/cnp-compatibility.md#servernames-constraints).
 
 An entry with port `0` or without `ports` applies its `serverNames` on every

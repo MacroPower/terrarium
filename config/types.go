@@ -445,10 +445,11 @@ type PortRule struct {
 	Ports []Port `yaml:"ports,omitempty"`
 	// ServerNames restricts TLS destinations by SNI. Requires an L3
 	// selector (toCIDR, toCIDRSet, or toFQDNs) and TCP protocol on
-	// all ports. With toCIDR or toCIDRSet, Envoy passes only the
-	// TLS connections to an address of the CIDRs whose SNI matches
-	// an entry. With toFQDNs, serverNames replaces the FQDN domains
-	// as the Envoy SNI allowlist.
+	// all ports. A port without a protocol stands for TCP, so the
+	// entry does not allow UDP. With toCIDR or toCIDRSet, Envoy
+	// passes only the TLS connections to an address of the CIDRs
+	// whose SNI matches an entry. With toFQDNs, serverNames replaces
+	// the FQDN domains as the Envoy SNI allowlist.
 	//
 	// With toFQDNs, an entry with port 0 or without ports applies
 	// its serverNames on every TCP port. On a port without a

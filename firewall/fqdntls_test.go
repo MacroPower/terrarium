@@ -437,3 +437,138 @@ func TestApplyRules_FQDNTLSPreRoutingOtherRules(t *testing.T) {
 		})
 	}
 }
+
+// TestApplyRules_FQDNServerNamesPortFilter checks the accept rules
+// that the filter chain holds for a rule with toFQDNs that has
+// serverNames on a port other than 0. Such a toPorts entry allows
+// only TLS connections over TCP with a listed server name, and the
+// listener of the port applies the server names. The firewall cannot
+// read a server name. So the port of the entry does not add an accept
+// rule for UDP, with or without the protocol TCP.
+func TestApplyRules_FQDNServerNamesPortFilter(t *testing.T) {
+	t.Parallel()
+
+	const chainName = "terrarium_output"
+
+	fqdn := func(toPorts ...config.PortRule) config.EgressRule {
+		return config.EgressRule{
+			ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+			ToPorts: toPorts,
+		}
+	}
+
+	sni := func(ports ...config.Port) config.PortRule {
+		return config.PortRule{Ports: ports, ServerNames: []string{"allowed.example.com"}}
+	}
+
+	// udp returns the descriptions of the rules that accept UDP on a
+	// port to the first ipset pair.
+	udp := func(port string) []string {
+		return []string{
+			"UDP " + port + " established",
+			"UDP " + port + " " + config.FQDNSetName(0, false),
+			"UDP " + port + " " + config.FQDNSetName(0, true),
+		}
+	}
+
+	tcs := map[string]struct {
+		egress []config.EgressRule
+		// want describes each accept rule of terrarium_output, in
+		// rule order. A description holds the protocol and the port
+		// of the rule. It ends with "established" for a rule that
+		// matches the conntrack state, and with the set of every
+		// other rule.
+		want []string
+	}{
+		"port without a protocol": {
+			egress: []config.EgressRule{fqdn(sni(config.Port{Port: "443"}))},
+		},
+		"port with TCP": {
+			egress: []config.EgressRule{fqdn(sni(config.Port{Port: "443", Protocol: "TCP"}))},
+		},
+		"port range without a protocol": {
+			egress: []config.EgressRule{fqdn(sni(config.Port{Port: "8000", EndPort: 8010}))},
+		},
+		"two ports without a protocol": {
+			egress: []config.EgressRule{fqdn(sni(config.Port{Port: "443"}, config.Port{Port: "8443"}))},
+		},
+		// The entry without serverNames allows UDP on its port.
+		"beside a UDP entry of the same rule": {
+			egress: []config.EgressRule{fqdn(
+				sni(config.Port{Port: "443"}, config.Port{Port: "8443"}),
+				config.PortRule{Ports: []config.Port{{Port: "443", Protocol: "UDP"}}},
+			)},
+			want: udp("443"),
+		},
+		// The rule with serverNames does not get an ipset pair, so
+		// the other rule has the first pair.
+		"before a rule with a port without a protocol": {
+			egress: []config.EgressRule{
+				fqdn(sni(config.Port{Port: "443"})),
+				{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "other.example.com"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "8443"}}}},
+				},
+			},
+			want: udp("8443"),
+		},
+	}
+
+	modes := map[string]firewall.UIDs{
+		"container": testUIDs,
+		"VM":        testVMUIDs,
+	}
+
+	for name, tc := range tcs {
+		// The subtests of both modes share the policy and run in
+		// parallel, and the validation normalizes a policy in place.
+		cfg := &config.Config{Egress: egressRules(tc.egress...)}
+		require.NoError(t, cfg.Validate(t.Context()))
+
+		var wantSets []string
+
+		if len(tc.want) > 0 {
+			wantSets = []string{config.FQDNSetName(0, false), config.FQDNSetName(0, true)}
+		}
+
+		for mode, uids := range modes {
+			t.Run(name+" "+mode, func(t *testing.T) {
+				t.Parallel()
+
+				rec := &ruleRecorder{}
+				require.NoError(t, firewall.ApplyRules(t.Context(), rec, cfg, uids))
+
+				assert.ElementsMatch(t, wantSets, rec.setNames(), "sets of the table")
+
+				rules := rec.rulesForChain(chainName)
+				require.NotEmpty(t, rules)
+
+				// The chain ends with the DROP of every packet that
+				// no rule accepts.
+				last := len(rules) - 1
+				require.True(t, ruleIsBareVerdict(rules[last]), "%s must end with a bare verdict", chainName)
+
+				verdict, _ := ruleVerdict(rules[last])
+				assert.Equal(t, expr.VerdictDrop, verdict, "%s must end with a DROP", chainName)
+
+				var got []string
+
+				for i, r := range rules[:last] {
+					verdict, _ := ruleVerdict(r)
+					require.Equal(t, expr.VerdictAccept, verdict, "%s: rule %d must ACCEPT", chainName, i)
+
+					desc := ruleL4ProtoDesc(r) + " " + ruleDstPorts(r) + " "
+					if ruleHasCtState(r) {
+						desc += "established"
+					} else {
+						desc += ruleLookupSet(r)
+					}
+
+					got = append(got, desc)
+				}
+
+				assert.Equal(t, tc.want, got, "accept rules of %s", chainName)
+			})
+		}
+	}
+}

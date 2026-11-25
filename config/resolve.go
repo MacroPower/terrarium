@@ -907,8 +907,13 @@ func (c *Config) ResolveOpenPortListeners(ctx context.Context) []int {
 
 // ruleHasNonTCPPorts reports whether an egress rule has any ports with
 // a non-TCP protocol (UDP or ANY which expands to UDP).
+//
+// The ports of a toPorts entry with serverNames do not count. Such an
+// entry allows only TLS connections over TCP with a listed server
+// name, so the empty protocol of its ports stands for TCP. Validation
+// rejects every other protocol beside serverNames.
 func ruleHasNonTCPPorts(rule EgressRule) bool {
-	for _, pr := range rule.ToPorts {
+	for _, pr := range portRulesWithoutServerNames(rule.ToPorts) {
 		for _, p := range pr.Ports {
 			proto := normalizeProtocol(p.Protocol)
 			if proto != ProtoTCP {
@@ -931,6 +936,14 @@ func ruleHasNonTCPPorts(rule EgressRule) bool {
 // expanded into UDP entries (TCP is handled by
 // [Config.ResolvePorts] + Envoy). Returns nil when egress is
 // unrestricted, blocked, or has no FQDN rules with non-TCP ports.
+//
+// The ports of a result come only from the toPorts entries without
+// serverNames. An entry with serverNames allows only the TLS
+// connections over TCP with a listed server name, and the firewall
+// cannot read the server name. So a port of such an entry without a
+// protocol does not expand into a UDP entry. A rule that lists a port
+// without the protocol TCP only in such entries gets no result, and
+// RuleIndex does not count the rule.
 func (c *Config) ResolveFQDNNonTCPPorts(ctx context.Context) []FQDNRulePorts {
 	if c.IsEgressUnrestricted() {
 		return nil
@@ -954,7 +967,7 @@ func (c *Config) ResolveFQDNNonTCPPorts(ctx context.Context) []FQDNRulePorts {
 
 		var ports []ResolvedOpenPort
 
-		for _, pr := range rules[ri].ToPorts {
+		for _, pr := range portRulesWithoutServerNames(rules[ri].ToPorts) {
 			for _, p := range pr.Ports {
 				resolved, err := ResolvePort(ctx, p.Port)
 				if err != nil || resolved == 0 {

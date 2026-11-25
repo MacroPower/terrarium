@@ -1793,6 +1793,78 @@ func TestResolveFQDNNonTCPPorts(t *testing.T) {
 				}},
 			},
 		},
+		// An entry with serverNames allows only TLS over TCP, so its
+		// port without a protocol does not expand to UDP.
+		"serverNames port without a protocol returns nil": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{{
+					Ports:       []config.Port{{Port: "443"}},
+					ServerNames: []string{"allowed.example.com"},
+				}},
+			})},
+		},
+		"serverNames port range without a protocol returns nil": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{{
+					Ports:       []config.Port{{Port: "8000", EndPort: 8010}},
+					ServerNames: []string{"allowed.example.com"},
+				}},
+			})},
+		},
+		"serverNames port beside a UDP entry of the same rule": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{
+					{
+						Ports:       []config.Port{{Port: "443"}, {Port: "8443"}},
+						ServerNames: []string{"allowed.example.com"},
+					},
+					{Ports: []config.Port{{Port: "443", Protocol: "UDP"}}},
+				},
+			})},
+			want: []config.FQDNRulePorts{
+				{RuleIndex: 0, Ports: []config.ResolvedOpenPort{{Port: 443, Protocol: "UDP"}}},
+			},
+		},
+		"serverNames port beside the same port without serverNames": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{
+					{
+						Ports:       []config.Port{{Port: "443"}},
+						ServerNames: []string{"allowed.example.com"},
+					},
+					{Ports: []config.Port{{Port: "443"}}},
+				},
+			})},
+			want: []config.FQDNRulePorts{
+				{RuleIndex: 0, Ports: []config.ResolvedOpenPort{{Port: 443, Protocol: "UDP"}}},
+			},
+		},
+		// The rule with serverNames does not get an ipset pair, so
+		// the rule after it has the first pair.
+		"rule index skips a rule with serverNames on each port": {
+			cfg: &config.Config{Egress: egressRules(
+				config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "a.example.com"}},
+					ToPorts: []config.PortRule{{
+						Ports:       []config.Port{{Port: "443"}},
+						ServerNames: []string{"allowed.example.com"},
+					}},
+				},
+				config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "b.example.com"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "8080"}}}},
+				},
+			)},
+			want: []config.FQDNRulePorts{
+				{RuleIndex: 0, EgressIndex: 1, Ports: []config.ResolvedOpenPort{
+					{Port: 8080, Protocol: "UDP", EgressIndex: 1},
+				}},
+			},
+		},
 	}
 
 	for name, tt := range tests {
@@ -1800,6 +1872,8 @@ func TestResolveFQDNNonTCPPorts(t *testing.T) {
 			t.Parallel()
 
 			got := tt.cfg.ResolveFQDNNonTCPPorts(t.Context())
+			assert.Equal(t, len(got) > 0, tt.cfg.HasFQDNNonTCPPorts(t.Context()))
+
 			if tt.want == nil {
 				assert.Empty(t, got)
 			} else {
@@ -2644,6 +2718,43 @@ func TestCompileFQDNPatterns(t *testing.T) {
 				),
 			},
 			want:        []string{"udp.example.com"},
+			wantIndices: []int{0},
+		},
+		// The port of an entry with serverNames stands for TCP, so
+		// the rule does not get an ipset pair.
+		"skips FQDN rules with serverNames on each port": {
+			cfg: config.Config{
+				Egress: egressRules(
+					config.EgressRule{
+						ToFQDNs: []config.FQDNSelector{{MatchName: "sni.example.com"}},
+						ToPorts: []config.PortRule{{
+							Ports:       []config.Port{{Port: "443"}},
+							ServerNames: []string{"allowed.example.com"},
+						}},
+					},
+					config.EgressRule{
+						ToFQDNs: []config.FQDNSelector{{MatchName: "udp.example.com"}},
+						ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "5353"}}}},
+					},
+				),
+			},
+			want:        []string{"udp.example.com"},
+			wantIndices: []int{0},
+		},
+		"keeps an FQDN rule with a UDP entry beside serverNames": {
+			cfg: config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "both.example.com"}},
+					ToPorts: []config.PortRule{
+						{
+							Ports:       []config.Port{{Port: "443"}},
+							ServerNames: []string{"allowed.example.com"},
+						},
+						{Ports: []config.Port{{Port: "443", Protocol: "UDP"}}},
+					},
+				}),
+			},
+			want:        []string{"both.example.com"},
 			wantIndices: []int{0},
 		},
 	}
