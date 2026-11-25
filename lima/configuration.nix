@@ -249,6 +249,14 @@ in
       # Terrarium resolves default paths from XDG and HOME. Point
       # these at writable directories so the daemon does not attempt
       # writes under /home.
+      #
+      # The daemon keeps the CA key in $XDG_DATA_HOME/terrarium/ca and
+      # the leaf keys in $XDG_DATA_HOME/terrarium/certs. The
+      # terrarium.workload profile denies reads in those two
+      # directories by their paths. When you change XDG_DATA_HOME, or
+      # pass --ca-dir or --certs-dir to the daemon, change the read
+      # rules of lima/terrarium-workload.profile to the new
+      # directories.
       HOME = "/var/lib/terrarium";
       XDG_DATA_HOME = "/var/lib/terrarium";
       XDG_STATE_HOME = "/var/lib/terrarium";

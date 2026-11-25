@@ -5,12 +5,20 @@ package jail_test
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"go.jacobcolvin.com/terrarium/config"
 )
+
+// unitDataHome matches the line of lima/configuration.nix that sets
+// XDG_DATA_HOME for the terrarium unit.
+var unitDataHome = regexp.MustCompile(`(?m)^\s*XDG_DATA_HOME = "([^"]+)";$`)
 
 // workloadProfileRules returns the rules of the terrarium.workload
 // profile that ships in the lima directory. Each rule has no comment
@@ -118,4 +126,60 @@ func TestWorkloadProfileKeepsDevptsCovered(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestWorkloadProfileDeniesKeyReads checks that the profile denies
+// reads in the directories where the daemon of the Lima VM keeps the CA
+// key and the keys of the leaf certificates. The terrarium unit in
+// lima/configuration.nix sets XDG_DATA_HOME and does not pass --ca-dir
+// or --certs-dir. So the daemon keeps the keys in the default
+// directories of those flags for that XDG_DATA_HOME.
+//
+// The file permissions do not protect the keys from a workload. Every
+// user can read the leaf keys. The daemon runs as root, so a root
+// workload owns the CA key and reads it despite its mode 0600 when no
+// rule denies the read.
+//
+//nolint:paralleltest // t.Setenv does not allow a parallel test.
+func TestWorkloadProfileDeniesKeyReads(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "lima", "configuration.nix"))
+	require.NoError(t, err)
+
+	// The comments of the file name the flags that its code must not
+	// pass, so the test reads the file without its comment lines.
+	var code []string
+
+	for line := range strings.SplitSeq(string(data), "\n") {
+		if !strings.HasPrefix(strings.TrimSpace(line), "#") {
+			code = append(code, line)
+		}
+	}
+
+	unit := strings.Join(code, "\n")
+
+	matches := unitDataHome.FindAllStringSubmatch(unit, -1)
+	require.Len(t, matches, 1, "expected one XDG_DATA_HOME in lima/configuration.nix")
+
+	usr := config.NewUser()
+
+	// With one of these flags, the daemon keeps the keys in a directory
+	// that this test does not derive.
+	require.NotContains(t, unit, "--"+usr.Flags.CADir)
+	require.NotContains(t, unit, "--"+usr.Flags.CertsDir)
+
+	t.Setenv("XDG_DATA_HOME", matches[0][1])
+	usr.RegisterFlags(pflag.NewFlagSet("daemon", pflag.ContinueOnError))
+
+	rules := workloadProfileRules(t)
+
+	tcs := map[string]struct {
+		dir string
+	}{
+		"CA key":    {dir: usr.CADir},
+		"leaf keys": {dir: usr.CertsDir},
+	}
+
+	for name, tc := range tcs {
+		assert.Contains(t, rules, "deny "+tc.dir+"/** r,", name)
+	}
 }

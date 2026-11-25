@@ -87,15 +87,28 @@ profile terrarium.workload flags=(attach_disconnected,mediate_deleted) {
 
   # --- File baseline: broad read, same-profile exec. Reads are gated by
   # the targeted denies below (AppArmor's deny precedence ensures
-  # /var/lib/terrarium/ca/** stays unreadable even with /** r).
+  # /var/lib/terrarium/terrarium/ca/** stays unreadable even with /** r).
   / r,
   /** r,
   /** ix,
 
   # --- Terrarium assets: deny writes; deny reads of secret material.
+  #
+  # The daemon keeps the CA key in the ca directory of its data
+  # directory and the key of each leaf certificate in the certs
+  # directory. The data directory is $XDG_DATA_HOME/terrarium. The
+  # terrarium unit in lima/configuration.nix sets XDG_DATA_HOME to
+  # /var/lib/terrarium, so the data directory is
+  # /var/lib/terrarium/terrarium. When you change XDG_DATA_HOME in the
+  # unit, or pass --ca-dir or --certs-dir to the daemon, change the two
+  # read rules to the new directories.
+  #
+  # The file permissions do not protect the keys. Every user can read
+  # the leaf keys. The daemon runs as root, so a root workload owns the
+  # CA key and reads it despite its mode 0600.
   deny /var/lib/terrarium/** wl,
-  deny /var/lib/terrarium/ca/** r,
-  deny /var/lib/terrarium/certs/** r,
+  deny /var/lib/terrarium/terrarium/ca/** r,
+  deny /var/lib/terrarium/terrarium/certs/** r,
   deny /run/terrarium/** wl,
   deny /etc/terrarium/** wl,
   deny /usr/local/share/ca-certificates/** wl,

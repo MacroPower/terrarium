@@ -2222,6 +2222,15 @@ neighbors remain denied. The profile denies `dac_read_search`, and
 [Terminals](#terminals) gives the reason. See
 `lima/terrarium-workload.profile` for the authoritative list.
 
+The profile denies reads of the CA key and of the leaf keys. File
+permissions do not protect the keys from a workload. Every user can read the
+leaf keys. The daemon runs as root, so a root workload owns the CA key and
+reads it despite its mode 0600. The two
+read rules name the directories of the daemon in the Lima VM,
+`/var/lib/terrarium/terrarium/ca` and `/var/lib/terrarium/terrarium/certs`.
+When your daemon keeps the keys in other directories, change the two rules to
+the directories of `--ca-dir` and `--certs-dir`.
+
 The profile also denies the `packet`, `xdp`, `llc`, and `pppox` socket
 families, because no policy evaluates the frames of
 [link-layer sockets](#link-layer-sockets).

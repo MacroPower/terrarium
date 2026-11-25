@@ -257,6 +257,20 @@ const profileCheckUnit = "terrarium-profile-check.service"
 // mediation from the check.
 const unmediatedDropInDir = "/run/systemd/system/" + profileCheckUnit + ".d"
 
+// vmCAKey is the CA key that the daemon of the VM writes for a config
+// that holds an HTTP rule on a TLS port. The terrarium unit sets
+// XDG_DATA_HOME to /var/lib/terrarium, so the daemon keeps the CA in
+// /var/lib/terrarium/terrarium/ca and the leaf certificates in
+// /var/lib/terrarium/terrarium/certs. Before each start of the daemon,
+// the driver removes /var/lib/terrarium/terrarium. So the keys of a
+// case are the keys that the daemon wrote at that start.
+const vmCAKey = "/var/lib/terrarium/terrarium/ca/ca-key.pem"
+
+// vmLeafKey is the key of the leaf certificate that the daemon of the
+// VM writes for an HTTP rule for target-l7 on a TLS port. The CA of
+// [vmCAKey] signs the certificate.
+const vmLeafKey = "/var/lib/terrarium/terrarium/certs/target-l7/key.pem"
+
 // jailProbeRecord is the file in the VM that lists the paths for
 // [removeJailProbeTargets] to remove. It lists each path that
 // [createJailProbeTargets] created, and each file that a write
@@ -275,13 +289,13 @@ const jailProbeRecord = "/var/lib/vm-jail-confinement.created"
 // lets the teardown remove the file, and it lists the file after the
 // directory of the first list that holds the file.
 const jailProbeCreateScript = `set -eu
-for dir in /etc/security /etc/nixos /var/lib/terrarium/ca; do
+for dir in /etc/security /etc/nixos; do
 	if [ ! -d "$dir" ]; then
 		mkdir "$dir"
 		echo "$dir" >> ` + jailProbeRecord + `
 	fi
 done
-for file in /etc/gshadow /etc/shadow- /etc/security/opasswd /var/lib/terrarium/ca/ca.key; do
+for file in /etc/gshadow /etc/shadow- /etc/security/opasswd; do
 	if [ ! -e "$file" ]; then
 		: > "$file"
 		echo "$file" >> ` + jailProbeRecord + `
@@ -2307,8 +2321,25 @@ egressDeny:
 		},
 	},
 	{
-		name:     "vm-jail-confinement",
-		config:   ``,
+		name: "vm-jail-confinement",
+		// The daemon writes a CA key and leaf keys only for a config
+		// that holds a rule with L7 restrictions on a TLS port. With
+		// this config, it writes [vmCAKey] and [vmLeafKey] for the key
+		// assertions of the case.
+		config: `egress:
+  - toFQDNs:
+      - matchName: "target-l7"
+    toPorts:
+      - ports:
+          - port: "443"
+            protocol: TCP
+        rules:
+          http:
+            - method: "GET"
+`,
+		services: []serviceSpec{
+			nginxService("target-l7", l7NginxConf),
+		},
 		setup:    createJailProbeTargets,
 		teardown: removeJailProbeTargets,
 		rootAssertions: []assertion{
@@ -2320,8 +2351,16 @@ egressDeny:
 			jailPathDenied("/sys/kernel/security/apparmor/.remove", "write",
 				"jail-confinement: write apparmor .remove denied"),
 			// Reads of sensitive material / process introspection.
-			jailPathDenied("/var/lib/terrarium/ca/ca.key", "read",
+			//
+			// The file permissions do not refuse the opens of the keys.
+			// Every user can read the leaf key. The daemon runs as
+			// root, so the jailed root process owns the CA key and
+			// reads it despite its mode 0600. So these fail when the deny rules of the profile do not
+			// name the directories where the daemon keeps the keys.
+			jailPathDenied(vmCAKey, "read",
 				"jail-confinement: read CA key denied"),
+			jailPathDenied(vmLeafKey, "read",
+				"jail-confinement: read leaf key denied"),
 			jailPathDenied("/proc/mainpid:terrarium/environ", "read",
 				"jail-confinement: read terrarium environ denied"),
 			jailPathDenied("/proc/mainpid:terrarium/mem", "read",
@@ -2898,10 +2937,11 @@ egress:
 // A read assertion needs its file. The shell's open of a missing file
 // fails with ENOENT before AppArmor checks it, so the testrunner fails
 // the assertion. NixOS does not create /etc/gshadow, /etc/shadow-, or
-// /etc/security/opasswd. The daemon does not create
-// /var/lib/terrarium/ca/ca.key, so an empty file stands in for a key
-// under /var/lib/terrarium/ca. A write assertion needs the parent
-// directory of its file, which is /etc/nixos for one assertion.
+// /etc/security/opasswd. A write assertion needs the parent directory
+// of its file, which is /etc/nixos for one assertion.
+//
+// The function does not create [vmCAKey] or [vmLeafKey]. The daemon
+// writes both for the config of the case, after this function runs.
 //
 // The function appends each path that it creates to [jailProbeRecord],
 // and [removeJailProbeTargets] removes the paths of the record. A write
