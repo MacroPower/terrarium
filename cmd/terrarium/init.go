@@ -205,7 +205,7 @@ func setupInfrastructure(ctx context.Context, usr *config.User, uids firewall.UI
 
 	upstream := ParseUpstreamDNS(string(resolvData))
 
-	cfg, err := generateStartConfigs(ctx, usr, uids.VMMode)
+	cfg, err := generateStartConfigs(ctx, usr, uids)
 	if err != nil {
 		return nil, err
 	}
@@ -1118,6 +1118,9 @@ func toUint32s(us []uint) []uint32 {
 // then makes the path of the Envoy bootstrap traversable for the user
 // of Envoy with [ensurePathTraversable].
 //
+// The user uids.Envoy owns each MITM leaf key that the call writes.
+// Envoy runs as that user, and no other user can read the keys.
+//
 // It replaces the bootstrap and the roots file that exist at the
 // paths of usr. Envoy therefore loads only files that this build
 // generated from the config file and from the system CA bundle as
@@ -1134,10 +1137,10 @@ func toUint32s(us []uint) []uint32 {
 //     the CA signed.
 //   - The roots file of an earlier [Generate] holds the system CA
 //     bundle as it was at that call.
-func generateStartConfigs(ctx context.Context, usr *config.User, vmMode bool) (*config.Config, error) {
+func generateStartConfigs(ctx context.Context, usr *config.User, uids firewall.UIDs) (*config.Config, error) {
 	slog.InfoContext(ctx, "generating firewall configs")
 
-	cfg, err := Generate(ctx, usr, vmMode)
+	cfg, err := Generate(ctx, usr, uids.VMMode, certs.WithKeyOwner(int(uids.Envoy)))
 	if err != nil {
 		return nil, fmt.Errorf("generating configs: %w", err)
 	}

@@ -85,7 +85,14 @@ func warnICMPFamilyMismatches(ctx context.Context, cfg *config.Config) {
 // upstream server certificate that the CA signed. Container mode and
 // VM mode install the CA certificate in the system CA bundle, and
 // Envoy does not read that bundle.
-func Generate(ctx context.Context, usr *config.User, vmMode bool) (*config.Config, error) {
+//
+// Generate passes leafOpts to [certs.GenerateLeaves]. Only the owner
+// of a leaf key file can read it. Without an option, the owner is the
+// user of the calling process. [Init] and [Daemon] run Envoy as the
+// user usr.EnvoyUID, so they pass [certs.WithKeyOwner] with that user.
+func Generate(
+	ctx context.Context, usr *config.User, vmMode bool, leafOpts ...certs.LeafOption,
+) (*config.Config, error) {
 	data, err := os.ReadFile(usr.ConfigPath)
 	if err != nil {
 		return nil, fmt.Errorf("reading config: %w", err)
@@ -106,7 +113,7 @@ func Generate(ctx context.Context, usr *config.User, vmMode bool) (*config.Confi
 			return nil, fmt.Errorf("loading CA: %w", err)
 		}
 
-		err = certs.GenerateLeaves(mitmRules, usr.CADir, usr.CertsDir)
+		err = certs.GenerateLeaves(mitmRules, usr.CADir, usr.CertsDir, leafOpts...)
 		if err != nil {
 			return nil, fmt.Errorf("generating certs: %w", err)
 		}

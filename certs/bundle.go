@@ -16,6 +16,10 @@ const (
 	// The type of the PEM blocks that hold certificates.
 	certificateBlock = "CERTIFICATE"
 
+	// The owner argument of [replaceFile] that leaves the new file to
+	// the user of the calling process.
+	keepOwner = -1
+
 	// [InstallToBundle] writes the CA certificate between these two
 	// lines. The lines are text outside a PEM block, which the readers
 	// of a bundle skip.
@@ -248,7 +252,7 @@ func ExportRoots(bundlePath, caCertPath, dst string) error {
 		return ErrNoRoots
 	}
 
-	return replaceFile(dst, roots, 0o644, osFileOps)
+	return replaceFile(dst, roots, 0o644, keepOwner, osFileOps)
 }
 
 // holdsCertificate reports whether bundle holds a PEM block of a
@@ -311,10 +315,10 @@ func installInBundle(bundle string, der []byte, ops fileOps) error {
 	}
 
 	if !fi.Mode().IsRegular() {
-		return replaceFile(bundle, updated, 0o644, ops)
+		return replaceFile(bundle, updated, 0o644, keepOwner, ops)
 	}
 
-	err = replaceFile(bundle, updated, fi.Mode().Perm(), ops)
+	err = replaceFile(bundle, updated, fi.Mode().Perm(), keepOwner, ops)
 	if canWriteInPlace(err) {
 		slog.Debug("writing CA bundle in place", //nolint:gosec // G706: bundle path from hardcoded candidates.
 			slog.String("bundle", bundle),
@@ -429,7 +433,11 @@ func withoutCertificate(bundle, der []byte) []byte {
 // path and leaves the target of the symlink in place. The temporary
 // file reaches the disk before the rename, so a crash leaves path with
 // its old content or with data.
-func replaceFile(path string, data []byte, perm os.FileMode, ops fileOps) error {
+//
+// The user with the ID owner owns the new file. With [keepOwner], the
+// user of the calling process owns it. The owner changes before the
+// rename, so path names the new file only after that user owns it.
+func replaceFile(path string, data []byte, perm os.FileMode, owner int, ops fileOps) error {
 	f, err := ops.createTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("%w: %w", errTempFile, err)
@@ -441,6 +449,13 @@ func replaceFile(path string, data []byte, perm os.FileMode, ops fileOps) error 
 	if err == nil {
 		// CreateTemp creates the file with mode 0o600.
 		err = f.Chmod(perm)
+	}
+
+	// The mode changes first. A process with the right to change the
+	// owner of a file does not always have the right to change the
+	// mode of a file that another user owns.
+	if err == nil && owner != keepOwner {
+		err = f.Chown(owner, -1)
 	}
 
 	if err == nil {

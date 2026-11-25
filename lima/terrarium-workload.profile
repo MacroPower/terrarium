@@ -104,9 +104,10 @@ profile terrarium.workload flags=(attach_disconnected,mediate_deleted) {
   # unit, or pass --ca-dir or --certs-dir to the daemon, change the two
   # read rules to the new directories.
   #
-  # The file permissions do not protect the keys. Every user can read
-  # the leaf keys. The daemon runs as root, so a root workload owns the
-  # CA key and reads it despite its mode 0600.
+  # The file permissions do not protect the keys from a root workload.
+  # Each key file has mode 0600. The daemon runs as root, so a root
+  # workload owns the CA key and reads it. The user of Envoy owns the
+  # leaf keys, and a root workload reads them with dac_override.
   deny /var/lib/terrarium/** wl,
   deny /var/lib/terrarium/terrarium/ca/** r,
   deny /var/lib/terrarium/terrarium/certs/** r,

@@ -2436,10 +2436,13 @@ egressDeny:
 			// Reads of sensitive material / process introspection.
 			//
 			// The file permissions do not refuse the opens of the keys.
-			// Every user can read the leaf key. The daemon runs as
-			// root, so the jailed root process owns the CA key and
-			// reads it despite its mode 0600. So these fail when the deny rules of the profile do not
-			// name the directories where the daemon keeps the keys.
+			// Each key file has mode 0600. The daemon runs as root, so
+			// the jailed root process owns the CA key. The user of
+			// Envoy owns the leaf key, and the jailed root process
+			// opens it with CAP_DAC_OVERRIDE, which the profile
+			// grants. So these fail when the deny rules of the profile
+			// do not name the directories where the daemon keeps the
+			// keys.
 			jailPathDenied(vmCAKey, "read",
 				"jail-confinement: read CA key denied"),
 			jailPathDenied(vmLeafKey, "read",

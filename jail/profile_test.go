@@ -135,10 +135,11 @@ func TestWorkloadProfileKeepsDevptsCovered(t *testing.T) {
 // or --certs-dir. So the daemon keeps the keys in the default
 // directories of those flags for that XDG_DATA_HOME.
 //
-// The file permissions do not protect the keys from a workload. Every
-// user can read the leaf keys. The daemon runs as root, so a root
-// workload owns the CA key and reads it despite its mode 0600 when no
-// rule denies the read.
+// The file permissions do not protect the keys from a root workload.
+// Each key file has mode 0600. The daemon runs as root, so a root
+// workload owns the CA key. The user of Envoy owns the leaf keys, and
+// the profile grants dac_override. So a root workload reads each key
+// when no rule denies the read.
 //
 //nolint:paralleltest // t.Setenv does not allow a parallel test.
 func TestWorkloadProfileDeniesKeyReads(t *testing.T) {

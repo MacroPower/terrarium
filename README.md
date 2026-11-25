@@ -680,10 +680,13 @@ dedicated non-root user (UID 1001) with no other elevated capabilities.
 
 #### File ownership
 
-All configuration and certificate files are created by root before the privilege
-drop. Envoy config is written 0644 (root-owned, world-readable); TLS certs and
-private keys are also 0644 (Envoy needs read access at UID 1001). The user
-process can read these files but cannot modify them.
+Root creates all configuration and certificate files before the privilege
+drop. Root owns the Envoy config and the TLS certificates, and they have
+mode 0644. The user process can read these files but cannot modify them.
+
+The user process cannot read a private key, because each key file has
+mode 0600. Root owns the CA key. The Envoy user (UID 1001) owns the key of
+each leaf certificate, because Envoy reads those keys to terminate TLS.
 
 #### Hot restart
 
@@ -2236,9 +2239,10 @@ neighbors remain denied. The profile denies `dac_read_search`, and
 `lima/terrarium-workload.profile` for the authoritative list.
 
 The profile denies reads of the CA key and of the leaf keys. File
-permissions do not protect the keys from a workload. Every user can read the
-leaf keys. The daemon runs as root, so a root workload owns the CA key and
-reads it despite its mode 0600. The two
+permissions do not protect the keys from a root workload. Each key file has
+mode 0600. The daemon runs as root, so a root workload owns the CA key and
+reads it. The Envoy user owns the leaf keys, and a root workload reads them
+with `dac_override`. The two
 read rules name the directories of the daemon in the Lima VM,
 `/var/lib/terrarium/terrarium/ca` and `/var/lib/terrarium/terrarium/certs`.
 When your daemon keeps the keys in other directories, change the two rules to

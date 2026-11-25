@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"io"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -52,7 +53,7 @@ func TestGenerateCA(t *testing.T) {
 	require.NotNil(t, keyBlock)
 	assert.Equal(t, "EC PRIVATE KEY", keyBlock.Type)
 
-	assertMode(t, keyPath, 0o600)
+	assertOwnerOnly(t, keyPath)
 }
 
 func TestGenerateCARestrictsExistingKeyFile(t *testing.T) {
@@ -65,7 +66,7 @@ func TestGenerateCARestrictsExistingKeyFile(t *testing.T) {
 	_, _, err := certs.GenerateCA(dir)
 	require.NoError(t, err)
 
-	assertMode(t, keyPath, 0o600)
+	assertOwnerOnly(t, keyPath)
 }
 
 func TestLoadOrGenerateCA(t *testing.T) {
@@ -175,7 +176,7 @@ func TestLoadOrGenerateCA(t *testing.T) {
 
 			assert.Equal(t, filepath.Join(dir, "ca.pem"), certPath)
 			assert.Equal(t, filepath.Join(dir, "ca-key.pem"), keyPath)
-			assertMode(t, keyPath, 0o600)
+			assertOwnerOnly(t, keyPath)
 
 			certPEM := readFile(t, certPath)
 			if kept != nil {
@@ -275,12 +276,14 @@ func writeFile(t *testing.T, path string, data []byte) {
 	require.NoError(t, os.WriteFile(path, data, 0o600))
 }
 
-func assertMode(t *testing.T, path string, want os.FileMode) {
+// assertOwnerOnly checks that the file at path has mode 0o600, so only
+// its owner can read it.
+func assertOwnerOnly(t *testing.T, path string) {
 	t.Helper()
 
 	info, err := os.Stat(path)
 	require.NoError(t, err)
-	assert.Equal(t, want, info.Mode().Perm())
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm(), path)
 }
 
 func TestGenerateLeafCert(t *testing.T) {
@@ -333,6 +336,8 @@ func TestGenerateLeafCert(t *testing.T) {
 			require.NotNil(t, keyBlock)
 			assert.Equal(t, "EC PRIVATE KEY", keyBlock.Type)
 
+			assertOwnerOnly(t, filepath.Join(localCertsDir, tt.domain, "key.pem"))
+
 			// Verify cert is signed by CA.
 			caCertPEM, err := os.ReadFile(filepath.Join(caDir, "ca.pem"))
 			require.NoError(t, err)
@@ -353,6 +358,59 @@ func TestGenerateLeafCert(t *testing.T) {
 	}
 
 	_ = certsDir
+}
+
+// TestGenerateLeafReplacesKeyFile checks a call that finds the key
+// file of an earlier call, which every user can read. Terrarium v0.7.0
+// wrote the leaf keys with that mode. A process that opened the old
+// file must not read the new key from it.
+func TestGenerateLeafReplacesKeyFile(t *testing.T) {
+	t.Parallel()
+
+	caDir := t.TempDir()
+	_, _, err := certs.GenerateCA(caDir)
+	require.NoError(t, err)
+
+	certsDir := t.TempDir()
+	domainDir := filepath.Join(certsDir, "example.com")
+	keyPath := filepath.Join(domainDir, "key.pem")
+
+	require.NoError(t, os.Mkdir(domainDir, 0o755))
+	require.NoError(t, os.WriteFile(keyPath, []byte("old key"), 0o644))
+
+	old, err := os.Open(keyPath) //nolint:gosec // test fixture path.
+	require.NoError(t, err)
+
+	t.Cleanup(func() { assert.NoError(t, old.Close()) })
+
+	require.NoError(t, certs.GenerateLeaf(caDir, certsDir, "example.com"))
+
+	assertOwnerOnly(t, keyPath)
+
+	keyBlock, _ := pem.Decode(readFile(t, keyPath))
+	require.NotNil(t, keyBlock)
+	assert.Equal(t, "EC PRIVATE KEY", keyBlock.Type)
+
+	got, err := io.ReadAll(old)
+	require.NoError(t, err)
+	assert.Equal(t, "old key", string(got))
+
+	assert.Equal(t, []string{"cert.pem", "key.pem"}, fileNames(t, domainDir))
+}
+
+// fileNames returns the sorted names of the entries of dir.
+func fileNames(t *testing.T, dir string) []string {
+	t.Helper()
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+
+	return names
 }
 
 func TestGenerateLeaves(t *testing.T) {

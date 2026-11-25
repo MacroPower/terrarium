@@ -107,6 +107,11 @@ func newRootCmd() *cobra.Command {
 // again on every start, so they do not load the bootstrap of this
 // command. They keep the CA that the command created in the CA
 // directory. See [Generate].
+//
+// The user that runs the command owns each key file that it writes,
+// and no other user can read those files. `terrarium init` and
+// `terrarium daemon` replace the leaf keys with keys that the user of
+// their Envoy owns.
 func generateCmd(usr *config.User) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "generate",

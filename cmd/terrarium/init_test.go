@@ -4,10 +4,12 @@ package main
 
 import (
 	"errors"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"testing"
 	"time"
@@ -17,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"go.jacobcolvin.com/terrarium/accesslog"
+	"go.jacobcolvin.com/terrarium/certs"
 	"go.jacobcolvin.com/terrarium/config"
 	"go.jacobcolvin.com/terrarium/dnstest"
 	"go.jacobcolvin.com/terrarium/firewall"
@@ -531,6 +534,100 @@ func TestInitEnvoyArgs(t *testing.T) {
 		"--concurrency", "2",
 		"--disable-hot-restart",
 	}, got)
+}
+
+// TestGenerateStartConfigsGivesLeafKeysToEnvoy checks the leaf key
+// that [generateStartConfigs] writes for a policy with an L7 rule on
+// port 443. Init and the daemon run Envoy as the user of
+// [firewall.UIDs], so that user must own the key, and no other user
+// can read it. See [assertLeafKeyOwner] for the case of another user
+// than the user of the test.
+func TestGenerateStartConfigsGivesLeafKeysToEnvoy(t *testing.T) {
+	t.Parallel()
+
+	if certs.FindCABundle() == "" {
+		t.Skip("no system CA bundle")
+	}
+
+	tests := map[string]struct {
+		envoy uint32
+	}{
+		"user of the test": {envoy: ownUID(t)},
+		"another user":     {envoy: ownUID(t) + 1},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := traversableTempDir(t)
+
+			usr := config.NewUser()
+			usr.ConfigPath = filepath.Join(dir, "config.yaml")
+			usr.EnvoyConfigPath = filepath.Join(dir, "envoy", "envoy.yaml")
+			usr.CADir = filepath.Join(dir, "ca")
+			usr.CertsDir = filepath.Join(dir, "certs")
+
+			require.NoError(t, os.WriteFile(usr.ConfigPath, []byte(mitmPolicy), 0o600))
+
+			_, err := generateStartConfigs(t.Context(), usr, firewall.UIDs{Envoy: tt.envoy})
+			assertLeafKeyOwner(t, usr.CertsDir, tt.envoy, err, require.NoError)
+		})
+	}
+}
+
+// ownUID returns the ID of the user of the test process.
+func ownUID(t *testing.T) uint32 {
+	t.Helper()
+
+	uid, err := parseUID(strconv.Itoa(os.Geteuid()))
+	require.NoError(t, err)
+
+	return uid
+}
+
+// assertLeafKeyOwner checks the leaf key of [mitmDomain] in certsDir
+// after a call that generated the leaves for an Envoy with the user ID
+// uid. The argument genErr is the error of that call.
+//
+// Only a process with the capability CAP_CHOWN can give a file to
+// another user. When the call failed at the change of the owner, the
+// test process lacks the capability, so the check requires that uid
+// is another user and that the call did not leave a key file. In
+// every other case, checkErr checks genErr, and the check requires
+// that the user uid owns the key file and that only the owner can
+// read it.
+func assertLeafKeyOwner(
+	t *testing.T,
+	certsDir string,
+	uid uint32,
+	genErr error,
+	checkErr require.ErrorAssertionFunc,
+) {
+	t.Helper()
+
+	keyPath := filepath.Join(certsDir, mitmDomain, "key.pem")
+
+	// The kernel returns EINVAL in a user namespace that does not map
+	// the user.
+	if errors.Is(genErr, syscall.EPERM) || errors.Is(genErr, syscall.EINVAL) {
+		require.NotEqual(t, ownUID(t), uid, "the call must give the key to its own user: %v", genErr)
+
+		_, err := os.Stat(keyPath)
+		require.ErrorIs(t, err, fs.ErrNotExist)
+
+		return
+	}
+
+	checkErr(t, genErr)
+
+	info, err := os.Stat(keyPath)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	require.True(t, ok)
+	assert.Equal(t, uid, stat.Uid)
 }
 
 // traversableTempDir returns a new directory for the test, as

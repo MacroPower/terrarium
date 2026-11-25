@@ -18,6 +18,7 @@ import (
 	"github.com/google/nftables"
 	"github.com/vishvananda/netlink"
 
+	"go.jacobcolvin.com/terrarium/certs"
 	"go.jacobcolvin.com/terrarium/config"
 	"go.jacobcolvin.com/terrarium/dnsproxy"
 	"go.jacobcolvin.com/terrarium/eventstore"
@@ -364,7 +365,8 @@ func runReloadPhases(
 // It does write files. [Generate] replaces the Envoy bootstrap, the
 // roots file of the bootstrap, and the leaf certificates in
 // usr.CertsDir. The running Envoy keeps the bootstrap, the roots, and
-// the certificates that it loaded at its start.
+// the certificates that it loaded at its start. The user uids.Envoy
+// owns each new leaf key, as [generateStartConfigs] describes.
 //
 // [Generate] keeps the CA in usr.CADir, so the new leaves have the
 // issuer of the leaves that the running Envoy serves. Clients that
@@ -374,7 +376,7 @@ func runReloadPhases(
 func prepareReload(
 	ctx context.Context, usr *config.User, uids firewall.UIDs, bound boundStats,
 ) (*reloadInputs, error) {
-	cfg, err := Generate(ctx, usr, uids.VMMode)
+	cfg, err := Generate(ctx, usr, uids.VMMode, certs.WithKeyOwner(int(uids.Envoy)))
 	if err != nil {
 		return nil, fmt.Errorf("generating configs: %w", err)
 	}

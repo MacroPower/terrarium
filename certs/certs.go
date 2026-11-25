@@ -198,9 +198,49 @@ func checkCAValidity(cert *x509.Certificate, now time.Time) error {
 	return nil
 }
 
+// LeafOption configures the leaves that [GenerateLeaf] and
+// [GenerateLeaves] write.
+//
+// The following options are available:
+//
+//   - [WithKeyOwner]
+type LeafOption func(*leafOptions)
+
+// leafOptions holds the values that the [LeafOption] funcs set.
+type leafOptions struct {
+	keyOwner int
+}
+
+// WithKeyOwner makes the user with the ID uid the owner of each leaf
+// key file. Without this option, the user of the calling process owns
+// the key files. A [LeafOption].
+//
+// Only the owner of a key file can read it. So pass the user of Envoy
+// when Envoy runs as another user than the calling process. The calling
+// process then needs the right to change the owner of a file, which is
+// the capability CAP_CHOWN on Linux. Without that right, the call that
+// writes the leaf returns an error before it creates or replaces the
+// key file.
+func WithKeyOwner(uid int) LeafOption {
+	return func(o *leafOptions) {
+		o.keyOwner = uid
+	}
+}
+
 // GenerateLeaf creates a leaf certificate for domain signed by the CA
 // in caDir, writing cert.pem and key.pem to certsDir/<domain>/.
-func GenerateLeaf(caDir, certsDir, domain string) error {
+//
+// The key file has mode 0o600, so only its owner can read it. See
+// [WithKeyOwner] for the owner. GenerateLeaf replaces an existing
+// key.pem with a new file. A process that opened the old file therefore
+// cannot read the new key through it, whatever the mode of the old
+// file was.
+func GenerateLeaf(caDir, certsDir, domain string, opts ...LeafOption) error {
+	o := leafOptions{keyOwner: keepOwner}
+	for _, opt := range opts {
+		opt(&o)
+	}
+
 	caCert, caKey, err := loadCA(filepath.Join(caDir, caCertFile), filepath.Join(caDir, caKeyFile))
 	if err != nil {
 		return err
@@ -252,9 +292,10 @@ func GenerateLeaf(caDir, certsDir, domain string) error {
 		return fmt.Errorf("marshaling leaf key: %w", err)
 	}
 
-	// 0o644: in container mode, Envoy runs as its own UID and reads
-	// the leaf key to terminate TLS.
-	err = writePEM(filepath.Join(domainDir, "key.pem"), "EC PRIVATE KEY", keyDER, 0o644)
+	// Only Envoy reads the leaf key, to terminate TLS.
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+
+	err = replaceFile(filepath.Join(domainDir, "key.pem"), keyPEM, 0o600, o.keyOwner, osFileOps)
 	if err != nil {
 		return fmt.Errorf("writing leaf key: %w", err)
 	}
@@ -264,8 +305,10 @@ func GenerateLeaf(caDir, certsDir, domain string) error {
 
 // GenerateLeaves generates a leaf certificate, signed by the CA in
 // caDir, for each restricted rule (those with path or method
-// constraints). It skips unrestricted domains.
-func GenerateLeaves(rules []config.ResolvedRule, caDir, certsDir string) error {
+// constraints). It skips unrestricted domains. It passes opts to
+// [GenerateLeaf], which describes the mode and the owner of each key
+// file.
+func GenerateLeaves(rules []config.ResolvedRule, caDir, certsDir string, opts ...LeafOption) error {
 	for _, r := range rules {
 		if !r.IsRestricted() {
 			continue
@@ -276,7 +319,7 @@ func GenerateLeaves(rules []config.ResolvedRule, caDir, certsDir string) error {
 		// wildcard SAN form (RFC 6125); there is no "**." SAN.
 		domain := wildcardServerName(r.Domain)
 
-		err := GenerateLeaf(caDir, certsDir, domain)
+		err := GenerateLeaf(caDir, certsDir, domain, opts...)
 		if err != nil {
 			return fmt.Errorf("generating cert for %s: %w", r.Domain, err)
 		}

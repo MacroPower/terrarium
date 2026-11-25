@@ -483,7 +483,9 @@ func TestReloadInfrastructureKeepsCA(t *testing.T) {
 		boundStats:   boundStats{enabled: true, nflogGroup: 5000},
 	}
 
-	err = reloadInfrastructure(t.Context(), usr, firewall.UIDs{VMMode: true}, inf)
+	// The reload gives the leaf key to the user of Envoy. The user of
+	// the test can be the owner without a capability.
+	err = reloadInfrastructure(t.Context(), usr, firewall.UIDs{VMMode: true, Envoy: ownUID(t)}, inf)
 	require.ErrorIs(t, err, ErrReloadRejected)
 	require.ErrorIs(t, err, ErrReloadNFLogGroupChanged)
 
@@ -498,6 +500,67 @@ func TestReloadInfrastructureKeepsCA(t *testing.T) {
 	// The reload generated the leaf, and the CA of the images must
 	// have signed it.
 	requireLeafOfCA(t, caCert, usr.CertsDir)
+}
+
+// TestReloadInfrastructureGivesLeafKeysToEnvoy checks the leaf key
+// that a reload writes for a policy with an L7 rule on port 443. The
+// daemon runs Envoy as the user of [firewall.UIDs], so that user must
+// own the key, and no other user can read it. See [assertLeafKeyOwner]
+// for the case of another user than the user of the test.
+//
+// The reload changes a startup-only stats field, as the reload of
+// [TestReloadInfrastructureKeepsCA] does.
+func TestReloadInfrastructureGivesLeafKeysToEnvoy(t *testing.T) {
+	t.Parallel()
+
+	if certs.FindCABundle() == "" {
+		t.Skip("no system CA bundle")
+	}
+
+	tests := map[string]struct {
+		envoy uint32
+	}{
+		"user of the test": {envoy: ownUID(t)},
+		"another user":     {envoy: ownUID(t) + 1},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+
+			usr := config.NewUser()
+			usr.ConfigPath = filepath.Join(dir, "config.yaml")
+			usr.EnvoyConfigPath = filepath.Join(dir, "envoy", "envoy.yaml")
+			usr.CADir = filepath.Join(dir, "ca")
+			usr.CertsDir = filepath.Join(dir, "certs")
+
+			content := mitmPolicy +
+				"stats:\n" +
+				"  enabled: true\n" +
+				"  firewall:\n" +
+				"    nflogGroup: 5001\n"
+			require.NoError(t, os.WriteFile(usr.ConfigPath, []byte(content), 0o644))
+
+			// The reload must stop before it reaches these parts. They
+			// do not run, so a reload that stops them fails the test.
+			inf := &infra{
+				envoyProc:    &envoyProcess{},
+				dnsProxy:     &dnsproxy.Proxy{},
+				drainTimeout: 30 * time.Second,
+				boundStats:   boundStats{enabled: true, nflogGroup: 5000},
+			}
+
+			err := reloadInfrastructure(t.Context(), usr, firewall.UIDs{VMMode: true, Envoy: tt.envoy}, inf)
+			require.ErrorIs(t, err, ErrReloadRejected)
+
+			assertLeafKeyOwner(t, usr.CertsDir, tt.envoy, err,
+				func(t require.TestingT, err error, msgAndArgs ...any) {
+					require.ErrorIs(t, err, ErrReloadNFLogGroupChanged, msgAndArgs...)
+				})
+		})
+	}
 }
 
 // TestReloadPolicySnapshots runs reloads against a store that holds

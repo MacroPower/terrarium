@@ -6,6 +6,8 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"io"
+	"io/fs"
 	"log"
 	"log/slog"
 	"os"
@@ -353,6 +355,104 @@ func TestGenerateKeepsCA(t *testing.T) {
 	assert.NotEqual(t, string(firstLeaf), string(secondLeaf), "the second call must create a new leaf")
 }
 
+// TestGenerateCommandKeyModes runs `terrarium generate` for a policy
+// with L7 rules on port 443 and checks each file with a private key
+// that the command writes. Only the owner of such a file can read it.
+//
+//nolint:paralleltest // The root command replaces the default logger.
+func TestGenerateCommandKeyModes(t *testing.T) {
+	if certs.FindCABundle() == "" {
+		t.Skip("no system CA bundle")
+	}
+
+	// The root command replaces the default logger before it runs a
+	// command.
+	logger := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(logger) })
+
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yaml")
+
+	policy := mitmPolicy +
+		"  - toFQDNs:\n" +
+		"      - matchPattern: \"*.example.org\"\n" +
+		"    toPorts:\n" +
+		"      - ports:\n" +
+		"          - port: \"443\"\n" +
+		"        rules:\n" +
+		"          http:\n" +
+		"            - method: GET\n"
+	require.NoError(t, os.WriteFile(configPath, []byte(policy), 0o600))
+
+	root := newRootCmd()
+	root.SetArgs([]string{
+		"--config", configPath,
+		"generate",
+		"--ca-dir", filepath.Join(dir, "ca"),
+		"--certs-dir", filepath.Join(dir, "certs"),
+		"--envoy-config", filepath.Join(dir, "envoy.yaml"),
+	})
+	root.SetOut(io.Discard)
+	root.SetErr(io.Discard)
+
+	require.NoError(t, root.ExecuteContext(t.Context()))
+
+	modes := privateKeyModes(t, dir)
+	assert.Equal(t, map[string]os.FileMode{
+		filepath.Join("ca", "ca-key.pem"):                  0o600,
+		filepath.Join("certs", mitmDomain, "key.pem"):      0o600,
+		filepath.Join("certs", "*.example.org", "key.pem"): 0o600,
+	}, modes)
+}
+
+// privateKeyModes returns the permission bits of each file under dir
+// that holds the PEM block of a private key. The keys of the result
+// are the paths of the files relative to dir.
+func privateKeyModes(t *testing.T, dir string) map[string]os.FileMode {
+	t.Helper()
+
+	modes := map[string]os.FileMode{}
+
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return err
+		}
+
+		rest, err := os.ReadFile(path) //nolint:gosec // test path.
+		if err != nil {
+			return err
+		}
+
+		for {
+			var block *pem.Block
+
+			block, rest = pem.Decode(rest)
+			if block == nil {
+				return nil
+			}
+
+			if !strings.HasSuffix(block.Type, "PRIVATE KEY") {
+				continue
+			}
+
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+
+			rel, err := filepath.Rel(dir, path)
+			if err != nil {
+				return err
+			}
+
+			modes[rel] = info.Mode().Perm()
+		}
+	})
+	require.NoError(t, err)
+
+	return modes
+}
+
 // httpL7Policy is a policy with one L7 rule on port 80. [Generate]
 // does not create a MITM leaf from it, but the bootstrap still holds
 // the cluster that verifies upstream servers.
@@ -387,8 +487,7 @@ func trustedCAFilenames(t *testing.T, path string) []string {
 // TestGenerateUpstreamRoots checks the roots that verify upstream
 // servers in the bootstrap of [Generate]. Container mode and VM mode
 // install the CA certificate in the system CA bundle after each
-// [Generate]. The workload of container mode can read the leaf keys.
-// Roots that hold the CA therefore let a holder of a leaf key
+// [Generate]. Roots that hold the CA let a holder of a leaf key
 // impersonate a server to Envoy.
 //
 // TestGenerateUpstreamRoots uses t.Setenv, which does not allow a

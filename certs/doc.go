@@ -11,8 +11,14 @@
 // every mode. [LoadOrGenerateCA] reuses a stored CA, because clients
 // keep the CA in their trust stores. Such clients include the tools on
 // the host of a proxy and the container images that hold the CA of a
-// daemon. [GenerateLeaves] creates new leaves on every call. Only the
-// owner can read the CA key file.
+// daemon. [GenerateLeaves] creates new leaves on every call.
+//
+// Only the owner of a key file can read it. The user of the calling
+// process owns the CA key file, because only terrarium signs leaves.
+// Envoy reads the leaf keys to terminate TLS. Container mode and VM
+// mode run Envoy as a user of its own. So they make that user the owner
+// of the leaf key files with [WithKeyOwner]. The workload of container
+// mode runs as a third user and cannot read a key.
 //
 // To make the CA trusted inside the container, [InstallToBundle] finds
 // the system CA bundle through SSL_CERT_FILE, NIX_SSL_CERT_FILE, and
