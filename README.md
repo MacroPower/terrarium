@@ -1077,9 +1077,12 @@ Envoy does not apply the HTTP rules of a CIDR rule in these cases:
   or a `toFQDNs` rule with `matchPattern: "*"` that lists port 80 for TCP
   without HTTP rules. A rule that lists port 80 only for UDP does not allow a
   request.
-- Another `toPorts` entry of the same rule lists port 80 without HTTP rules and
-  without `serverNames`. That entry allows every connection to port 80 of the
-  CIDRs, as in Cilium. The CIDR catch-all listener then forwards that TCP.
+- Another `toPorts` entry of the same rule lists port 80 for TCP, for ANY, or
+  without a protocol, and has no HTTP rules and no `serverNames`. That entry
+  allows every connection to port 80 of the CIDRs, as in Cilium. The CIDR
+  catch-all listener then forwards that TCP. An entry that lists port 80 only
+  for UDP allows UDP to port 80 of the CIDRs. The HTTP rules then still apply
+  to the TCP of port 80.
 
 When no CIDR rule applies HTTP rules on port 80, the bootstrap does not hold the
 CIDR HTTP listener, and the NAT chain does not hold the rule for it.

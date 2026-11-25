@@ -589,6 +589,12 @@ func addDenyPortRules(
 // serverNames, so a chain does not accept the traffic of those ports.
 // See [config.Config.ResolveCIDRRules]. The per-port REDIRECT rules of
 // the NAT chain send that TCP to Envoy, which checks the server name.
+//
+// A chain does not accept the TCP of a port in the L7Ports of its
+// rule. The REDIRECT rules of the NAT chain send that TCP to Envoy,
+// which applies the HTTP rules. HTTP rules apply only to TCP, so the
+// chain accepts the UDP of such a port when Ports holds the port for
+// UDP.
 func addCIDRChains(
 	conn Conn, table *nftables.Table, parentChain *nftables.Chain,
 	cidrs []config.ResolvedCIDR, uids UIDs, emitter logEmitter,
@@ -636,8 +642,8 @@ func addCIDRChains(
 		}
 
 		// CIDR ACCEPTs scoped to this rule. CIDR rules with L7
-		// ports skip ACCEPT for those ports, because a REDIRECT to
-		// Envoy handles them for HTTP filtering.
+		// ports skip ACCEPT for the TCP of those ports, because a
+		// REDIRECT to Envoy handles it for HTTP filtering.
 		for _, rule := range group {
 			_, cidrNet, err := net.ParseCIDR(rule.CIDR)
 			if err != nil {
@@ -651,8 +657,10 @@ func addCIDRChains(
 				)
 			} else {
 				for _, pp := range rule.Ports {
-					// L7 ports are handled by Envoy; skip ACCEPT.
-					if rule.L7Ports[pp.Port] {
+					// Envoy handles the TCP of an L7 port, so
+					// skip its ACCEPT. Every other protocol of
+					// the port keeps its ACCEPT.
+					if rule.L7Ports[pp.Port] && pp.Protocol == config.ProtoTCP {
 						continue
 					}
 

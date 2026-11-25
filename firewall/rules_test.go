@@ -3627,6 +3627,54 @@ func TestApplyRules_CIDR_FilterProtocols(t *testing.T) {
 				"accept UDP " + cidr + " 80",
 			}},
 		},
+		// The HTTP rules of an entry apply only to TCP. Envoy applies
+		// them, so the chain does not accept the TCP of the port.
+		// An entry without HTTP rules that lists the same port for
+		// UDP still allows UDP to the port.
+		"entry with HTTP rules beside an entry for UDP on the same port": {
+			egress: []config.EgressRule{toCIDR(
+				http(config.Port{Port: "80", Protocol: "TCP"}),
+				ports(config.Port{Port: "80", Protocol: "UDP"}),
+			)},
+			want: map[string][]string{"cidr_0": {"accept UDP " + cidr + " 80"}},
+		},
+		"entry with HTTP rules after an entry for UDP on the same port": {
+			egress: []config.EgressRule{toCIDR(
+				ports(config.Port{Port: "80", Protocol: "UDP"}),
+				http(config.Port{Port: "80"}),
+			)},
+			want: map[string][]string{"cidr_0": {"accept UDP " + cidr + " 80"}},
+		},
+		"entry with HTTP rules beside an entry for UDP on the same port to an IPv6 CIDR": {
+			egress: []config.EgressRule{{
+				ToCIDR: []string{"2001:db8::/32"},
+				ToPorts: []config.PortRule{
+					http(config.Port{Port: "80", Protocol: "TCP"}),
+					ports(config.Port{Port: "80", Protocol: "UDP"}),
+				},
+			}},
+			want: map[string][]string{"cidr_0": {"accept UDP 2001:db8::/32 80"}},
+		},
+		"entry with HTTP rules beside an entry for UDP on the same port and for TCP on another": {
+			egress: []config.EgressRule{toCIDR(
+				http(config.Port{Port: "80", Protocol: "TCP"}),
+				ports(
+					config.Port{Port: "80", Protocol: "UDP"},
+					config.Port{Port: "22", Protocol: "TCP"},
+				),
+			)},
+			want: map[string][]string{"cidr_0": {
+				"accept TCP " + cidr + " 22",
+				"accept UDP " + cidr + " 80",
+			}},
+		},
+		"entry with HTTP rules beside an entry for a UDP port range from the same port": {
+			egress: []config.EgressRule{toCIDR(
+				http(config.Port{Port: "80", Protocol: "TCP"}),
+				ports(config.Port{Port: "80", EndPort: 90, Protocol: "UDP"}),
+			)},
+			want: map[string][]string{"cidr_0": {"accept UDP " + cidr + " 80-90"}},
+		},
 		"each rule keeps its own protocols": {
 			egress: []config.EgressRule{
 				toCIDR(ports(config.Port{Port: "0", Protocol: "TCP"})),
