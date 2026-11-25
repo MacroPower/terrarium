@@ -46,6 +46,14 @@ const testDevptsModes = "mode=620,ptmxmode=666,max=8"
 // that state into a test failure.
 const readTimeout = 5 * time.Second
 
+// chrootParent is the mount point of the tmpfs mount that holds
+// [chrootDir].
+const chrootParent = "/outer"
+
+// chrootDir is the directory that [mountChroot] builds, and the root
+// directory of a caller of the jail that runs in a chroot.
+const chrootDir = chrootParent + "/chroot"
+
 // errNoInput indicates that a terminal did not hold a line after
 // [readTimeout].
 var errNoInput = errors.New("terminal does not hold input")
@@ -91,7 +99,8 @@ func isolateInTestRoot(t *testing.T, root string) {
 	require.Regexp(t, `^uid=\d+,gid=\d+,`+testDevptsModes+`$`, shown)
 
 	// The working directory is still the directory of the package,
-	// which is outside the root directory after the chroot.
+	// which is on the old root directory and so outside the root
+	// directory.
 	require.ErrorIs(t, jail.CheckWorkingDir("/proc"), jail.ErrInheritedDirectory)
 
 	// The workload can inherit a working directory on the root of a
@@ -431,6 +440,130 @@ func isolateInTestRoot(t *testing.T, root string) {
 		assert.Equal(t, caller, devptsMounts(t))
 	})
 
+	t.Run("lists the mounts below a mount in pages", func(t *testing.T) {
+		root := rootMountID(t)
+
+		want, err := jail.ListMounts(root, 1024)
+		require.NoError(t, err)
+
+		// The mounts file lists the mount of the root directory and
+		// each mount below it.
+		data, err := os.ReadFile("/proc/thread-self/mountinfo")
+		require.NoError(t, err)
+		require.Len(t, want, strings.Count(string(data), "\n")-1)
+		require.Greater(t, len(want), 4)
+
+		for _, page := range []int{1, 2, len(want) - 1, len(want), len(want) + 1} {
+			got, err := jail.ListMounts(root, page)
+			require.NoError(t, err, page)
+			assert.Equal(t, want, got, page)
+		}
+	})
+
+	t.Run("refuses a devpts mount outside the root directory", func(t *testing.T) {
+		// The devpts mounts of the caller are outside the chroot, so
+		// they do not have a path that the jail can mount on.
+		mountChroot(t)
+
+		var got error
+
+		onNewThread(func() {
+			got = enterChroot()
+			if got == nil {
+				got = jail.IsolateTerminals("/proc")
+			}
+		})
+
+		unmountChroot(t)
+
+		require.ErrorIs(t, got, jail.ErrDevptsOutsideRoot)
+		assert.Equal(t, caller, devptsMounts(t))
+	})
+
+	t.Run("covers the devpts mounts of a chroot that holds every devpts instance", func(t *testing.T) {
+		mountChroot(t)
+
+		var (
+			got devptsState
+			err error
+		)
+
+		// The thread unmounts each devpts instance outside the chroot
+		// in a mount namespace of its own. That namespace keeps the
+		// mount of one devpts node on /dev/console and the mounts of
+		// the other file systems outside the chroot.
+		onNewThread(func() {
+			err = unmountDevptsInstances()
+			if err == nil {
+				err = enterChroot()
+			}
+
+			if err == nil {
+				err = jail.IsolateTerminals("/proc")
+			}
+
+			if err == nil {
+				got, err = readDevptsState()
+			}
+		})
+
+		unmountChroot(t)
+
+		require.NoError(t, err)
+		assert.Equal(t, []string{"/dev/pts", "/dev/pts"}, got.points,
+			"the workload must get one more devpts mount, on the mount of the chroot")
+		assert.Equal(t, caller, devptsMounts(t))
+	})
+
+	t.Run("refuses a mount outside the root directory that receives mounts", func(t *testing.T) {
+		tests := map[string]struct {
+			// The propagation type that the mount of [chrootParent]
+			// gets in the mount namespace of the caller.
+			propagation uintptr
+		}{
+			"peer":  {propagation: unix.MS_SHARED},
+			"slave": {propagation: unix.MS_SLAVE},
+		}
+
+		for name, tc := range tests {
+			t.Run(name, func(t *testing.T) {
+				mountChroot(t)
+
+				var got error
+
+				// The chroot holds every devpts instance of the
+				// namespace of the caller. But the mount of
+				// chrootParent outside the chroot receives the mounts
+				// of the namespace that the thread leaves.
+				onNewThread(func() {
+					got = unmountDevptsInstances()
+					if got != nil {
+						return
+					}
+
+					ns, err := shareChrootParent(tc.propagation)
+					if err != nil {
+						got = err
+
+						return
+					}
+
+					got = enterChroot()
+					if got == nil {
+						got = jail.IsolateTerminals("/proc")
+					}
+
+					got = errors.Join(got, unix.Close(ns))
+				})
+
+				unmountChroot(t)
+
+				require.ErrorIs(t, got, jail.ErrSharedOutsideRoot)
+				assert.Equal(t, caller, devptsMounts(t))
+			})
+		}
+	})
+
 	t.Run("hides the terminals of the caller", func(t *testing.T) {
 		var got isolated
 
@@ -500,6 +633,15 @@ func runInNamespaces(t *testing.T, pattern string) {
 // root. The root directory holds one devpts instance on /dev/pts and
 // the proc file system on /proc. It shares its mounts with a peer
 // group, as the root directory of a host that runs systemd does.
+//
+// EnterTestRoot changes the root directory with pivot_root(2) and
+// detaches the old root directory, as a container runtime does. So the
+// mount namespace does not hold the devpts mounts of the host, which
+// [jail.IsolateTerminals] refuses outside the root directory. The
+// working directory stays on the old root directory.
+//
+// EnterTestRoot skips the test on a host that does not have
+// listmount(2) or does not allow the call.
 func enterTestRoot(t *testing.T, root string) {
 	t.Helper()
 
@@ -521,8 +663,170 @@ func enterTestRoot(t *testing.T, root string) {
 	require.NoError(t, unix.Mount("devpts", filepath.Join(root, "dev", "pts"), "devpts",
 		unix.MS_NOSUID|unix.MS_NOEXEC, testDevptsOptions))
 	require.NoError(t, unix.Mount("/proc", filepath.Join(root, "proc"), "", unix.MS_BIND|unix.MS_REC, ""))
-	require.NoError(t, unix.Mount("", root, "", unix.MS_REC|unix.MS_SHARED, ""))
-	require.NoError(t, unix.Chroot(root))
+
+	cwd, err := unix.Open(".", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	require.NoError(t, err)
+
+	// The kernel puts the old root directory on the new one, and the
+	// unmount of "." detaches the old root directory. pivot_root(2)
+	// describes the calls.
+	require.NoError(t, unix.Chdir(root))
+	require.NoError(t, unix.PivotRoot(".", "."))
+	require.NoError(t, unix.Unmount(".", unix.MNT_DETACH))
+	require.NoError(t, unix.Fchdir(cwd))
+	require.NoError(t, unix.Close(cwd))
+
+	// The kernel refuses pivot_root(2) on a shared mount.
+	require.NoError(t, unix.Mount("", "/", "", unix.MS_REC|unix.MS_SHARED, ""))
+
+	_, err = jail.ListMounts(rootMountID(t), 1)
+	if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) {
+		t.Skipf("the host does not allow listmount(2): %v", err)
+	}
+
+	require.NoError(t, err)
+}
+
+// rootMountID returns the unique mount ID of the mount of the root
+// directory. It skips the test on a kernel that does not report unique
+// mount IDs, which Linux 6.8 and later report.
+func rootMountID(t *testing.T) uint64 {
+	t.Helper()
+
+	var stx unix.Statx_t
+
+	require.NoError(t, unix.Statx(unix.AT_FDCWD, "/", unix.AT_SYMLINK_NOFOLLOW, unix.STATX_MNT_ID_UNIQUE, &stx))
+
+	if stx.Mask&unix.STATX_MNT_ID_UNIQUE == 0 {
+		t.Skip("the kernel does not report unique mount IDs")
+	}
+
+	return stx.Mnt_id
+}
+
+// mountChroot builds the root directory of a chroot at [chrootDir]. The
+// directory is the root of a tmpfs mount. It holds a devpts instance
+// of its own on /dev/pts and the proc file system on /proc.
+//
+// The mount of the chroot is on a tmpfs mount at [chrootParent]. The
+// mount of the root directory of the test holds the devpts mounts of
+// the test. So that mount is not the parent of the mount of the
+// chroot.
+func mountChroot(t *testing.T) {
+	t.Helper()
+
+	require.NoError(t, os.Mkdir(chrootParent, 0o755))
+	require.NoError(t, unix.Mount("tmpfs", chrootParent, "tmpfs", 0, "mode=755"))
+	require.NoError(t, os.Mkdir(chrootDir, 0o755))
+	require.NoError(t, unix.Mount("tmpfs", chrootDir, "tmpfs", 0, "mode=755"))
+	require.NoError(t, os.MkdirAll(filepath.Join(chrootDir, "dev", "pts"), 0o755))
+	require.NoError(t, os.Mkdir(filepath.Join(chrootDir, "proc"), 0o755))
+	require.NoError(t, unix.Mount("devpts", filepath.Join(chrootDir, "dev", "pts"), "devpts",
+		unix.MS_NOSUID|unix.MS_NOEXEC, testDevptsOptions))
+	require.NoError(t, unix.Mount("/proc", filepath.Join(chrootDir, "proc"), "", unix.MS_BIND|unix.MS_REC, ""))
+}
+
+// unmountChroot removes the mounts and the directory of [mountChroot].
+func unmountChroot(t *testing.T) {
+	t.Helper()
+
+	// The mount on /proc holds the mounts of the proc file system of
+	// the host, and only a detach unmounts all of them.
+	require.NoError(t, unix.Unmount(filepath.Join(chrootDir, "proc"), unix.MNT_DETACH))
+	require.NoError(t, unix.Unmount(filepath.Join(chrootDir, "dev", "pts"), 0))
+	require.NoError(t, unix.Unmount(chrootDir, 0))
+	require.NoError(t, unix.Unmount(chrootParent, 0))
+	require.NoError(t, os.Remove(chrootParent))
+}
+
+// enterChroot makes [chrootDir] the root directory and the working
+// directory of the calling thread only. The other threads of the
+// process keep their root directory.
+func enterChroot() error {
+	err := unix.Unshare(unix.CLONE_FS)
+	if err != nil {
+		return fmt.Errorf("unsharing the root directory: %w", err)
+	}
+
+	err = unix.Chroot(chrootDir)
+	if err != nil {
+		return fmt.Errorf("changing the root directory: %w", err)
+	}
+
+	err = unix.Chdir("/")
+	if err != nil {
+		return fmt.Errorf("changing the working directory: %w", err)
+	}
+
+	return nil
+}
+
+// unmountDevptsInstances moves the calling thread into a new mount
+// namespace and unmounts each devpts instance that
+// [isolateInTestRoot] mounted under the root directory. It leaves the
+// instance of [mountChroot].
+func unmountDevptsInstances() error {
+	err := unix.Unshare(unix.CLONE_NEWNS)
+	if err != nil {
+		return fmt.Errorf("creating a mount namespace: %w", err)
+	}
+
+	// The unmounts must not propagate to the mount namespace of the
+	// test.
+	err = unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, "")
+	if err != nil {
+		return fmt.Errorf("making the mounts private: %w", err)
+	}
+
+	// The tmpfs mount on /hidden covers two of the instances. The
+	// terminals of the test keep the instance on /dev/pts busy, so
+	// only a detach unmounts it.
+	for _, point := range []string{"/hidden", "/hidden/pts", "/hidden/gone", "/dev/pts"} {
+		err = unix.Unmount(point, unix.MNT_DETACH)
+		if err != nil {
+			return fmt.Errorf("unmounting %s: %w", point, err)
+		}
+	}
+
+	return nil
+}
+
+// shareChrootParent makes the mount of [chrootParent] shared, and it
+// moves the calling thread into a new mount namespace. In that
+// namespace, the mount of chrootParent is a peer of the mount in the
+// namespace that the thread leaves. With propagation [unix.MS_SLAVE],
+// the mount is a slave of that mount instead.
+//
+// ShareChrootParent returns a descriptor of the namespace that the
+// thread leaves, which keeps that namespace and its mounts. When the
+// last mount of a peer group goes away, the kernel makes each slave of
+// the group private.
+func shareChrootParent(propagation uintptr) (int, error) {
+	err := unix.Mount("", chrootParent, "", unix.MS_SHARED, "")
+	if err != nil {
+		return -1, fmt.Errorf("sharing %s: %w", chrootParent, err)
+	}
+
+	ns, err := unix.Open("/proc/thread-self/ns/mnt", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, fmt.Errorf("opening the mount namespace: %w", err)
+	}
+
+	err = unix.Unshare(unix.CLONE_NEWNS)
+	if err == nil {
+		err = unix.Mount("", chrootParent, "", propagation, "")
+	}
+
+	if err != nil {
+		closeErr := unix.Close(ns)
+		if closeErr != nil {
+			return -1, fmt.Errorf("closing the mount namespace: %w", closeErr)
+		}
+
+		return -1, fmt.Errorf("moving %s into a new mount namespace: %w", chrootParent, err)
+	}
+
+	return ns, nil
 }
 
 // mountOtherDevpts adds the devpts mounts that [jail.CoverDevpts] must
@@ -1033,6 +1337,15 @@ func readDevptsState() (devptsState, error) {
 	slices.Sort(state.points)
 
 	return state, nil
+}
+
+// TestStatmountLayout verifies that the result of statmount(2) holds
+// its strings where the kernel writes them, which is after the 512
+// bytes of struct statmount.
+func TestStatmountLayout(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, 512, int(jail.StatmountStringsOffset))
 }
 
 func TestCheckDevptsIDs(t *testing.T) {

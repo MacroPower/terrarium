@@ -696,6 +696,8 @@ func TestSentinelErrorsDistinct(t *testing.T) {
 		jail.ErrProfileNotLoaded,
 		jail.ErrNoCommand,
 		jail.ErrInheritedDirectory,
+		jail.ErrDevptsOutsideRoot,
+		jail.ErrSharedOutsideRoot,
 	}
 
 	for i, a := range sentinels {

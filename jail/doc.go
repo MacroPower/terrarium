@@ -73,11 +73,17 @@
 //     the workload, so ttyname(3) fails for it.
 //   - The workload does not see a mount or an unmount that another
 //     mount namespace performs after Exec.
-//   - Exec covers only the devpts mounts under the root directory of
-//     the caller. When the caller runs in a chroot, a devpts mount
-//     outside the chroot stays uncovered. The profile grants
-//     CAP_SYS_CHROOT, so a root workload can leave the chroot and open
-//     the pseudoterminals there.
+//   - Exec returns [ErrDevptsOutsideRoot] when the mount namespace of
+//     the caller holds a mount of a whole devpts instance outside the
+//     root directory of the caller. A caller in a chroot has such a
+//     mount, such as the /dev/pts of the host. The mount does not have
+//     a path from the root directory, so Exec cannot mount an instance
+//     on it. The profile grants CAP_SYS_CHROOT, so a root workload can
+//     leave a chroot and open the pseudoterminals of that mount.
+//   - Exec returns [ErrSharedOutsideRoot] when a mount outside the root
+//     directory of the caller is shared or a slave. Such a mount
+//     receives the mounts of another mount namespace, so a devpts
+//     instance can appear outside the root directory after Exec.
 //   - Exec covers the devpts mounts of a whole instance and of its
 //     multiplexer node only. A mount of one pseudoterminal keeps its
 //     path, such as the pseudoterminal that a container runtime binds

@@ -2121,6 +2121,10 @@ Workloads also cannot open the pseudoterminal of another session, because
 - The `terrarium.workload` profile, loaded into the kernel.
 - A caller that is root or holds `CAP_SYS_ADMIN`, because `terrarium jail`
   creates a mount namespace.
+- A root directory that holds each mount of a whole devpts instance in the
+  mount namespace of the caller, with only private mounts outside it. Chroots
+  on a host do not meet this requirement, and [Terminals](#terminals) gives the
+  reason.
 - `lockdown=integrity` on the kernel command line, because lockdown backstops
   the `/dev/mem` and module-load denies.
 
@@ -2195,10 +2199,18 @@ sees:
   longer exists. It also exits with an error when another mount covers the
   working directory. A path relative to such a directory can lead to the
   terminals of the caller.
-- **Chroot.** `terrarium jail` covers only the devpts mounts under its root
-  directory. When you run it in a chroot, a devpts mount outside the chroot
-  stays uncovered. The profile grants `sys_chroot`, so a root workload can
-  leave the chroot and open the pseudoterminals there.
+- **Chroot.** `terrarium jail` exits with an error when its mount namespace
+  holds a mount of a whole devpts instance outside its root directory. In a
+  chroot, the `/dev/pts` of the host is such a mount. The mount does not have
+  a path from the root directory, so `terrarium jail` cannot mount an instance
+  on it. The profile grants `sys_chroot`, so a root workload can leave a chroot
+  and open the pseudoterminals of that mount. `terrarium jail` also exits with
+  an error when a mount outside its root directory is shared or a slave. Such a
+  mount receives the mounts of another mount namespace, so a devpts instance
+  can appear outside the root directory after the workload starts. A container
+  runtime that changes the root directory with `pivot_root(2)` removes the
+  mounts of the host from the mount namespace, so `terrarium jail` runs in such
+  a container.
 - **Owner and group.** Each devpts instance takes the `uid` and `gid` options
   of the mount that it covers. A user namespace might not map that owner or
   group, such as the user namespace that `unshare -r` creates. The instance

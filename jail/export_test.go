@@ -2,6 +2,8 @@
 
 package jail
 
+import "unsafe"
+
 // Config is a test-only alias for [config].
 type Config = config
 
@@ -34,6 +36,9 @@ var (
 	// IsolateTerminals is a test-only alias for [isolateTerminals].
 	IsolateTerminals = isolateTerminals
 
+	// ListMounts is a test-only alias for [listMounts].
+	ListMounts = listMounts
+
 	// ParseMountinfo is a test-only alias for [parseMountinfo].
 	ParseMountinfo = parseMountinfo
 
@@ -64,6 +69,9 @@ var (
 	// DefaultConfig is a test-only alias for [defaultConfig].
 	DefaultConfig = defaultConfig
 )
+
+// StatmountStringsOffset is the offset of the strings in [statmount].
+const StatmountStringsOffset = unsafe.Offsetof(statmount{}.str)
 
 // IDMapping is a test-only alias for [idMapping].
 type IDMapping = idMapping

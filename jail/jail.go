@@ -40,6 +40,21 @@ var (
 	// devpts mount or outside the root directory, when another mount
 	// covers it, or when it no longer exists.
 	ErrInheritedDirectory = errors.New("inherited directory reaches the terminals of the caller")
+
+	// ErrDevptsOutsideRoot indicates that the mount namespace of the
+	// caller holds a mount of a whole devpts instance outside the root
+	// directory of the caller, as it does for a caller in a chroot.
+	// [Exec] cannot hide the pseudoterminals of that mount, and a root
+	// workload can leave a chroot.
+	ErrDevptsOutsideRoot = errors.New("devpts mount outside the root directory")
+
+	// ErrSharedOutsideRoot indicates that a mount outside the root
+	// directory of the caller is shared or a slave, as a mount of the
+	// host is for a caller in a chroot. Such a mount receives the
+	// mounts of another mount namespace, so a devpts instance can
+	// appear outside the root directory after [Exec] starts the
+	// workload, and a root workload can leave a chroot.
+	ErrSharedOutsideRoot = errors.New("mount outside the root directory receives the mounts of another mount namespace")
 )
 
 // Options controls the AppArmor transition performed by [Exec].

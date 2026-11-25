@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -34,6 +35,32 @@ const (
 // working directory outside the root directory of the process.
 const unreachablePrefix = "(unreachable)"
 
+// mntIDReqSize is MNT_ID_REQ_SIZE_VER0, the size of the first version
+// of struct mnt_id_req.
+const mntIDReqSize = 24
+
+// The flags of statmount(2) that select the fields of the result.
+const (
+	// STATMOUNT_SB_BASIC selects the device number and the magic
+	// number of the superblock.
+	statmountSBBasic = 0x1
+	// STATMOUNT_MNT_BASIC selects the mount ID of the parent mount
+	// and the propagation type of the mount.
+	statmountMntBasic = 0x2
+	// STATMOUNT_MNT_ROOT selects the path of the mounted directory or
+	// file inside its file system.
+	statmountMntRoot = 0x8
+)
+
+// statmountStrings is the room that [statmount] holds for the strings
+// of a result. [statMount] asks only for the root of a devpts mount,
+// which is the name of one node of a devpts instance at most.
+const statmountStrings = 256
+
+// listmountPage is the number of mount IDs that [listMounts] reads
+// with one call of listmount(2).
+const listmountPage = 256
+
 var (
 	// The error of [coverDevpts] for a devpts mount that propagates
 	// its mounts to another mount namespace.
@@ -41,8 +68,14 @@ var (
 
 	// The error of [mountReachable], [checkWorkingDir], and
 	// [checkDevptsIDs] when statx(2) does not report a mount ID. Linux
-	// 5.8 and later report it.
+	// 5.8 and later report it. It is also the error of
+	// [checkOutsideDevpts] when statx(2) does not report a unique
+	// mount ID, which Linux 6.8 and later report.
 	errNoMountID = errors.New("kernel reports no mount ID")
+
+	// The error of [statMount] when statmount(2) does not return a
+	// field that the caller selected.
+	errStatmountField = errors.New("statmount reports no value for a selected field")
 
 	// The error of [parseMountinfoLine] for a line that it cannot
 	// parse, and of [mountEntry.devptsOptions] for an owner or a group
@@ -68,8 +101,16 @@ var (
 // [coverDevpts] describes the /dev/ptmx of a container that binds the
 // multiplexer node of an instance to that path.
 //
-// The new namespace does not receive the mounts that another namespace
-// makes afterward, so a later mount cannot uncover a covered instance.
+// The mounts under the root directory of the new namespace do not
+// receive the mounts that another namespace makes afterward, so a later
+// mount cannot uncover a covered instance.
+//
+// IsolateTerminals returns [ErrDevptsOutsideRoot] when the new
+// namespace holds a mount of a whole devpts instance outside the root
+// directory of the thread, which [coverDevpts] cannot cover. It returns
+// [ErrSharedOutsideRoot] when a mount outside the root directory
+// receives the mounts of another namespace, because such a mount can
+// receive a devpts instance after the check.
 func isolateTerminals(procRoot string) error {
 	err := checkInheritedDirs(procRoot)
 	if err != nil {
@@ -94,7 +135,266 @@ func isolateTerminals(procRoot string) error {
 		return fmt.Errorf("making the mounts private: %w", err)
 	}
 
+	err = checkOutsideDevpts()
+	if err != nil {
+		return err
+	}
+
 	return coverDevpts(procRoot)
+}
+
+// checkOutsideDevpts returns [ErrDevptsOutsideRoot] when the mount
+// namespace of the calling thread holds a mount of a whole devpts
+// instance outside the root directory of the thread.
+//
+// A caller in a chroot has such a mount, such as the /dev/pts of the
+// host. The mount does not have a path from the root directory, so
+// [coverDevpts] cannot mount an instance on it. A root workload can
+// leave the chroot with CAP_SYS_CHROOT, and it then opens the
+// pseudoterminals of that mount.
+//
+// The mounts file of the kernel lists only the mounts under the root
+// directory. So checkOutsideDevpts reads the mounts of the namespace
+// with listmount(2) and statmount(2), which Linux 6.8 and later have.
+// Both calls need CAP_SYS_ADMIN in the user namespace that owns the
+// mount namespace to read a mount outside the root directory.
+//
+// The kernel does not report the mount point of a mount outside the
+// root directory. So checkOutsideDevpts also returns the error for a
+// mount of a whole devpts instance that another mount covers.
+//
+// For a mount of one node of a devpts instance, checkOutsideDevpts
+// does not return the error. [coverDevpts] leaves such a mount under
+// the root directory too.
+//
+// The function returns [ErrSharedOutsideRoot] when a mount outside
+// the root directory is shared or a slave. [isolateTerminals]
+// makes only the mounts under the root directory private. A mount
+// outside it stays in the peer group of a mount of another namespace,
+// or keeps receiving the mounts of its master. When another namespace
+// later mounts a devpts instance on a mount of that peer group, the
+// instance appears outside the root directory of the workload. The
+// check returns [ErrDevptsOutsideRoot] first when the namespace holds
+// a mount of a whole devpts instance outside the root directory.
+//
+// The root directory of the thread must be the root of its mount. The
+// mounts under the root directory are then the mounts below that
+// mount. [isolateTerminals] makes that mount private first, which the
+// kernel refuses for a root directory that is not the root of a mount.
+func checkOutsideDevpts() error {
+	var stx unix.Statx_t
+
+	err := unix.Statx(unix.AT_FDCWD, "/", unix.AT_SYMLINK_NOFOLLOW|unix.AT_NO_AUTOMOUNT, unix.STATX_MNT_ID_UNIQUE, &stx)
+	if err != nil {
+		return fmt.Errorf("reading the mount of the root directory: %w", err)
+	}
+
+	if stx.Mask&unix.STATX_MNT_ID_UNIQUE == 0 {
+		return fmt.Errorf("%w: /", errNoMountID)
+	}
+
+	root := stx.Mnt_id
+
+	top, err := namespaceRoot(root)
+	if err != nil {
+		return err
+	}
+
+	below, err := listMounts(root, listmountPage)
+	if err != nil {
+		return err
+	}
+
+	all, err := listMounts(top, listmountPage)
+	if err != nil {
+		return err
+	}
+
+	inside := make(map[uint64]bool, len(below)+1)
+	inside[root] = true
+
+	for _, id := range below {
+		inside[id] = true
+	}
+
+	// The first mount outside the root directory that receives the
+	// mounts of a peer group, by its device number.
+	var receiver string
+
+	for _, id := range append(all, top) {
+		if inside[id] {
+			continue
+		}
+
+		sm, err := statMount(id, statmountSBBasic|statmountMntBasic)
+		if err != nil {
+			return err
+		}
+
+		if receiver == "" && sm.mntPropagation&(unix.MS_SHARED|unix.MS_SLAVE) != 0 {
+			receiver = fmt.Sprintf("%d:%d", sm.sbDevMajor, sm.sbDevMinor)
+		}
+
+		if sm.sbMagic != unix.DEVPTS_SUPER_MAGIC {
+			continue
+		}
+
+		node, err := statMount(id, statmountMntRoot)
+		if err != nil {
+			return err
+		}
+
+		if node.root() == "/" {
+			return fmt.Errorf("%w: device %d:%d", ErrDevptsOutsideRoot, sm.sbDevMajor, sm.sbDevMinor)
+		}
+	}
+
+	if receiver != "" {
+		return fmt.Errorf("%w: device %s", ErrSharedOutsideRoot, receiver)
+	}
+
+	return nil
+}
+
+// namespaceRoot returns the unique mount ID of the mount that every
+// other mount of the mount namespace of the calling thread is below.
+// ID is the unique mount ID of one mount of that namespace.
+func namespaceRoot(id uint64) (uint64, error) {
+	for {
+		sm, err := statMount(id, statmountMntBasic)
+		if err != nil {
+			return 0, err
+		}
+
+		// The kernel reports the mount itself as the parent of the
+		// mount that does not have one.
+		if sm.mntParentID == id {
+			return id, nil
+		}
+
+		id = sm.mntParentID
+	}
+}
+
+// mntIDReq is the first version of struct mnt_id_req, the request of
+// statmount(2) and listmount(2).
+type mntIDReq struct {
+	// The size of the struct, which tells the kernel its version.
+	size uint32
+	_    uint32
+	// The unique mount ID of the mount that the call reads.
+	mntID uint64
+	// For statmount(2), the flags that select the fields of the
+	// result. For listmount(2), the last mount ID of the call before,
+	// or 0 for the first call.
+	param uint64
+}
+
+// statmount is struct statmount of Linux 6.8, the result of
+// statmount(2), with room for its strings. Each field without a name
+// holds fields of the kernel struct that the package does not read.
+//
+// The kernel writes the strings of a result after the 512 bytes of
+// struct statmount, so str must start at that offset.
+type statmount struct {
+	_ [2]uint32
+	// The flags of the fields that the kernel wrote.
+	mask uint64
+	// The device number of the superblock, which mountinfo shows as
+	// major:minor.
+	sbDevMajor uint32
+	sbDevMinor uint32
+	// The magic number of the file system, such as
+	// [unix.DEVPTS_SUPER_MAGIC].
+	sbMagic uint64
+	_       [2]uint32
+	_       uint64
+	// The unique mount ID of the parent mount.
+	mntParentID uint64
+	_           [2]uint32
+	_           uint64
+	// The propagation type of the mount, a combination of
+	// [unix.MS_SHARED], [unix.MS_SLAVE], [unix.MS_PRIVATE], and
+	// [unix.MS_UNBINDABLE].
+	mntPropagation uint64
+	_              [3]uint64
+	// The offset in str of the path of the mounted directory or file
+	// inside its file system.
+	mntRoot uint32
+	_       uint32
+	_       [50]uint64
+	// The strings of the result, each of which a NUL byte ends.
+	str [statmountStrings]byte
+}
+
+// root returns the path of the mounted directory or file inside its
+// file system, which is "/" for a mount of the whole file system. The
+// result holds the path only when [statmountMntRoot] selected it.
+func (sm *statmount) root() string {
+	if int(sm.mntRoot) >= len(sm.str) {
+		return ""
+	}
+
+	return unix.ByteSliceToString(sm.str[sm.mntRoot:])
+}
+
+// statMount returns the fields that mask selects for the mount with
+// the unique mount ID id, as statmount(2) reports them.
+func statMount(id, mask uint64) (*statmount, error) {
+	req := mntIDReq{size: mntIDReqSize, mntID: id, param: mask}
+
+	var sm statmount
+
+	//nolint:gosec // G103: required for the statmount syscall kernel ABI.
+	_, _, errno := unix.Syscall6(
+		unix.SYS_STATMOUNT,
+		uintptr(unsafe.Pointer(&req)),
+		uintptr(unsafe.Pointer(&sm)),
+		unsafe.Sizeof(sm),
+		0, 0, 0,
+	)
+	if errno != 0 {
+		return nil, fmt.Errorf("reading mount %d: %w", id, errno)
+	}
+
+	if sm.mask&mask != mask {
+		return nil, fmt.Errorf("%w: mount %d", errStatmountField, id)
+	}
+
+	return &sm, nil
+}
+
+// listMounts returns the unique mount ID of each mount below the mount
+// with the unique mount ID id, as listmount(2) reports them. It reads
+// page mount IDs with each call.
+func listMounts(id uint64, page int) ([]uint64, error) {
+	req := mntIDReq{size: mntIDReqSize, mntID: id}
+	buf := make([]uint64, page)
+
+	var ids []uint64
+
+	for {
+		//nolint:gosec // G103: required for the listmount syscall kernel ABI.
+		n, _, errno := unix.Syscall6(
+			unix.SYS_LISTMOUNT,
+			uintptr(unsafe.Pointer(&req)),
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(len(buf)),
+			0, 0, 0,
+		)
+		if errno != 0 {
+			return nil, fmt.Errorf("listing the mounts below mount %d: %w", id, errno)
+		}
+
+		ids = append(ids, buf[:n]...)
+
+		if int(n) < len(buf) {
+			return ids, nil
+		}
+
+		// The kernel continues after the mount ID in param.
+		req.param = buf[n-1]
+	}
 }
 
 // checkInheritedDirs returns [ErrInheritedDirectory] when a descriptor
@@ -296,6 +596,8 @@ func mountCovers(mounts []mountEntry, parent uint64, cwd string) bool {
 // The mounts file of the kernel lists only the mounts under the root
 // directory of the thread. So coverDevpts does not cover a devpts mount
 // outside the root directory of a caller in a chroot.
+// [checkOutsideDevpts] refuses such a mount when it mounts a whole
+// devpts instance.
 func coverDevpts(procRoot string) error {
 	path := filepath.Join(procRoot, "thread-self", "mountinfo")
 
