@@ -92,6 +92,13 @@ of the manifest. It fails when the `changes` job does not start the verify jobs
 for a change to one of those packages. Add the directory of the package to the
 last list of the job then.
 
+The go command caches the result of a test, and it does not track the files
+that `go list` reads. `TestWorkflowFindsChanges` therefore opens the directory
+of each of those packages, `go.work`, and the `go.mod` of each module of the
+workspace. A change to one of them drops the cached result of the tests of
+`envoybin`. `TestWorkflowFindsChangesReadsCommandPackages` fails when
+`TestWorkflowFindsChanges` does not open one of them.
+
 `verify` moves the build that it checked into its `dir` argument, which is the
 directory of the load step. Each job therefore downloads its build one time.
 Jobs that skip the provenance step restore the Go caches from the cache of

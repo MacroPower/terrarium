@@ -807,33 +807,35 @@ func TestWorkflowFindsChanges(t *testing.T) {
 // platform. The function therefore lists the packages for each platform
 // of [envoybin.DefaultManifest], because the envoy workflow has one verify
 // job for each of those platforms.
+//
+// The go command reuses the cached result of a test until a file changes
+// that the process of the test opened. It does not track the files that
+// `go list` reads, because `go list` runs in a process of its own. The
+// function therefore opens the files that decide its result:
+//
+//   - The directory of each package of the result. The Go files of those
+//     directories hold the imports and the build constraints of the
+//     packages. For a directory, the go command compares the name, the
+//     size, and the modification time of each entry.
+//   - The go.work file, and the go.mod file of each module of the
+//     workspace. Those files decide which import paths name a package of
+//     the repository.
+//
+// [TestWorkflowFindsChangesReadsCommandPackages] checks that
+// [TestWorkflowFindsChanges] opens them.
 func commandPackageDirs(t *testing.T) []string {
 	t.Helper()
 
-	root, err := filepath.Abs("..")
-	require.NoError(t, err)
+	root := repositoryRoot(t)
 
 	var dirs []string
 
 	for p := range envoybin.DefaultManifest().Builds {
-		cmd := exec.CommandContext(t.Context(), "go", "list", "-deps",
-			"-f", "{{if .Module}}{{if .Module.Main}}{{.Dir}}{{end}}{{end}}",
-			"./cmd/terrarium")
-		cmd.Dir = root
-
 		// The go command lists the packages of the platform that the
 		// two variables name.
-		cmd.Env = append(os.Environ(), "GOOS="+p.OS, "GOARCH="+p.Arch)
-
-		out, err := cmd.Output()
-		require.NoError(t, err, "go list for %s", p)
-
-		for line := range strings.Lines(string(out)) {
-			dir := strings.TrimSpace(line)
-			if dir == "" {
-				continue
-			}
-
+		for _, dir := range goList(t, root, []string{"GOOS=" + p.OS, "GOARCH=" + p.Arch},
+			"-deps", "-f", "{{if .Module}}{{if .Module.Main}}{{.Dir}}{{end}}{{end}}",
+			"./cmd/terrarium") {
 			rel, err := filepath.Rel(root, dir)
 			require.NoError(t, err)
 
@@ -850,7 +852,111 @@ func commandPackageDirs(t *testing.T) []string {
 	require.Contains(t, dirs, "envoy")
 	require.Contains(t, dirs, "certs")
 
+	for _, dir := range dirs {
+		_, err := os.ReadDir(filepath.Join(root, filepath.FromSlash(dir)))
+		require.NoError(t, err)
+	}
+
+	files := append(goList(t, root, nil, "-m", "-f", "{{.GoMod}}"), filepath.Join(root, "go.work"))
+
+	for _, file := range files {
+		_, err := os.ReadFile(file)
+		require.NoError(t, err)
+	}
+
 	return dirs
+}
+
+// repositoryRoot returns the absolute path of the root of the repository,
+// which is the parent of the directory of this package.
+func repositoryRoot(t *testing.T) string {
+	t.Helper()
+
+	root, err := filepath.Abs("..")
+	require.NoError(t, err)
+
+	return root
+}
+
+// goList runs `go list` with the given arguments in dir, and it adds the
+// variables of env to the environment of the command. It returns the lines
+// of the output that are not empty.
+func goList(t *testing.T, dir string, env []string, args ...string) []string {
+	t.Helper()
+
+	cmd := exec.CommandContext(t.Context(), "go", append([]string{"list"}, args...)...)
+	cmd.Dir = dir
+
+	cmd.Env = append(os.Environ(), env...)
+
+	out, err := cmd.Output()
+	require.NoError(t, err, "go list %s with %s", strings.Join(args, " "), strings.Join(env, " "))
+
+	var lines []string
+
+	for line := range strings.Lines(string(out)) {
+		if line = strings.TrimSpace(line); line != "" {
+			lines = append(lines, line)
+		}
+	}
+
+	return lines
+}
+
+// TestWorkflowFindsChangesReadsCommandPackages checks that
+// [TestWorkflowFindsChanges] opens the files that decide the result of
+// [commandPackageDirs]. Without those files in its test log, the go
+// command reuses a cached pass of the test after the terrarium command
+// imports another package of the repository. CI does not keep a test
+// cache, so the test then fails first in CI.
+//
+// The go command passes the -test.testlogfile flag to a test binary. The
+// binary then writes one line to that file for each file and directory
+// that it opens. The go command builds the key of the cached result from
+// those lines. This test runs [TestWorkflowFindsChanges] with the flag in
+// a process of its own, and it reads the lines.
+func TestWorkflowFindsChangesReadsCommandPackages(t *testing.T) {
+	t.Parallel()
+
+	log := filepath.Join(t.TempDir(), "testlog")
+
+	// The second element of the pattern matches only an empty name, so
+	// the process runs the test without its subtests.
+	cmd := exec.CommandContext(t.Context(), os.Args[0],
+		"-test.run=^TestWorkflowFindsChanges$/^$", "-test.testlogfile="+log)
+
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+
+	data, err := os.ReadFile(log)
+	require.NoError(t, err)
+
+	lines := strings.Split(string(data), "\n")
+	root := repositoryRoot(t)
+
+	var paths []string
+
+	for _, dir := range commandPackageDirs(t) {
+		paths = append(paths, filepath.Join(root, filepath.FromSlash(dir)))
+	}
+
+	paths = append(paths, goList(t, root, nil, "-m", "-f", "{{.GoMod}}")...)
+	paths = append(paths, filepath.Join(root, "go.work"))
+
+	var missing []string
+
+	for _, path := range paths {
+		if slices.Contains(lines, "open "+path) {
+			continue
+		}
+
+		rel, err := filepath.Rel(root, path)
+		require.NoError(t, err)
+
+		missing = append(missing, filepath.ToSlash(rel))
+	}
+
+	assert.Empty(t, missing, "the test log does not hold these paths of the repository")
 }
 
 // TestWorkflowResult runs the step of the result job of the envoy workflow
