@@ -1,5 +1,4 @@
 {
-  config,
   lib,
   pkgs,
   terrarium,
@@ -27,7 +26,7 @@ let
   };
 in
 {
-  environment.systemPackages = [ terrarium pkgs.envoy-bin pkgs.nginx pkgs.socat pkgs.openssl pkgs.curl pkgs.nerdctl pkgs.cni-plugins pkgs.conntrack-tools pkgs.strace config.boot.kernelPackages.perf ];
+  environment.systemPackages = [ terrarium pkgs.envoy-bin pkgs.nginx pkgs.socat pkgs.openssl pkgs.curl pkgs.nerdctl pkgs.cni-plugins pkgs.conntrack-tools pkgs.strace pkgs.perf ];
 
   # Containerd for running bridge-networked test containers.
   virtualisation.containerd.enable = true;
