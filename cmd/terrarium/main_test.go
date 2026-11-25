@@ -285,3 +285,46 @@ func TestHelpKeepsDescriptions(t *testing.T) {
 		})
 	}
 }
+
+// TestGenerateHelpNamesItsOutput renders the help of `terrarium
+// generate`. The command writes the Envoy bootstrap, the roots file of
+// the bootstrap, and the MITM certificates. Init and the daemon apply
+// the firewall rules through nftables, so the command does not write
+// them. The help and the short description must therefore name those
+// files. The help of the root command lists the short description,
+// which must not name the firewall.
+func TestGenerateHelpNamesItsOutput(t *testing.T) {
+	t.Parallel()
+
+	const path = "terrarium generate"
+
+	var stdout bytes.Buffer
+
+	args := strings.Fields(path)[1:]
+
+	root := newRootCmd()
+	root.SetArgs(append(slices.Clone(args), "--help"))
+	root.SetOut(&stdout)
+	root.SetErr(io.Discard)
+
+	require.Equal(t, 0, run(t.Context(), root))
+
+	cmd, _, err := root.Find(args)
+	require.NoError(t, err)
+	require.Equal(t, path, cmd.CommandPath())
+
+	// The help breaks its lines at the width of the terminal, so a
+	// name can span two lines.
+	help := strings.Join(strings.Fields(ansiStyle.ReplaceAllString(stdout.String(), "")), " ")
+
+	for _, want := range []string{"Envoy bootstrap", "roots file", "MITM certificates"} {
+		assert.Contains(t, cmd.Short, want)
+		assert.Contains(t, help, want)
+	}
+
+	for _, word := range []string{"nftables", "firewall"} {
+		assert.NotContains(t, strings.ToLower(cmd.Short), word)
+	}
+
+	assert.Contains(t, help, "does not write firewall rules")
+}

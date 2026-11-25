@@ -2567,7 +2567,7 @@ listeners start on a host whose loopback interface does not hold that address.
 ### Lifecycle
 
 1. Capture upstream DNS from `/etc/resolv.conf`
-2. Generate configs (firewall, Envoy, certs)
+2. Generate the Envoy bootstrap, its roots file (if the policy has L7 rules), and the MITM certificates (if L7 rules need MITM)
 3. Install CA certificates (if L7 rules need MITM)
 4. Apply nftables rules atomically via netlink
 5. Set up policy routing for TPROXY (if egress is not blocked)
@@ -2578,8 +2578,8 @@ listeners start on a host whose loopback interface does not hold that address.
 10. Forward signals to user command, reap zombies
 11. On exit: wait for the last stats events of Envoy (if stats is enabled), drain Envoy, stop DNS proxy, remove policy routes, flush nftables
 
-Init and the daemon generate the configs on every start, from the config
-file as it is at that start. Every start replaces the Envoy bootstrap that it
+Init and the daemon generate the Envoy bootstrap on every start, from the
+config file as it is at that start. Every start replaces the bootstrap that it
 finds, such as the bootstrap of an earlier start or of `terrarium generate`.
 Envoy therefore enforces the HTTP rules of the same config file as the
 firewall and the DNS proxy.

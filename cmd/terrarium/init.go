@@ -1138,7 +1138,7 @@ func toUint32s(us []uint) []uint32 {
 //   - The roots file of an earlier [Generate] holds the system CA
 //     bundle as it was at that call.
 func generateStartConfigs(ctx context.Context, usr *config.User, uids firewall.UIDs) (*config.Config, error) {
-	slog.InfoContext(ctx, "generating firewall configs")
+	slog.InfoContext(ctx, "generating envoy bootstrap, roots file, and MITM certificates")
 
 	cfg, err := Generate(ctx, usr, uids.VMMode, certs.WithKeyOwner(int(uids.Envoy)))
 	if err != nil {

@@ -576,6 +576,40 @@ func TestGenerateStartConfigsGivesLeafKeysToEnvoy(t *testing.T) {
 	}
 }
 
+// TestGenerateStartConfigsLogsItsOutput checks the line that
+// [generateStartConfigs] logs before it calls [Generate]. The line
+// must name the files that [Generate] writes. Init and the daemon
+// apply the firewall rules in a later step, so the line must not say
+// that the step generates them.
+//
+// The test replaces the default logger, which is incompatible with
+// t.Parallel().
+//
+//nolint:paralleltest // see comment above.
+func TestGenerateStartConfigsLogsItsOutput(t *testing.T) {
+	logs := captureLogs(t)
+
+	dir := traversableTempDir(t)
+
+	usr := config.NewUser()
+	usr.ConfigPath = filepath.Join(dir, "config.yaml")
+	usr.EnvoyConfigPath = filepath.Join(dir, "envoy", "envoy.yaml")
+	usr.CADir = filepath.Join(dir, "ca")
+	usr.CertsDir = filepath.Join(dir, "certs")
+
+	// A policy without L7 rules does not need a system CA bundle.
+	policy := "egress:\n" +
+		"  - toFQDNs:\n" +
+		"      - matchName: " + mitmDomain + "\n"
+	require.NoError(t, os.WriteFile(usr.ConfigPath, []byte(policy), 0o600))
+
+	_, err := generateStartConfigs(t.Context(), usr, firewall.UIDs{Envoy: ownUID(t)})
+	require.NoError(t, err)
+
+	assert.Contains(t, logs.String(), "generating envoy bootstrap, roots file, and MITM certificates")
+	assert.NotContains(t, logs.String(), "generating firewall")
+}
+
 // ownUID returns the ID of the user of the test process.
 func ownUID(t *testing.T) uint32 {
 	t.Helper()

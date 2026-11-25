@@ -101,7 +101,8 @@ func newRootCmd() *cobra.Command {
 }
 
 // generateCmd builds the `terrarium generate` subcommand, which writes
-// the MITM certificates and the Envoy bootstrap for a policy.
+// the Envoy bootstrap, its roots file, and the MITM certificates for a
+// policy. The command does not write firewall rules.
 //
 // `terrarium init` and `terrarium daemon` generate the bootstrap
 // again on every start, so they do not load the bootstrap of this
@@ -115,8 +116,23 @@ func newRootCmd() *cobra.Command {
 func generateCmd(usr *config.User) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "generate",
-		Short: "Generate nftables/envoy configs from YAML",
-		Args:  cobra.NoArgs,
+		Short: "Generate the Envoy bootstrap, its roots file, and the MITM certificates",
+		Long: "Generate the Envoy bootstrap, its roots file, and the MITM certificates.\n\n" +
+			"The command writes the Envoy bootstrap for the policy of the " +
+			"--config file to the --envoy-config path.\n\n" +
+			"For a policy with L7 rules, the command also writes the roots " +
+			"file next to the bootstrap, for example envoy-roots.pem for " +
+			"envoy.yaml. Envoy verifies the certificates of upstream " +
+			"servers against the roots file.\n\n" +
+			"For each domain that has L7 rules on a port other than 80, " +
+			"the command also writes a MITM leaf certificate to the " +
+			"--certs-dir directory. The CA in the --ca-dir directory signs " +
+			"the leaf certificates, and the command creates that CA when " +
+			"the directory does not hold a CA that it can reuse.\n\n" +
+			"The command does not write firewall rules. `terrarium init` " +
+			"and `terrarium daemon` apply the firewall rules through " +
+			"nftables when they start.",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			_, err := Generate(cmd.Context(), usr, false)
 			return err
