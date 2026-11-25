@@ -685,9 +685,14 @@ func addFQDNPortRules(
 // to the rules after them. See [addLocalDstReturn]. The catch-all
 // sends remaining non-policy-port traffic to Envoy's blackhole
 // listener.
+//
+// When cidrHTTP is true, the per-port rules hold one more REDIRECT
+// rule for port 80, before the rule that sends the TCP of the port to
+// the HTTP forward listener. See [cidrHTTPRedirectMatch].
 func addNATRules(
 	conn Conn, table *nftables.Table, cfg *config.Config,
-	resolvedPorts, openPortListeners []int, cidr4, cidr6, denyCIDRs []config.ResolvedCIDR,
+	resolvedPorts, openPortListeners []int, cidrHTTP bool,
+	cidr4, cidr6, denyCIDRs []config.ResolvedCIDR,
 	denyPorts []config.ResolvedDenyPort,
 	catchAllFQDNRules []config.CatchAllFQDNRule, catchAllSets map[int]setRef,
 	uids UIDs,
@@ -740,6 +745,17 @@ func addNATRules(
 	notLocalDst := openPortNotLocalDst(openPortListeners)
 
 	for _, p := range resolvedPorts {
+		if cidrHTTP && p == config.PlainHTTPPort {
+			conn.AddRule(&nftables.Rule{
+				Table: table, Chain: natChain,
+				Exprs: flatExprs(
+					matchFilteredTraffic(uids),
+					cidrHTTPRedirectMatch(),
+					redirectToPort(port16(config.CIDRHTTPPort)),
+				),
+			})
+		}
+
 		conn.AddRule(&nftables.Rule{
 			Table: table, Chain: natChain,
 			Exprs: flatExprs(
@@ -1359,20 +1375,21 @@ func addMangleOutputChain(conn Conn, table *nftables.Table, uids UIDs) {
 // In VM mode the chain accepts TCP from another interface to each
 // port of originalDstPorts without a mark, before any other rule.
 // Each of those ports belongs to a transparent listener of Envoy that
-// forwards every connection to its original destination without a
-// policy check. These listeners are the listener on
-// [config.CIDRCatchAllPort] and the listener of each port of
-// [config.Config.ResolveOpenPortListeners]. The kernel forwards that
-// TCP to another host, so the FORWARD chain evaluates it as other
-// forwarded TCP. The INPUT chain ([addInputChain]) drops that TCP to
-// an address of the VM.
+// forwards to the original destination of a connection, without a
+// check of the port that the sender chose. These listeners are the
+// listener on [config.CIDRCatchAllPort], the listener of each port of
+// [config.Config.ResolveOpenPortListeners], and the listener on
+// [config.CIDRHTTPPort]. The kernel forwards that TCP to another host,
+// so the FORWARD chain evaluates it as other forwarded TCP. The INPUT
+// chain ([addInputChain]) drops that TCP to an address of the VM.
 //
 // These rules do not match the TCP that such a listener serves. Local
 // TCP reaches the listener through a REDIRECT of the NAT output
 // chain, and that TCP arrives on the loopback interface. Forwarded
-// TCP reaches the listener of an open port through a DNAT of the NAT
-// prerouting chain ([addNATPreRouting]). This chain sees that TCP
-// before the DNAT, with the port that the sender chose.
+// TCP reaches the listener of an open port and the listener on
+// [config.CIDRHTTPPort] through a DNAT of the NAT prerouting chain
+// ([addNATPreRouting]). This chain sees that TCP before the DNAT,
+// with the port that the sender chose.
 func addManglePreRoutingChain(
 	conn Conn, table *nftables.Table,
 	udpPort uint16, originalDstPorts []uint16,
@@ -1402,8 +1419,8 @@ func addManglePreRoutingChain(
 		// leave it without a mark. The socket transparent rule
 		// below finds that listener on its port of every address.
 		// A mark from that rule sends the TCP to Envoy. Envoy then
-		// forwards the TCP to the address that the sender chose,
-		// without a policy check.
+		// forwards the TCP to the address and the port that the
+		// sender chose, and no rule of the policy allows that port.
 		for _, port := range originalDstPorts {
 			conn.AddRule(&nftables.Rule{
 				Table: table, Chain: chain,
@@ -2122,6 +2139,10 @@ func dnsGuardExprs() []expr.Any {
 // The DNAT rule of each port of openPortListeners matches only TCP to
 // an address that the host does not own. See [openPortNotLocalDst].
 //
+// When cidrHTTP is true, the chain holds one more DNAT rule for port
+// 80, before the rule that sends the TCP of the port to the HTTP
+// forward listener. See [cidrHTTPRedirectMatch].
+//
 // Before the per-port DNAT rules, the chain accepts forwarded TCP to
 // the IPv4 CIDRs of deny rules ([addDenyCIDRNATPreRoutingAccept]) and
 // to the ports of port-only deny rules ([denyPortNATMatches]). That
@@ -2135,7 +2156,7 @@ func dnsGuardExprs() []expr.Any {
 // of the host.
 func addNATPreRouting(
 	conn Conn, table *nftables.Table,
-	resolvedPorts, openPortListeners []int, tcpForwards []config.TCPForward,
+	resolvedPorts, openPortListeners []int, cidrHTTP bool, tcpForwards []config.TCPForward,
 	denyCIDR4 []config.ResolvedCIDR, denyPorts []config.ResolvedDenyPort, uids UIDs,
 ) {
 	chain := conn.AddChain(&nftables.Chain{
@@ -2194,6 +2215,18 @@ func addNATPreRouting(
 	notLocalDst := openPortNotLocalDst(openPortListeners)
 
 	for _, port := range resolvedPorts {
+		if cidrHTTP && port == config.PlainHTTPPort {
+			conn.AddRule(&nftables.Rule{
+				Table: table, Chain: chain,
+				Exprs: flatExprs(
+					matchNotIIFName("lo"),
+					matchNFProto(unix.NFPROTO_IPV4),
+					cidrHTTPRedirectMatch(),
+					dnatToLocal(port16(config.CIDRHTTPPort)),
+				),
+			})
+		}
+
 		conn.AddRule(&nftables.Rule{
 			Table: table, Chain: chain,
 			Exprs: flatExprs(
@@ -2249,6 +2282,33 @@ func openPortNotLocalDst(openPortListeners []int) map[int][]expr.Any {
 	}
 
 	return matches
+}
+
+// cidrHTTPRedirectMatch returns the match of the rule that sends TCP
+// to the Envoy listener on [config.CIDRHTTPPort]. It matches the TCP
+// of port 80 to an address that the host does not own. The NAT output
+// chain and the NAT prerouting chain hold such a rule when
+// [config.Config.ResolveCIDRHTTPRegions] returns regions.
+//
+// That listener applies the HTTP rules of the rules with toCIDR or
+// toCIDRSet by the original destination address of each connection.
+// It forwards each request that passes those rules to that address,
+// and Envoy connects with its own UID, which the firewall does not
+// filter. A CIDR such as 0.0.0.0/0 covers the addresses of the host,
+// which include 127.0.0.0/8, ::1, and the addresses of the VM or of
+// the container. Without the match on the address, the workload
+// reaches each local service on port 80 through Envoy, as long as its
+// requests pass the HTTP rules.
+//
+// TCP of port 80 to an address of the host goes on to the next rule
+// of the port, which sends it to the HTTP forward listener. That
+// listener applies only the toFQDNs rules.
+func cidrHTTPRedirectMatch() []expr.Any {
+	return flatExprs(
+		matchL4Proto(unix.IPPROTO_TCP),
+		matchDstPort(port16(config.PlainHTTPPort)),
+		matchNotLocalDst(),
+	)
 }
 
 // addUnrestrictedNATPreRouting creates a NAT PREROUTING chain for
@@ -2509,13 +2569,14 @@ func addForwardChain(conn Conn, table *nftables.Table, terrariumChain *nftables.
 // Before the jump, the chain drops TCP to each port of
 // originalDstPorts when no NAT chain rewrote its destination. Each of
 // those ports belongs to a transparent listener of Envoy that
-// forwards every connection to its original destination. These
-// listeners are the listener on [config.CIDRCatchAllPort] and the
-// listener of each port of [config.Config.ResolveOpenPortListeners].
-// Each listener listens on its port of every address of the VM. So
-// for TCP to an address of the VM on that port, the original
-// destination is the listener itself. Envoy then connects to itself
-// again for each connection that it forwards.
+// forwards to the original destination of a connection. These
+// listeners are the listener on [config.CIDRCatchAllPort], the
+// listener of each port of [config.Config.ResolveOpenPortListeners],
+// and the listener on [config.CIDRHTTPPort]. Each listener listens on
+// its port of every address of the VM. So for TCP to an address of
+// the VM on that port, the original destination is the listener
+// itself. Envoy then connects to itself again for each connection
+// that it forwards.
 //
 // A NAT chain rewrites the destination of each connection that such
 // a listener serves, and conntrack records the rewrite. The NAT

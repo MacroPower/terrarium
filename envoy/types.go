@@ -172,10 +172,34 @@ type NamedTyped struct {
 	Name        string `yaml:"name"`
 }
 
+// filterChain models an Envoy filter chain.
+//
+// FilterChainMatch limits the chain to the connections that it
+// matches. A listener sets it only when it has no FilterChainMatcher,
+// see [Listener].
 type filterChain struct {
-	TransportSocket *transportSocket `yaml:"transport_socket,omitempty"`
-	Name            string           `yaml:"name,omitempty"`
-	Filters         []filter         `yaml:"filters"`
+	TransportSocket  *transportSocket  `yaml:"transport_socket,omitempty"`
+	FilterChainMatch *filterChainMatch `yaml:"filter_chain_match,omitempty"`
+	Name             string            `yaml:"name,omitempty"`
+	Filters          []filter          `yaml:"filters"`
+}
+
+// filterChainMatch models the part of Envoy's FilterChainMatch that
+// selects a filter chain by the destination address of a connection.
+// Of the chains of a listener, Envoy selects the chain that holds the
+// longest prefix of PrefixRanges that covers the address. After the
+// original_dst listener filter, the destination address is the address
+// that the client connected to, before a NAT rule sent the connection
+// to the listener.
+type filterChainMatch struct {
+	PrefixRanges []cidrRange `yaml:"prefix_ranges"`
+}
+
+// cidrRange models Envoy's CidrRange message, which holds one IPv4 or
+// IPv6 prefix.
+type cidrRange struct {
+	AddressPrefix string `yaml:"address_prefix"`
+	PrefixLen     int    `yaml:"prefix_len"`
 }
 
 type transportSocket struct {
@@ -531,10 +555,17 @@ type routeConfig struct {
 	VirtualHosts []virtualHost `yaml:"virtual_hosts"`
 }
 
+// virtualHost models an Envoy virtual host.
+//
+// TypedPerFilterConfig holds, by the name of an HTTP filter, the
+// config of that filter for the requests of the virtual host. It
+// replaces the config that the connection manager holds for the
+// filter.
 type virtualHost struct {
-	Name    string   `yaml:"name"`
-	Domains []string `yaml:"domains"`
-	Routes  []route  `yaml:"routes"`
+	TypedPerFilterConfig map[string]any `yaml:"typed_per_filter_config,omitempty"`
+	Name                 string         `yaml:"name"`
+	Domains              []string       `yaml:"domains"`
+	Routes               []route        `yaml:"routes"`
 }
 
 type route struct {

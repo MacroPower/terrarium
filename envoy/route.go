@@ -89,6 +89,58 @@ func buildHTTPVirtualHosts(rules []config.ResolvedRule, cluster string) ([]virtu
 	return vhosts, wildcardDomains, exactDomains
 }
 
+// buildCIDRVirtualHost builds the virtual host that applies the HTTP
+// rules of region to the requests of the region. The virtual host has
+// the domain "*", so it takes each request that no other virtual host
+// of the connection manager takes.
+//
+// A request that matches an HTTP rule of the region goes to the
+// original_dst cluster. That cluster connects to the original
+// destination address of the connection of the request, whatever the
+// Host header of the request names. The virtual host answers every
+// other request with status 403. When the AllowAll field of region is
+// true, every request goes to the original_dst cluster.
+//
+// When skipWildcardDepth is true, the virtual host turns off the
+// filter of [buildWildcardHTTPRBACFilter] for its requests. That
+// filter passes only the Host headers of the other virtual hosts.
+func buildCIDRVirtualHost(region *config.CIDRHTTPRegion, skipWildcardDepth bool) virtualHost {
+	var routes []route
+
+	if region.AllowAll {
+		// A rule without conditions matches every request.
+		routes = httpRuleRoutes(
+			config.ResolvedRule{Domain: "*", HTTPRules: []config.ResolvedHTTPRule{{}}},
+			originalDstCluster,
+		)
+	} else {
+		routes = httpRuleRoutes(region.VirtualHostRule(), originalDstCluster)
+
+		// Catch-all denies everything else.
+		routes = append(routes, route{
+			Match: routeMatch{Prefix: "/"},
+			DirectResponse: &directResponseAction{
+				Status: 403,
+				Body:   &dataSource{InlineString: accessDeniedBody},
+			},
+		})
+	}
+
+	vhost := virtualHost{
+		Name:    cidrVirtualHostName,
+		Domains: []string{"*"},
+		Routes:  routes,
+	}
+
+	if skipWildcardDepth {
+		vhost.TypedPerFilterConfig = map[string]any{
+			httpRBACFilterName: typeOnly{AtType: httpRBACPerRouteTypeURL},
+		}
+	}
+
+	return vhost
+}
+
 // httpRuleRoutes builds the forwarding routes of the HTTP rules of
 // rule, which are the rules of one virtual host. Each route forwards to
 // cluster. A request that takes none of the routes matches no rule.

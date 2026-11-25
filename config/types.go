@@ -1095,9 +1095,16 @@ type ResolvedPortProto struct {
 // list for [Config.ResolveDenyCIDRRules]. It enables per-rule iptables
 // chains that preserve Cilium's OR semantics across rules. When
 // ServerNames is non-empty, the CIDR rule is routed through Envoy for
-// SNI inspection instead of direct ACCEPT. When L7Ports is non-empty,
-// those ports are routed through Envoy for HTTP L7 filtering instead
-// of direct ACCEPT.
+// SNI inspection instead of direct ACCEPT.
+//
+// L7Ports holds the ports on which the rule applies HTTP rules. The
+// firewall does not accept the TCP of those ports directly and does
+// not redirect it to the listener on [CIDRCatchAllPort]. On port 80,
+// the listener on [CIDRHTTPPort] applies the HTTP rules, see
+// [Config.ResolveCIDRHTTPRegions]. L7Ports leaves out a port that
+// another toPorts entry of the rule lists for TCP without HTTP rules
+// and without serverNames, because that entry allows every connection
+// to the port.
 type ResolvedCIDR struct {
 	L7Ports     map[int]bool
 	CIDR        string

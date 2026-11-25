@@ -557,8 +557,11 @@ func addFilterRules(
 	if unrestricted {
 		// Unrestricted open ports: ACCEPT all user traffic, and log
 		// it with the index of the first rule that opens every port.
-		// FQDN-port combinations are still intercepted by NAT
-		// REDIRECT rules, preserving Envoy L7 filtering.
+		// The NAT REDIRECT rules still send the TCP of the FQDN ports
+		// to Envoy. On port 80, the HTTP forward listener allows every
+		// request when the rule opens every TCP port, see
+		// [config.Config.OpensTCPPort]. The listeners of the other
+		// ports keep their L7 filtering.
 		emitter.accept(conn, table, terrariumChain, unrestrictedIdx,
 			matchFilteredTraffic(uids))
 	} else {
@@ -589,27 +592,38 @@ func addFilterRules(
 	// connection to its original destination.
 	openPortListeners := cfg.ResolveOpenPortListeners(ctx)
 
+	// Whether the bootstrap holds the listener on
+	// [config.CIDRHTTPPort], which applies the HTTP rules of the
+	// rules with toCIDR or toCIDRSet on port 80.
+	cidrHTTP := len(cfg.ResolveCIDRHTTPRegions(ctx)) > 0
+
 	// NAT chain.
-	addNATRules(conn, table, cfg, resolvedPorts, openPortListeners, cidr4, cidr6,
+	addNATRules(conn, table, cfg, resolvedPorts, openPortListeners, cidrHTTP, cidr4, cidr6,
 		allDenyCIDRs, denyPortOnly, catchAllFQDNRules, catchAllSets, uids)
 
 	// The CIDR catch-all listener of Envoy forwards each connection
 	// to its original destination. So does the listener of each TCP
-	// port that a rule with toPorts and no L3 selector opens. In VM
-	// mode each of these listeners listens on its port of every
-	// address. Forwarded TCP to that port keeps its destination, so
-	// the FORWARD chain evaluates it. The INPUT chain drops the TCP
-	// to the port that the NAT chains did not redirect. Envoy
-	// forwards such TCP to an address of the VM back to itself.
+	// port that a rule with toPorts and no L3 selector opens. The
+	// listener on [config.CIDRHTTPPort] does the same for each
+	// request that passes its HTTP rules. In VM mode each of these
+	// listeners listens on its port of every address. Forwarded TCP
+	// to that port keeps its destination, so the FORWARD chain
+	// evaluates it. The INPUT chain drops the TCP to the port that
+	// the NAT chains did not redirect. Envoy forwards such TCP to an
+	// address of the VM back to itself.
 	originalDstPorts := []uint16{port16(config.CIDRCatchAllPort)}
 	for _, p := range openPortListeners {
 		originalDstPorts = append(originalDstPorts, port16(config.ProxyPortBase+p))
 	}
 
+	if cidrHTTP {
+		originalDstPorts = append(originalDstPorts, port16(config.CIDRHTTPPort))
+	}
+
 	// VM mode: NAT PREROUTING, FORWARD, and INPUT for forwarded
 	// container traffic.
 	if uids.VMMode {
-		addNATPreRouting(conn, table, resolvedPorts, openPortListeners, cfg.TCPForwards,
+		addNATPreRouting(conn, table, resolvedPorts, openPortListeners, cidrHTTP, cfg.TCPForwards,
 			deny4, denyPortOnly, uids)
 		addForwardChain(conn, table, terrariumChain)
 		addInputChain(conn, table, terrariumChain, originalDstPorts)

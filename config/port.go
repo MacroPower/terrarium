@@ -37,17 +37,31 @@ const CatchAllUDPProxyPort = 15002
 // inspector extracts SNI for access log visibility.
 const CIDRCatchAllPort = 15003
 
+// PlainHTTPPort is the only port on which Envoy reads plain HTTP. It
+// handles every other port with a TLS listener, or with a listener
+// that forwards every connection when a rule opens the port. See
+// [Config.ResolveOpenPortListeners].
+const PlainHTTPPort = 80
+
+// CIDRHTTPPort is the Envoy listener port that handles the plain HTTP
+// of port 80 when a rule with toCIDR or toCIDRSet applies HTTP rules
+// there. The listener selects the HTTP rules of each connection by its
+// original destination address, see [Config.ResolveCIDRHTTPRegions].
+// It forwards each request that passes those rules to that address
+// via the ORIGINAL_DST cluster.
+const CIDRHTTPPort = 15004
+
 // collidesWithBuiltinListener reports whether the proxy port of
-// destination port p is [CatchAllProxyPort] or [CIDRCatchAllPort].
-// The proxy port is [ProxyPortBase] plus p. The bootstrap holds a TCP
-// listener on each of those two ports, and Envoy rejects a bootstrap
-// that holds two listeners on one address. [CatchAllUDPProxyPort]
-// does not count, because a UDP listener and a TCP listener can share
-// a port.
+// destination port p is [CatchAllProxyPort], [CIDRCatchAllPort], or
+// [CIDRHTTPPort]. The proxy port is [ProxyPortBase] plus p. The
+// bootstrap can hold a TCP listener on each of those ports, and Envoy
+// rejects a bootstrap that holds two listeners on one address.
+// [CatchAllUDPProxyPort] does not count, because a UDP listener and a
+// TCP listener can share a port.
 func collidesWithBuiltinListener(p int) bool {
 	proxyPort := ProxyPortBase + p
 
-	return proxyPort == CatchAllProxyPort || proxyPort == CIDRCatchAllPort
+	return proxyPort == CatchAllProxyPort || proxyPort == CIDRCatchAllPort || proxyPort == CIDRHTTPPort
 }
 
 const (

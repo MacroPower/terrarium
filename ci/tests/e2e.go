@@ -89,6 +89,7 @@ var e2eTestFuncs = []struct {
 	{"l7-http-plain", (*Tests).TestEgressL7HttpPlain},
 	{"l7-l4-nullification", (*Tests).TestEgressL7L4Nullification},
 	{"cidr-multi-except", (*Tests).TestEgressCidrMultiExcept},
+	{"cidr-http-rules", (*Tests).TestEgressCidrHttpRules},
 	{"fqdn-multiple", (*Tests).TestEgressFqdnMultiple},
 	{"port-range", (*Tests).TestEgressPortRange},
 	{"dns-proxy-filtering", (*Tests).TestEgressDnsProxyFiltering},
@@ -933,6 +934,50 @@ func (m *Tests) TestEgressCidrMultiExcept(ctx context.Context) error {
 			httpAllowed("http://target-allow:80/", "cidr-multi-except: HTTP to target-allow (not in except)"),
 			networkDenied("http://target-deny-1:80/", "cidr-multi-except: HTTP to target-deny-1 (excepted)"),
 			networkDenied("http://target-deny-2:80/", "cidr-multi-except: HTTP to target-deny-2 (excepted)"),
+		),
+	).run(ctx)
+}
+
+// TestEgressCidrHttpRules verifies that the HTTP rules of a toCIDRSet rule
+// allow only the requests to an address of its CIDR. The rule allows GET on
+// port 80 to every address except the address of target-deny. Envoy forwards
+// each request that passes to the destination address of its connection, so
+// the Host header of a request does not select the server. A request to
+// target-allow with the Host header of target-deny therefore gets the answer
+// of target-allow, and the same request to target-deny fails. The world CIDR
+// covers 127.0.0.1, but the rule does not allow a request to an address of
+// the container. The placeholder is resolved inside the terrarium container
+// where the service binding is active, so the IP always matches.
+//
+//	dagger call -m ci/tests test-egress-cidr-http-rules
+func (m *Tests) TestEgressCidrHttpRules(ctx context.Context) error {
+	return newTestCase("cidr-http-rules", `egress:
+  - toCIDRSet:
+      - cidr: "0.0.0.0/0"
+        except:
+          - "__TARGET_DENY_IP__/32"
+    toPorts:
+      - ports:
+          - port: "80"
+            protocol: TCP
+        rules:
+          http:
+            - method: "GET"
+`,
+		targetService("target-allow", l7NginxConf),
+		targetService("target-deny", defaultNginxConf),
+		withConfigReplacements(map[string]string{
+			"__TARGET_DENY_IP__": "target-deny",
+		}),
+		withAssertions(
+			l7Allowed("http://target-allow:80/", "GET", "ROOT_PATH", "cidr-http-rules: GET to target-allow"),
+			l7Denied("http://target-allow:80/", "POST", "cidr-http-rules: POST to target-allow denied"),
+			l7BodyWithHeader("http://target-allow:80/", "GET", "Host: target-deny", "ROOT_PATH",
+				"cidr-http-rules: GET with the Host header of target-deny reaches target-allow"),
+			networkDenied("http://target-deny:80/", "cidr-http-rules: GET to target-deny (carved out by except)"),
+			l7DeniedWithHeader("http://target-deny:80/", "GET", "Host: target-allow",
+				"cidr-http-rules: GET to target-deny with the Host header of target-allow denied"),
+			networkDenied("http://127.0.0.1:80/", "cidr-http-rules: GET to loopback denied"),
 		),
 	).run(ctx)
 }

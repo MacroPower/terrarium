@@ -4723,7 +4723,8 @@ func TestApplyRules_VMMode_MangleOriginalDstPort(t *testing.T) {
 // original destination, as the CIDR catch-all listener does. So the
 // mangle PREROUTING chain accepts forwarded TCP to the port of the
 // listener without a mark. The INPUT chain drops the TCP to that port
-// that no NAT chain rewrote.
+// that no NAT chain rewrote. The two chains guard the listener on
+// [config.CIDRHTTPPort] the same way.
 func TestApplyRules_VMMode_OpenPortListenerPorts(t *testing.T) {
 	t.Parallel()
 
@@ -4797,7 +4798,10 @@ func TestApplyRules_VMMode_OpenPortListenerPorts(t *testing.T) {
 		return egressRules(config.EgressRule{ToPorts: []config.PortRule{{Ports: ports}}})
 	}
 
-	const cidrCatchAll = uint16(config.CIDRCatchAllPort)
+	const (
+		cidrCatchAll = uint16(config.CIDRCatchAllPort)
+		cidrHTTP     = uint16(config.CIDRHTTPPort)
+	)
 
 	tcs := map[string]struct {
 		egress *[]config.EgressRule
@@ -4858,6 +4862,36 @@ func TestApplyRules_VMMode_OpenPortListenerPorts(t *testing.T) {
 			uids:    testVMUIDs,
 			want:    []uint16{cidrCatchAll},
 			notWant: []uint16{23080},
+		},
+		// The listener on the CIDR HTTP port forwards each request
+		// that passes its HTTP rules to the original destination.
+		"VM CIDR rule with HTTP rules on port 80": {
+			egress: egressRules(
+				config.EgressRule{ToPorts: []config.PortRule{{
+					Ports: []config.Port{{Port: "8080", Protocol: "TCP"}},
+				}}},
+				config.EgressRule{
+					ToCIDR: []string{"10.1.0.0/24"},
+					ToPorts: []config.PortRule{{
+						Ports: []config.Port{{Port: "80", Protocol: "TCP"}},
+						Rules: &config.L7Rules{HTTP: []config.HTTPRule{{Method: "GET"}}},
+					}},
+				},
+			),
+			uids:    testVMUIDs,
+			want:    []uint16{cidrCatchAll, 23080, cidrHTTP},
+			notWant: []uint16{15080},
+		},
+		// Without HTTP rules, the bootstrap does not hold that
+		// listener.
+		"VM CIDR rule without HTTP rules on port 80": {
+			egress: egressRules(config.EgressRule{
+				ToCIDR:  []string{"10.1.0.0/24"},
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "80", Protocol: "TCP"}}}},
+			}),
+			uids:    testVMUIDs,
+			want:    []uint16{cidrCatchAll},
+			notWant: []uint16{cidrHTTP, 15080},
 		},
 		"container TCP ports": {
 			egress: open(

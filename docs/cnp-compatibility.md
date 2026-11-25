@@ -38,7 +38,7 @@ egress:
       # toPorts entries with L7 HTTP rules require a non-empty ports list.
       - ports:
           # Ports above 50535 are rejected on Envoy-proxied rules (proxy port overflow).
-          # Ports 1 and 3 are rejected on Envoy-proxied rules (built-in listener ports).
+          # Ports 1, 3, and 4 are rejected on Envoy-proxied rules (built-in listener ports).
           - port: "443"
             # Empty protocol on L7 HTTP entries is treated as TCP.
           - port: "8443"
@@ -276,10 +276,12 @@ in both modes:
 
 - A rule with toPorts and no L3 selector that lists the port as `port`, with
   protocol TCP or ANY and without `endPort`.
-- A toFQDNs rule with `matchPattern: "*"` that has no HTTP rules on the port.
+- A toFQDNs rule with `matchPattern: "*"` that lists the port with protocol TCP
+  or ANY and has no HTTP rules on the port.
 
 Such a rule overrides the HTTP rules of the CIDR rule on its ports. Terrarium
-then accepts the policy and does not apply those HTTP rules.
+then accepts the policy and does not apply those HTTP rules. An entry that lists
+the port only for UDP does not open the port in either mode.
 
 The modes differ for the other toPorts entries of a rule without an L3 selector.
 This table lists the ports that each entry opens for the HTTP rules of a CIDR
@@ -287,12 +289,34 @@ rule:
 
 | Entry of the toPorts-only rule | Container mode | Proxy mode |
 | ------------------------------ | -------------- | ---------- |
-| Protocol UDP                   | The port       | None       |
 | A port with `endPort`          | The first port | None       |
 | No ports                       | None           | Every port |
 
 When no rule opens the port in the mode that runs the policy, `terrarium proxy`
 and `terrarium generate` reject the policy.
+
+On port 80, container mode and VM mode apply the HTTP rules of a CIDR rule to
+the requests whose connection goes to an address of the rule's CIDRs. Envoy
+forwards each request that passes to the destination address of its
+connection, as the proxy of Cilium does. The Host header of the request does
+not select the server. See [CIDR HTTP rules](../README.md#cidr-http-rules).
+Terrarium differs from Cilium for these requests on port 80:
+
+| Request                                                                                  | Terrarium                          | Cilium                                |
+| ---------------------------------------------------------------------------------------- | ---------------------------------- | ------------------------------------- |
+| The Host header names a domain of a toFQDNs rule for port 80                             | Only the toFQDNs rule applies      | Each rule for the address applies     |
+| The Host header is deeper than a toFQDNs wildcard pattern without HTTP rules for port 80 | Denied (403)                       | The HTTP rules of the CIDR rule apply |
+| The Host header is deeper than a toFQDNs wildcard pattern with HTTP rules for port 80    | Only the toFQDNs rule applies      | The HTTP rules of the CIDR rule apply |
+| To an address of the host, under the `all` entity                                        | Denied                             | The HTTP rules of the rule apply      |
+| Through `terrarium proxy`, under a rule with toCIDR or toCIDRSet                         | Denied, unless another rule allows | The HTTP rules of the rule apply      |
+
+`terrarium proxy` does not see the destination address that a client intends,
+so it skips each rule with toCIDR or toCIDRSet and the HTTP rules of that rule.
+
+Another toPorts entry of the same rule can list the port without HTTP rules and
+without `serverNames`. That entry allows every connection to the port of the
+CIDRs, as in Cilium, so Terrarium does not apply the HTTP rules of the rule on
+that port.
 
 matchPattern selectors with wildcards in non-leading positions (e.g.,
 `api.*.example.com`, `*.ci*.io`, bare `*`) are rejected when L7 HTTP rules
@@ -655,11 +679,18 @@ rules and the port ranges of rules without an L3 selector do not get such a
 listener. So this limit does not apply to them. Cilium does not have this
 constraint, because its proxy port allocation works differently.
 
-Terrarium also rejects destination ports 1 and 3 when they require an Envoy
-proxy listener. ProxyPortBase plus port 1 is the port of the catch-all TCP
-listener (15001). ProxyPortBase plus port 3 is the port of the CIDR catch-all
-listener (15003). Envoy does not load a bootstrap that holds two listeners on
-one address. Cilium does not have this constraint.
+Terrarium also rejects destination ports 1, 3, and 4 when they require an
+Envoy proxy listener. ProxyPortBase plus each of these ports is the port of a
+built-in TCP listener:
+
+| Destination port | Built-in listener               |
+| ---------------- | ------------------------------- |
+| 1                | Catch-all TCP listener (15001)  |
+| 3                | CIDR catch-all listener (15003) |
+| 4                | CIDR HTTP listener (15004)      |
+
+Envoy does not load a bootstrap that holds two listeners on one address. Cilium
+does not have this constraint.
 
 endPort ranges on toFQDNs rules are limited to 100 ports. Each port in a
 range with L7 rules requires a separate Envoy listener, and large ranges risk
@@ -726,14 +757,18 @@ result. Those addresses include `127.0.0.0/8`, `::1`, and the addresses of the
 VM or of the container. So a rule such as `toCIDR: ["127.0.0.0/8"]` without
 HTTP rules does not allow TCP to a local service.
 
-The TCP of a port with HTTP rules goes to the HTTP listener of the port. That
-listener forwards each request to the server that the Host header of the
-request names. That server can listen on an address of the host.
+The HTTP rules of such a rule on port 80 do not allow a request to an address
+of the host either. The CIDR HTTP listener of Envoy forwards each request that
+passes those HTTP rules to the destination address of its connection. The
+firewall sends the TCP of port 80 to that listener only when the destination is
+an address that the host does not own. TCP of port 80 to an address of the host
+goes to the HTTP forward listener, which applies only the toFQDNs rules of that
+port. See [CIDR HTTP rules](../README.md#cidr-http-rules).
 
 In Cilium, `toCIDR`, `toCIDRSet`, and the `world` entities do not select the
 host on any port. The `all` entity of Cilium also selects the host. Terrarium
-expands `all` to the CIDRs of `world`. So on a port without HTTP rules or
-`serverNames`, `all` does not allow TCP to an address of the host.
+expands `all` to the CIDRs of `world`. So on a port without `serverNames`,
+`all` does not allow TCP to an address of the host.
 
 ### ICMP address families
 
@@ -796,7 +831,8 @@ STRICT_DNS routing to a single upstream host. This is useful for
 non-TLS TCP services (e.g. SSH to github.com) that cannot be expressed
 as FQDN-based egress rules since they lack TLS SNI for destination
 filtering. The proxy port limits of other Envoy-proxied rules apply to these
-ports too, so Terrarium rejects ports 1 and 3 and each port greater than 50535.
+ports too, so Terrarium rejects ports 1, 3, and 4 and each port that is greater
+than 50535.
 
 Terrarium also rejects an entry whose port requires an Envoy proxy listener
 for a rule. An entry can name port 443 or port 80 when no rule requires a

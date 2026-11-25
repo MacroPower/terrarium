@@ -950,10 +950,12 @@ func TestValidateMismatchRulesOfOneVirtualHost(t *testing.T) {
 		}
 	}
 
-	// The HTTP rules of a rule with toCIDR apply on port 80 only.
-	egressCIDR := func(rules ...config.HTTPRule) config.EgressRule {
+	// cidrEgress returns a rule that applies rules to the plain HTTP
+	// of port 80 to the addresses of cidr. The HTTP rules of a rule
+	// with toCIDR apply on port 80 only.
+	cidrEgress := func(cidr string, rules ...config.HTTPRule) config.EgressRule {
 		return config.EgressRule{
-			ToCIDR: []string{"10.0.0.0/8"},
+			ToCIDR: []string{cidr},
 			ToPorts: []config.PortRule{{
 				Ports: []config.Port{{Port: "80"}},
 				Rules: &config.L7Rules{HTTP: rules},
@@ -1039,7 +1041,7 @@ func TestValidateMismatchRulesOfOneVirtualHost(t *testing.T) {
 		},
 		"hosts that share a host with a port rejected for every domain": {
 			egress: []config.EgressRule{
-				egressCIDR(hostLogA, hostPortLogB),
+				cidrEgress("10.0.0.0/8", hostLogA, hostPortLogB),
 			},
 			err: config.ErrHTTPRuleMismatchPaths,
 			want: `port 80 domain "*" http rules {path "/a/.*", host "test\\.example"}` +
@@ -1051,7 +1053,7 @@ func TestValidateMismatchRulesOfOneVirtualHost(t *testing.T) {
 		"rule list of a domain name rejected for every domain": {
 			egress: []config.EgressRule{
 				egress("test.example", "79", hostLogA, hostPortLogB),
-				egressCIDR(hostLogA, hostPortLogB),
+				cidrEgress("10.0.0.0/8", hostLogA, hostPortLogB),
 			},
 			err:  config.ErrHTTPRuleMismatchPaths,
 			want: `port 80 domain "*"`,
@@ -1072,6 +1074,38 @@ func TestValidateMismatchRulesOfOneVirtualHost(t *testing.T) {
 			}},
 			err:  config.ErrHeaderMatchMismatchAcrossRules,
 			want: `port 8000 domain "api.example.com"`,
+		},
+		"two CIDR rules that select one address rejected": {
+			egress: []config.EgressRule{
+				cidrEgress("10.0.0.0/8", addA),
+				cidrEgress("10.1.0.0/16", replaceA),
+			},
+			err:  config.ErrHeaderMatchMismatchAcrossRules,
+			want: `port 80 domain "*"`,
+		},
+		"two CIDR rules that share no address accepted": {
+			egress: []config.EgressRule{
+				cidrEgress("10.1.0.0/16", addA),
+				cidrEgress("10.2.0.0/16", replaceA),
+			},
+		},
+		"CIDR rule inside the except entry of another CIDR rule accepted": {
+			egress: []config.EgressRule{
+				{
+					ToCIDRSet: []config.CIDRRule{{CIDR: "10.0.0.0/8", Except: []string{"10.1.0.0/16"}}},
+					ToPorts: []config.PortRule{{
+						Ports: []config.Port{{Port: "80"}},
+						Rules: &config.L7Rules{HTTP: []config.HTTPRule{addA}},
+					}},
+				},
+				cidrEgress("10.1.0.0/16", replaceA),
+			},
+		},
+		"CIDR rule and FQDN rule on port 80 accepted": {
+			egress: []config.EgressRule{
+				cidrEgress("10.0.0.0/8", addA),
+				egress("api.example.com", "80", replaceA),
+			},
 		},
 		"two ports accepted": {
 			egress: []config.EgressRule{

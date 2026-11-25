@@ -662,7 +662,7 @@ func BuildInternalHTTPListener(
 	resolvers []netip.AddrPort,
 ) Listener {
 	hcm := buildHTTPForwardHCM(
-		internalHTTPName, rules, open, true, accessLog, systemDNSCacheConfig(resolvers),
+		internalHTTPName, rules, nil, open, true, accessLog, systemDNSCacheConfig(resolvers),
 	)
 
 	return Listener{

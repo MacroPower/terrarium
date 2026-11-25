@@ -25,6 +25,14 @@ const (
 	// The Envoy HTTP router filter name.
 	httpRouterFilterName = "envoy.filters.http.router"
 
+	// The Envoy HTTP role-based access control (RBAC) filter name.
+	httpRBACFilterName = "envoy.filters.http.rbac"
+
+	// The Any type URL for the config of the HTTP RBAC filter for one
+	// virtual host or one route. A config without rules turns the
+	// filter off there.
+	httpRBACPerRouteTypeURL = "type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute"
+
 	// The Envoy dynamic forward proxy HTTP filter name.
 	httpDFPFilterName = "envoy.filters.http.dynamic_forward_proxy"
 
@@ -101,6 +109,10 @@ const (
 	// names of the headers with a LOG mismatch action, joined with
 	// commas.
 	mismatchLogHeadersKey = "log_headers"
+
+	// The name of the virtual host that applies the HTTP rules of the
+	// rules with toCIDR or toCIDRSet.
+	cidrVirtualHostName = "cidr"
 
 	// The response body for policy 403s.
 	accessDeniedBody = "Access denied"

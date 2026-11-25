@@ -581,6 +581,12 @@ func writeFileAtomic(path string, data []byte) error {
 // those kinds are skipped with a warning (fail-closed), and deny
 // rules are rejected with [ErrDenyRulesUnsupported].
 //
+// The proxy also skips the HTTP rules of each rule with toCIDR or
+// toCIDRSet. Those HTTP rules allow only the requests to an address of
+// the CIDRs of the rule, and a forward proxy connects to the server
+// that the request names. The serverNames of such a rule still apply,
+// to every address.
+//
 // When stats is enabled, the access loggers send to the socket that
 // [proxyStatsSocket] returns for bindAddress and httpPort. Each
 // decision gives one log entry. The access loggers of the front
@@ -641,11 +647,13 @@ func GenerateProxyEnvoyFromConfig(
 		openTCP := openTCPPorts(openPortRules)
 
 		// Proxy mode opens only the single TCP ports of toPorts-only
-		// rules. A UDP entry or a port range keeps the HTTP rules of
-		// a CIDR rule on its port.
-		err = checkCatchAllL7Ports(ctx, cfg, openTCP)
+		// rules. A port range keeps the HTTP rules of a CIDR rule on
+		// its first port, and the check rejects them on a port other
+		// than 80. Config validation already rejects them on a port
+		// that only a UDP entry lists.
+		err = cfg.CheckCIDRL7Ports(ctx, openTCP)
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("checking CIDR HTTP rules: %w", err)
 		}
 
 		params.Mode = envoy.ProxyModeFiltered
@@ -819,7 +827,7 @@ func checkProxyPolicy(ctx context.Context, cfg *config.Config, openPortRules []c
 	if cfg.HasCIDRRules() {
 		slog.WarnContext(ctx,
 			"proxy: toCIDR/toCIDRSet rules are not enforced by the forward proxy; "+
-				"only their serverNames and L7 constraints apply")
+				"only their serverNames apply")
 	}
 
 	if len(cfg.ResolveICMPRules()) > 0 {

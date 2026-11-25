@@ -85,7 +85,7 @@ func TestNamedPortResolution(t *testing.T) {
 		assert.Equal(t, []int{443}, cfg.ResolvePorts(t.Context()))
 	})
 
-	t.Run("ResolveOpenPorts with named port", func(t *testing.T) {
+	t.Run("ResolveOpenTCPPorts with named port", func(t *testing.T) {
 		t.Parallel()
 
 		cfg := &config.Config{
@@ -94,7 +94,7 @@ func TestNamedPortResolution(t *testing.T) {
 			}),
 		}
 		require.NoError(t, cfg.Validate(t.Context()))
-		assert.Equal(t, []int{80}, cfg.ResolveOpenPorts(t.Context()))
+		assert.Equal(t, []int{80}, cfg.ResolveOpenTCPPorts(t.Context()))
 	})
 
 	t.Run("ResolveRulesForPort with named port", func(t *testing.T) {

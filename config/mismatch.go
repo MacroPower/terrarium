@@ -250,8 +250,9 @@ func ruleSetKey(rule ResolvedRule) string {
 // ends with the suffix of the pattern. A name and a suffix do not hold
 // a colon, so a value with a port does not reach the routes of these
 // virtual hosts. The virtual host of the domain "*" takes every value,
-// with or without a port. [Config.ResolveRulesForPort] gives that
-// domain to the HTTP rules of each rule with toCIDR or toCIDRSet.
+// with or without a port. A toFQDNs rule with matchPattern "*" has that
+// domain, and so does the virtual host of each region of the rules with
+// toCIDR or toCIDRSet, see [CIDRHTTPRegion.VirtualHostRule].
 func portReachesRoutes(rule ResolvedRule) bool {
 	return rule.Domain == "*"
 }
@@ -868,8 +869,13 @@ func validateMismatchRules(rule ResolvedRule, port int) error {
 
 // validateMismatchRuleSets runs [validateMismatchRules] on the HTTP
 // rules of each Envoy virtual host. Terrarium builds the virtual hosts
-// from the result of [Config.ResolveRulesForPort] for port 80, for
-// port 443, and for each port of ports.
+// of the toFQDNs rules from the result of [Config.ResolveRulesForPort]
+// for port 80, for port 443, and for each port of ports. It builds one
+// more virtual host on port 80 from the HTTP rules of each region of
+// the rules with toCIDR or toCIDRSet, see
+// [Config.ResolveCIDRHTTPRegions]. An error names such a virtual host
+// with the domain "*", because the virtual host serves every Host
+// header.
 //
 // Whether [validateMismatchRules] returns an error depends only on the
 // [ruleSetKey] of the rule. The function checks the rules of each key
@@ -879,16 +885,33 @@ func validateMismatchRules(rule ResolvedRule, port int) error {
 func (c *Config) validateMismatchRuleSets(ctx context.Context, ports []int) error {
 	checked := make(map[string]bool)
 
-	for _, port := range slices.Compact(slices.Sorted(slices.Values(append([]int{80, 443}, ports...)))) {
+	check := func(rule ResolvedRule, port int) error {
+		key := ruleSetKey(rule)
+		if checked[key] {
+			return nil
+		}
+
+		checked[key] = true
+
+		return validateMismatchRules(rule, port)
+	}
+
+	for _, port := range slices.Compact(slices.Sorted(slices.Values(append([]int{PlainHTTPPort, 443}, ports...)))) {
 		for _, r := range c.ResolveRulesForPort(ctx, port) {
-			key := ruleSetKey(r)
-			if checked[key] {
-				continue
+			err := check(r, port)
+			if err != nil {
+				return err
 			}
+		}
 
-			checked[key] = true
+		if port != PlainHTTPPort {
+			continue
+		}
 
-			err := validateMismatchRules(r, port)
+		// The regions of the rules alone, because the modes differ
+		// in the rules that open port 80.
+		for _, region := range c.cidrHTTPRegions(ctx) {
+			err := check(region.VirtualHostRule(), port)
 			if err != nil {
 				return err
 			}

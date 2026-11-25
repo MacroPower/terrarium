@@ -197,14 +197,21 @@ func (c *Config) TCPForwardHosts() []string {
 	return hosts
 }
 
-// ResolveRulesForPort returns resolved rules scoped to a specific port.
-// Only rules whose toPorts match the given port (or that have no
-// toPorts, meaning all ports) are included. Rules with icmps allow
-// only ICMP, so they match no port. L7 rules are extracted
-// only from matching [PortRule] entries. When the same domain appears
-// in multiple matching rules, L7 constraints are merged using OR
-// semantics; if any occurrence has no L7 rules, the merged result has
-// none (unrestricted wins).
+// ResolveRulesForPort returns the resolved rules of the toFQDNs rules
+// for the TCP of a specific port. Only rules whose toPorts list the
+// given port for TCP or ANY (or that have no toPorts, meaning all
+// ports) are included. A rule that lists the port only for UDP does
+// not allow the TCP of the port, so the result leaves it out. Rules
+// with icmps allow only ICMP, so they match no port. L7 rules are
+// extracted only from matching [PortRule] entries. When the same
+// domain appears in multiple matching rules, L7 constraints are merged
+// using OR semantics; if any occurrence has no L7 rules, the merged
+// result has none (unrestricted wins).
+//
+// The result leaves out the rules with toCIDR or toCIDRSet. Such a
+// rule selects destination addresses and does not name a domain. See
+// [Config.ResolveCIDRHTTPRegions] for the HTTP rules of those rules
+// and [Config.ResolveServerNameRulesForPort] for their serverNames.
 //
 // Note: matchPattern values (e.g. "*.example.com", "**.example.com")
 // are preserved as domain keys. The filter chain matcher of each TLS
@@ -223,15 +230,7 @@ func (c *Config) ResolveRulesForPort(ctx context.Context, port int) []ResolvedRu
 
 	egressRules := c.EgressRules()
 	for i := range egressRules {
-		hasFQDNs := len(egressRules[i].ToFQDNs) > 0
-		hasCIDR := len(egressRules[i].ToCIDR) > 0 || len(egressRules[i].ToCIDRSet) > 0
-
-		if !hasFQDNs && !hasCIDR {
-			continue
-		}
-
-		// CIDR rules only contribute when they have L7 rules.
-		if hasCIDR && !hasFQDNs && !ruleHasL7(egressRules[i]) {
+		if len(egressRules[i].ToFQDNs) == 0 {
 			continue
 		}
 
@@ -240,7 +239,17 @@ func (c *Config) ResolveRulesForPort(ctx context.Context, port int) []ResolvedRu
 			continue
 		}
 
-		addDomain := func(domain string) {
+		domains := fqdnDomains(egressRules[i].ToFQDNs)
+
+		// The serverNames list replaces FQDN domains for SNI
+		// filtering: DNS resolution still uses FQDN
+		// matchName/matchPattern, but the Envoy SNI
+		// allowlist uses serverNames instead.
+		if len(serverNames) > 0 && !hasPlainL4 {
+			domains = serverNames
+		}
+
+		for _, domain := range domains {
 			m, exists := byDomain[domain]
 			if !exists {
 				m = &merged{}
@@ -254,32 +263,6 @@ func (c *Config) ResolveRulesForPort(ctx context.Context, port int) []ResolvedRu
 				m.httpRules = append(m.httpRules, httpRules...)
 			}
 		}
-
-		if hasFQDNs {
-			domains := fqdnDomains(egressRules[i].ToFQDNs)
-
-			// The serverNames list replaces FQDN domains for SNI
-			// filtering: DNS resolution still uses FQDN
-			// matchName/matchPattern, but the Envoy SNI
-			// allowlist uses serverNames instead.
-			if len(serverNames) > 0 && !hasPlainL4 {
-				domains = serverNames
-			}
-
-			for _, d := range domains {
-				addDomain(d)
-			}
-		}
-
-		// CIDR+L7 rules use a catch-all domain ("*") with HTTP
-		// restrictions. The Envoy listener receives CIDR traffic
-		// via nftables REDIRECT and applies the L7 filter.
-		// On a port other than 80, validation allows such rules
-		// only when another rule allows every connection to the
-		// port. The "*" domain then has no HTTP rules there.
-		if hasCIDR && len(httpRules) > 0 {
-			addDomain("*")
-		}
 	}
 
 	sort.Strings(order)
@@ -290,27 +273,32 @@ func (c *Config) ResolveRulesForPort(ctx context.Context, port int) []ResolvedRu
 		r := ResolvedRule{Domain: d}
 
 		if !m.unrestricted && len(m.httpRules) > 0 {
-			// Deduplicate HTTP rules by all fields (method,
-			// path, host, headers, header matches).
-			seen := make(map[string]bool, len(m.httpRules))
-			keyed := make([]keyedHTTPRule, 0, len(m.httpRules))
-
-			for _, hr := range m.httpRules {
-				k := httpRuleKey(hr)
-				if !seen[k] {
-					seen[k] = true
-
-					keyed = append(keyed, keyedHTTPRule{key: k, rule: hr})
-				}
-			}
-
-			r.HTTPRules = sortedHTTPRules(keyed)
+			r.HTTPRules = mergeHTTPRules(m.httpRules)
 		}
 
 		result = append(result, r)
 	}
 
 	return result
+}
+
+// mergeHTTPRules returns the HTTP rules of rules in the order of
+// [sortedHTTPRules], with each rule one time. Two rules are the same
+// rule when all their fields are equal.
+func mergeHTTPRules(rules []ResolvedHTTPRule) []ResolvedHTTPRule {
+	seen := make(map[string]bool, len(rules))
+	keyed := make([]keyedHTTPRule, 0, len(rules))
+
+	for _, hr := range rules {
+		k := httpRuleKey(hr)
+		if !seen[k] {
+			seen[k] = true
+
+			keyed = append(keyed, keyedHTTPRule{key: k, rule: hr})
+		}
+	}
+
+	return sortedHTTPRules(keyed)
 }
 
 // ruleHasL7 reports whether an egress rule has any L7 HTTP rules
@@ -346,8 +334,11 @@ func fqdnDomains(fqdns []FQDNSelector) []string {
 }
 
 // matchRuleForPort determines whether an egress rule applies to the
-// given port and collects L7 rules and serverNames from matching
-// toPorts entries.
+// TCP of the given port and collects L7 rules and serverNames from
+// matching toPorts entries. A toPorts entry matches when it lists the
+// port with protocol TCP or ANY, see [portRuleHasTCPPort]. The
+// callers build the TCP listeners of Envoy, so an entry that lists the
+// port only for UDP does not match.
 //
 // Two-way distinction for PortRule.Rules:
 //   - Rules == nil, Rules.HTTP == nil, or len(HTTP) == 0: plain L4, no L7
@@ -382,7 +373,10 @@ func matchRuleForPort(ctx context.Context, rule EgressRule, port int) (bool, boo
 	)
 
 	for _, pr := range rule.ToPorts {
-		if !portRuleMatchesPort(ctx, pr, port) {
+		// Only an entry that lists the port for TCP or ANY applies
+		// to the TCP of the port. A UDP entry for the port neither
+		// allows TCP nor cancels the HTTP rules of a TCP entry.
+		if !portRuleHasTCPPort(ctx, pr, port) {
 			continue
 		}
 
@@ -393,13 +387,9 @@ func matchRuleForPort(ctx context.Context, rule EgressRule, port int) (bool, boo
 			// not plain L4. Collect serverNames separately.
 			if len(pr.ServerNames) > 0 {
 				serverNames = append(serverNames, pr.ServerNames...)
-			} else if portRuleHasTCPPort(ctx, pr, port) {
+			} else {
 				// Plain L4 rule on this port: nullifies
 				// all sibling L7 for this EgressRule.
-				// Only TCP-compatible entries can nullify
-				// L7 (HTTP inspection is TCP-only). A
-				// UDP/443 entry must not cancel TCP/443
-				// L7 rules.
 				hasPlainL4 = true
 			}
 		} else {
@@ -833,23 +823,77 @@ func (c *Config) ResolveOpenPortRules(ctx context.Context) []ResolvedOpenPort {
 	return result
 }
 
-// ResolveOpenPorts returns sorted, deduplicated port numbers from open
-// port rules. This is a convenience wrapper over [Config.ResolveOpenPortRules]
-// used by Envoy listener creation where only port numbers matter.
-func (c *Config) ResolveOpenPorts(ctx context.Context) []int {
+// ResolveOpenTCPPorts returns the ports of the TCP entries of
+// [Config.ResolveOpenPortRules]. An entry with protocol ANY is also a
+// TCP entry. For a range, the result holds only its first port. A rule
+// that lists a port only for UDP does not add the port. The result is
+// in port order and holds each port one time.
+//
+// The TCP listeners of Envoy treat each port of the result as open.
+// See [Config.CheckCIDRL7Ports] for the HTTP rules of a rule with
+// toCIDR or toCIDRSet on such a port.
+func (c *Config) ResolveOpenTCPPorts(ctx context.Context) []int {
 	openRules := c.ResolveOpenPortRules(ctx)
 	seen := make(map[int]bool, len(openRules))
 
 	var result []int
 
 	for _, r := range openRules {
-		if !seen[r.Port] {
+		if r.Protocol == ProtoTCP && !seen[r.Port] {
 			seen[r.Port] = true
 			result = append(result, r.Port)
 		}
 	}
 
 	return result
+}
+
+// OpensTCPPort reports whether a rule with toPorts and no L3 selector
+// allows every TCP connection to port. Such a rule lists the port with
+// protocol TCP or ANY, as a single port or inside a range, or it opens
+// every TCP port. A rule opens every TCP port when one of its toPorts
+// entries has an empty Ports list, or lists port 0 or a port that does
+// not resolve with protocol TCP or ANY. A rule that lists the port, or
+// port 0, only for UDP does not allow its TCP.
+func (c *Config) OpensTCPPort(ctx context.Context, port int) bool {
+	if c.opensEveryTCPPort(ctx) {
+		return true
+	}
+
+	return slices.ContainsFunc(c.ResolveOpenPortRules(ctx), func(op ResolvedOpenPort) bool {
+		return op.Protocol == ProtoTCP && op.Port <= port && port <= max(op.Port, op.EndPort)
+	})
+}
+
+// opensEveryTCPPort reports whether a rule with toPorts and no L3
+// selector opens every TCP port, see [Config.OpensTCPPort]. Unlike
+// [Config.HasUnrestrictedOpenPorts], it skips a port 0 entry whose
+// protocol is UDP.
+func (c *Config) opensEveryTCPPort(ctx context.Context) bool {
+	eRules := c.EgressRules()
+	for ri := range eRules {
+		if len(eRules[ri].ToFQDNs) > 0 || len(eRules[ri].ToCIDR) > 0 || len(eRules[ri].ToCIDRSet) > 0 {
+			continue
+		}
+
+		for _, pr := range eRules[ri].ToPorts {
+			if len(pr.Ports) == 0 {
+				return true
+			}
+
+			for _, p := range pr.Ports {
+				n, err := ResolvePort(ctx, p.Port)
+				if err != nil || n == 0 {
+					proto := normalizeProtocol(p.Protocol)
+					if proto == ProtoTCP || proto == ProtoAny {
+						return true
+					}
+				}
+			}
+		}
+	}
+
+	return false
 }
 
 // ResolveOpenPortListeners returns the TCP ports whose per-port
@@ -880,7 +924,7 @@ func (c *Config) ResolveOpenPortListeners(ctx context.Context) []int {
 	// The entries come in port order, and each port has at most one
 	// TCP entry without an end port.
 	for _, op := range c.ResolveOpenPortRules(ctx) {
-		if op.Protocol != ProtoTCP || op.EndPort != 0 || op.Port == plainHTTPPort {
+		if op.Protocol != ProtoTCP || op.EndPort != 0 || op.Port == PlainHTTPPort {
 			continue
 		}
 
@@ -1206,8 +1250,9 @@ func (c *Config) ResolveServerNameRulesForPort(ctx context.Context, port int) []
 	return result
 }
 
-// resolveL7Ports returns the set of port numbers from toPorts entries
-// that have L7 HTTP rules. Returns nil when no L7 rules are present.
+// resolveL7Ports returns the ports on which rule applies HTTP rules,
+// see [cidrHTTPRules]. The rule must have toCIDR or toCIDRSet. The
+// result is nil when the rule does not apply HTTP rules on any port.
 func resolveL7Ports(ctx context.Context, rule EgressRule) map[int]bool {
 	var result map[int]bool
 
@@ -1219,6 +1264,10 @@ func resolveL7Ports(ctx context.Context, rule EgressRule) map[int]bool {
 		for _, p := range pr.Ports {
 			resolved, err := ResolvePort(ctx, p.Port)
 			if err != nil || resolved == 0 {
+				continue
+			}
+
+			if len(cidrHTTPRules(ctx, rule, int(resolved))) == 0 {
 				continue
 			}
 

@@ -1,6 +1,7 @@
 package envoy_test
 
 import (
+	"net/netip"
 	"testing"
 	"time"
 
@@ -202,6 +203,15 @@ func TestTCPListenerAddresses(t *testing.T) {
 			port: 24090,
 			build: func(transparent bool) envoy.Listener {
 				return envoy.BuildOpenPortListener("open_port_9090", 24090, nil, transparent)
+			},
+		},
+		"cidr http": {
+			port: 15004,
+			build: func(transparent bool) envoy.Listener {
+				return envoy.BuildCIDRHTTPListener(15004, nil, []config.CIDRHTTPRegion{{
+					CIDRs:     []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")},
+					HTTPRules: []config.ResolvedHTTPRule{{Method: "GET"}},
+				}}, nil, transparent)
 			},
 		},
 	}

@@ -233,8 +233,9 @@ var (
 	// ErrPortCollidesWithProxyListener is returned when a port that
 	// needs an Envoy proxy listener maps to the port of a built-in
 	// TCP listener. [ProxyPortBase] plus port 1 is
-	// [CatchAllProxyPort], and [ProxyPortBase] plus port 3 is
-	// [CIDRCatchAllPort]. Envoy rejects a bootstrap that holds two
+	// [CatchAllProxyPort], [ProxyPortBase] plus port 3 is
+	// [CIDRCatchAllPort], and [ProxyPortBase] plus port 4 is
+	// [CIDRHTTPPort]. Envoy rejects a bootstrap that holds two
 	// listeners on one address.
 	ErrPortCollidesWithProxyListener = errors.New("port maps to the proxy port of a built-in listener")
 

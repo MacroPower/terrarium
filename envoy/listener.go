@@ -255,6 +255,20 @@ func tlsInspectorListenerFilter() NamedTyped {
 	}
 }
 
+// originalDstListenerFilter returns the original_dst listener filter.
+// The filter restores the destination address of each connection that
+// a NAT rule sent to the listener. That address is the address that
+// the client connected to. The filter chain match of a listener, the
+// original_dst cluster, and the access log use it.
+func originalDstListenerFilter() NamedTyped {
+	return NamedTyped{
+		Name: "envoy.filters.listener.original_dst",
+		TypedConfig: typeOnly{
+			AtType: "type.googleapis.com/envoy.extensions.filters.listener.original_dst.v3.OriginalDst",
+		},
+	}
+}
+
 // BuildHTTPForwardListener creates an HTTP listener that forwards
 // requests based on Host header virtual host matching. When
 // transparent is true, the listener binds to [::] (dual-stack) with
@@ -265,7 +279,7 @@ func BuildHTTPForwardListener(
 	rules []config.ResolvedRule, open bool, accessLog []AccessLog, transparent bool,
 ) Listener {
 	hcm := buildHTTPForwardHCM(
-		"http_forward", rules, open, false, accessLog, sharedDNSCacheConfig,
+		"http_forward", rules, nil, open, false, accessLog, sharedDNSCacheConfig,
 	)
 
 	return Listener{
@@ -278,13 +292,96 @@ func BuildHTTPForwardListener(
 	}
 }
 
+// BuildCIDRHTTPListener creates the HTTP listener that applies the
+// HTTP rules of the rules with toCIDR or toCIDRSet to the plain HTTP
+// of port 80. The regions must be the result of
+// [config.Config.ResolveCIDRHTTPRegions], and rules must be the
+// resolved rules of the toFQDNs rules for port 80. The name of the
+// listener and the stat prefix of its connection managers is
+// "cidr_http".
+//
+// The listener has one filter chain for each region. It selects the
+// chain of a connection by the original destination address of the
+// connection, which the original_dst listener filter restores. The
+// chain that holds the longest prefix that covers the address takes
+// the connection. The regions cover every address, so each connection
+// has a chain.
+//
+// Each chain serves the virtual hosts of rules as the listener of
+// [BuildHTTPForwardListener] does. So a request whose Host header
+// names a domain of a toFQDNs rule passes or fails by that rule. The
+// chain of a region with HTTP rules or with the AllowAll field has one
+// more virtual host for every other Host header. That virtual host
+// forwards each request that matches an HTTP rule of the region to the
+// original destination of the connection, via the original_dst
+// cluster. It answers every other request with status 403. In the
+// chain of a region with the AllowAll field, the virtual host forwards
+// every request. The virtual host does not read the Host header to
+// find the upstream, so the request reaches only an address of the
+// region.
+//
+// The listener forwards to the original destination of a connection
+// without a check of that address against the addresses of the host.
+// The firewall must therefore send TCP to the listener only when its
+// destination is an address that the host does not own.
+//
+// When transparent is true, the listener binds to [::] (dual-stack)
+// with IP_TRANSPARENT for VM mode. When transparent is false, the
+// listener binds to 127.0.0.1 and to [::1] for the traffic that
+// nftables redirects in container mode.
+func BuildCIDRHTTPListener(
+	listenPort int,
+	rules []config.ResolvedRule,
+	regions []config.CIDRHTTPRegion,
+	accessLog []AccessLog,
+	transparent bool,
+) Listener {
+	const name = "cidr_http"
+
+	chains := make([]filterChain, 0, len(regions))
+
+	for i, region := range regions {
+		ranges := make([]cidrRange, 0, len(region.CIDRs))
+		for _, prefix := range region.CIDRs {
+			ranges = append(ranges, cidrRange{
+				AddressPrefix: prefix.Addr().String(),
+				PrefixLen:     prefix.Bits(),
+			})
+		}
+
+		chains = append(chains, filterChain{
+			FilterChainMatch: &filterChainMatch{PrefixRanges: ranges},
+			Filters: []filter{buildHTTPForwardHCM(
+				name, rules, &regions[i], false, false, accessLog, sharedDNSCacheConfig,
+			)},
+		})
+	}
+
+	return Listener{
+		Name:                name,
+		Address:             &address{SocketAddress: listenSocketAddr(transparent, listenPort)},
+		AdditionalAddresses: listenAdditionalAddrs(transparent, listenPort),
+		Transparent:         transparent,
+		Freebind:            listenFreebind(transparent),
+		ListenerFilters:     []NamedTyped{originalDstListenerFilter()},
+		FilterChains:        chains,
+	}
+}
+
 // buildHTTPForwardHCM builds the host-header-routed HTTP connection
-// manager shared by the container-mode HTTP listener
-// ([BuildHTTPForwardListener]) and the proxy-mode internal HTTP
-// listener ([BuildInternalHTTPListener]). When denyUnmatched is true,
-// hosts outside the allowlist receive an explicit 403 instead of
-// Envoy's default 404; proxy mode uses this so denied plain-HTTP
-// requests are distinguishable from missing routes.
+// manager shared by the container-mode HTTP listeners
+// ([BuildHTTPForwardListener] and [BuildCIDRHTTPListener]) and the
+// proxy-mode internal HTTP listener ([BuildInternalHTTPListener]).
+// When denyUnmatched is true, hosts outside the allowlist receive an
+// explicit 403 instead of Envoy's default 404; proxy mode uses this so
+// denied plain-HTTP requests are distinguishable from missing routes.
+//
+// When cidr is not nil and has HTTP rules or the AllowAll field, the
+// connection manager has one more virtual host, see
+// [buildCIDRVirtualHost]. That virtual host takes each request whose
+// Host header does not match a domain of rules. The connection manager
+// leaves it out when open is true, and when a rule of rules has the
+// domain "*", because every request then passes.
 //
 // The connection manager removes the port and the trailing dot of the
 // host from the Host header of each request before it matches the
@@ -311,6 +408,7 @@ func BuildHTTPForwardListener(
 func buildHTTPForwardHCM(
 	statPrefix string,
 	rules []config.ResolvedRule,
+	cidr *config.CIDRHTTPRegion,
 	open, denyUnmatched bool,
 	accessLog []AccessLog,
 	dnsCache dnsCacheConfig,
@@ -324,6 +422,21 @@ func buildHTTPForwardHCM(
 	hasCatchAll := slices.ContainsFunc(vhosts, func(vh virtualHost) bool {
 		return slices.Contains(vh.Domains, "*")
 	})
+
+	// The connection manager needs the RBAC filter that enforces the
+	// label depth of the wildcard domains of rules. It does not need
+	// the filter when the listener is fully open, or when a rule of
+	// rules has the domain "*".
+	wildcardDepth := len(wildcardDomains) > 0 && !open && !hasCatchAll
+
+	// The rules whose header values the routes compare.
+	valueRules := rules
+
+	if cidr != nil && (cidr.AllowAll || len(cidr.HTTPRules) > 0) && !open && !hasCatchAll {
+		vhosts = append(vhosts, buildCIDRVirtualHost(cidr, wildcardDepth))
+		valueRules = append(slices.Clone(rules), cidr.VirtualHostRule())
+		hasCatchAll = true
+	}
 
 	if open && !hasCatchAll {
 		openRoute := route{
@@ -354,10 +467,9 @@ func buildHTTPForwardHCM(
 		})
 	}
 
-	// Build the HTTP filter chain. When wildcard domains are present
-	// and the listener is not fully open and there is no catch-all
-	// vhost, prepend an RBAC filter that enforces single-label depth
-	// on the :authority header.
+	// Build the HTTP filter chain. An RBAC filter that enforces
+	// single-label depth on the :authority header comes first when
+	// wildcardDepth is true.
 	httpFilters := []filter{
 		{
 			Name: httpDFPFilterName,
@@ -374,14 +486,14 @@ func buildHTTPForwardHCM(
 		},
 	}
 
-	if len(wildcardDomains) > 0 && !open && !hasCatchAll {
+	if wildcardDepth {
 		rbacFilter := buildWildcardHTTPRBACFilter(wildcardDomains, exactDomains)
 		httpFilters = append([]filter{rbacFilter}, httpFilters...)
 	}
 
 	// The filter clears the route of the request, so it comes before
 	// every HTTP filter that reads the route.
-	valueFilter, stored := headerValueFilter(rules)
+	valueFilter, stored := headerValueFilter(valueRules)
 	if stored {
 		httpFilters = append([]filter{valueFilter}, httpFilters...)
 	}
@@ -471,12 +583,7 @@ func BuildCatchAllTCPListener(listenPort int, open bool, accessLog []AccessLog, 
 		AdditionalAddresses: listenAdditionalAddrs(transparent, listenPort),
 		Transparent:         transparent,
 		Freebind:            listenFreebind(transparent),
-		ListenerFilters: []NamedTyped{{
-			Name: "envoy.filters.listener.original_dst",
-			TypedConfig: typeOnly{
-				AtType: "type.googleapis.com/envoy.extensions.filters.listener.original_dst.v3.OriginalDst",
-			},
-		}},
+		ListenerFilters:     []NamedTyped{originalDstListenerFilter()},
 		FilterChains: []filterChain{{
 			Filters: []filter{{
 				Name: tcpProxyFilterName,
@@ -562,12 +669,7 @@ func buildOriginalDstListener(name string, listenPort int, accessLog []AccessLog
 		ListenerFiltersTimeout:           originalDstListenerFiltersTimeout,
 		ContinueOnListenerFiltersTimeout: true,
 		ListenerFilters: []NamedTyped{
-			{
-				Name: "envoy.filters.listener.original_dst",
-				TypedConfig: typeOnly{
-					AtType: "type.googleapis.com/envoy.extensions.filters.listener.original_dst.v3.OriginalDst",
-				},
-			},
+			originalDstListenerFilter(),
 			tlsInspectorListenerFilter(),
 		},
 		FilterChains: []filterChain{{

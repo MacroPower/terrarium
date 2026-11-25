@@ -55,6 +55,7 @@ func l7BodyWithHeaders(url, method string, headers []string, body, desc string) 
 	return assertion{Type: "l7_body_with_header", URL: url, Method: method, Headers: headers, Body: body, Desc: desc}
 }
 
+//nolint:unparam // parameterized for consistency with other assertion builders.
 func l7DeniedWithHeader(url, method, header, desc string) assertion {
 	return l7DeniedWithHeaders(url, method, []string{header}, desc)
 }
@@ -684,6 +685,47 @@ egress:
 			httpAllowed("http://target-remote:80/", "cidr-host-address: HTTP to the remote host"),
 			networkDenied("http://target-local:80/", "cidr-host-address: HTTP to the address of the VM denied"),
 			networkDenied("http://127.0.0.1:80/", "cidr-host-address: HTTP to loopback denied"),
+		},
+	},
+	// The HTTP rules of a CIDR rule allow only the requests to an
+	// address of its CIDR. The rule allows GET on port 80 to every
+	// address except the second address of the remote host. Envoy
+	// forwards each request that passes to the destination address of
+	// its connection, so the Host header of a request does not select
+	// the server. A request to the remote host with the Host header of
+	// the service on the VM therefore gets the answer of the remote
+	// host. The CIDR covers the address of the VM and the loopback
+	// addresses, but the rule does not allow a request to them.
+	{
+		name: "vm-cidr-http-rules",
+		config: `egress:
+  - toCIDRSet:
+      - cidr: "0.0.0.0/0"
+        except:
+          - "` + remoteHostSecondAddress + `/32"
+    toPorts:
+      - ports:
+          - port: "80"
+            protocol: TCP
+        rules:
+          http:
+            - method: "GET"
+`,
+		services: []serviceSpec{
+			remoteNginxService("target-remote", l7NginxConf),
+			remoteNginxServiceOnSecondAddress("target-except", l7NginxConf),
+			nginxService("target-local", defaultNginxConf),
+		},
+		assertions: []assertion{
+			l7Allowed("http://target-remote:80/", "GET", "ROOT_PATH", "cidr-http-rules: GET to the remote host"),
+			l7Denied("http://target-remote:80/", "POST", "cidr-http-rules: POST to the remote host denied"),
+			l7BodyWithHeader("http://target-remote:80/", "GET", "Host: target-local", "ROOT_PATH",
+				"cidr-http-rules: GET with the Host header of the VM service reaches the remote host"),
+			networkDenied("http://target-except:80/", "cidr-http-rules: GET to the except address denied"),
+			l7DeniedWithHeader("http://target-except:80/", "GET", "Host: target-remote",
+				"cidr-http-rules: GET to the except address with the Host header of the remote host denied"),
+			networkDenied("http://target-local:80/", "cidr-http-rules: GET to the address of the VM denied"),
+			networkDenied("http://127.0.0.1:80/", "cidr-http-rules: GET to loopback denied"),
 		},
 	},
 	{

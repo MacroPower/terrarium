@@ -148,34 +148,6 @@ func collectMITMRules(ctx context.Context, cfg *config.Config) []config.Resolved
 	return rules
 }
 
-// checkCatchAllL7Ports returns [config.ErrCIDRL7RequiresHTTPPort] for
-// the first TLS policy port where the domain "*" keeps HTTP rules. A
-// rule with toCIDR, toCIDRSet, or toEntities gives its HTTP rules the
-// domain "*". A TLS listener cannot terminate TLS for a server name
-// that the policy does not name, so it cannot apply those rules.
-// Config validation accepts such a rule on a port that either mode
-// opens. The open argument holds the ports that the caller's mode
-// opens, where the generator drops the HTTP rules. So the check
-// rejects a policy that the caller's mode cannot enforce.
-func checkCatchAllL7Ports(ctx context.Context, cfg *config.Config, open map[int]bool) error {
-	tlsPorts := []int{443}
-	tlsPorts = append(tlsPorts, cfg.ExtraPorts(ctx)...)
-
-	for _, p := range tlsPorts {
-		if open[p] {
-			continue
-		}
-
-		for _, r := range cfg.ResolveRulesForPort(ctx, p) {
-			if r.Domain == "*" && r.IsRestricted() {
-				return fmt.Errorf("%w: port %d", config.ErrCIDRL7RequiresHTTPPort, p)
-			}
-		}
-	}
-
-	return nil
-}
-
 // alsConfig captures the shared gRPC ALS config used by every
 // listener. Empty values mean stats is disabled and no access loggers
 // are emitted.
@@ -260,6 +232,14 @@ func (a alsConfig) tcpListenerLog(logName string) []envoy.AccessLog {
 // port of that result. When a rule opens port 80, the HTTP forward
 // listener allows every HTTP request, and it forwards each request to
 // the server that its Host header names.
+//
+// When a rule with toCIDR or toCIDRSet applies HTTP rules on port 80,
+// the bootstrap holds the listener of [envoy.BuildCIDRHTTPListener] on
+// [config.CIDRHTTPPort]. See [config.Config.ResolveCIDRHTTPRegions].
+// The firewall sends the TCP of port 80 to that listener when the
+// destination is an address that the host does not own. The HTTP
+// forward listener then serves only the TCP of port 80 to an address
+// of the host, and only the toFQDNs rules apply there.
 func GenerateEnvoyFromConfig(
 	ctx context.Context,
 	cfg *config.Config,
@@ -275,7 +255,9 @@ func GenerateEnvoyFromConfig(
 		resolvedPortSet[p] = true
 	}
 
-	openPorts := cfg.ResolveOpenPorts(ctx)
+	// A rule that lists a port only for UDP does not open the TCP
+	// listener of the port.
+	openPorts := cfg.ResolveOpenTCPPorts(ctx)
 
 	openPortSet := make(map[int]bool, len(openPorts))
 	for _, p := range openPorts {
@@ -289,10 +271,13 @@ func GenerateEnvoyFromConfig(
 		openPortListenerSet[p] = true
 	}
 
+	// Config validation accepts the HTTP rules of a rule with toCIDR
+	// or toCIDRSet on a port that a rule opens in any mode. This check
+	// rejects them on a port that container mode does not open.
 	if !cfg.IsEgressBlocked() {
-		err := checkCatchAllL7Ports(ctx, cfg, openPortSet)
+		err := cfg.CheckCIDRL7Ports(ctx, openPortSet)
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("checking CIDR HTTP rules: %w", err)
 		}
 	}
 
@@ -327,7 +312,17 @@ func GenerateEnvoyFromConfig(
 
 	if !blocked && !forwardPortSet[80] {
 		listeners = append(listeners,
-			buildHTTPForwardListener(ctx, cfg, resolvedPortSet, openPortSet, als, vmMode))
+			buildHTTPForwardListener(ctx, cfg, resolvedPortSet, als, vmMode))
+
+		// The listener for the plain HTTP of port 80 to the addresses
+		// of the rules with toCIDR or toCIDRSet and HTTP rules. The
+		// firewall sends to it the TCP of port 80 to each address that
+		// the host does not own.
+		if regions := cfg.ResolveCIDRHTTPRegions(ctx); len(regions) > 0 {
+			listeners = append(listeners, envoy.BuildCIDRHTTPListener(
+				config.CIDRHTTPPort, cfg.ResolveRulesForPort(ctx, 80), regions,
+				als.httpListenerLog("cidr_http"), vmMode))
+		}
 	}
 
 	for _, fwd := range cfg.TCPForwards {
@@ -494,15 +489,21 @@ func buildTLSPassthroughListener(
 // buildHTTPForwardListener creates the port 80 HTTP listener. When
 // FQDN rules resolve port 80, their rules drive the listener; otherwise
 // an open HTTP forward listener is created for unrestricted auditing.
+// The listener does not apply the HTTP rules of a rule with toCIDR or
+// toCIDRSet. See [envoy.BuildCIDRHTTPListener] for those rules.
+//
+// The listener allows every request when a rule opens the TCP of port
+// 80, see [config.Config.OpensTCPPort]. A rule that opens port 80 only
+// for UDP does not open the listener.
 func buildHTTPForwardListener(
 	ctx context.Context,
 	cfg *config.Config,
-	resolvedPortSet, openPortSet map[int]bool,
+	resolvedPortSet map[int]bool,
 	als alsConfig,
 	transparent bool,
 ) envoy.Listener {
 	rules := cfg.ResolveRulesForPort(ctx, 80)
-	open := openPortSet[80]
+	open := cfg.OpensTCPPort(ctx, 80)
 
 	if !resolvedPortSet[80] {
 		rules = nil

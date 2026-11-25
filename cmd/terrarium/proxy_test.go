@@ -230,6 +230,53 @@ func TestGenerateProxyEnvoyFromConfig(t *testing.T) {
 				"envoy.access_loggers.http_grpc",
 			},
 		},
+		// A forward proxy cannot check the destination address of a
+		// request against a CIDR, so it skips the rule and its HTTP
+		// rules. No virtual host serves the Host headers that no
+		// toFQDNs rule names.
+		"cidr http rules on port 80": {
+			yaml: "egress:\n" +
+				"  - toCIDR:\n" +
+				"      - 10.0.0.0/8\n" +
+				"    toPorts:\n" +
+				"      - ports:\n" +
+				"          - port: \"80\"\n" +
+				"        rules:\n" +
+				"          http:\n" +
+				"            - method: GET\n",
+			wantAbsent: []string{
+				"name: http_internal",
+				"name: restricted_*",
+				"name: cidr",
+				"original_dst",
+			},
+		},
+		"cidr http rules on port 80 beside an fqdn rule": {
+			yaml: "egress:\n" +
+				"  - toFQDNs:\n" +
+				"      - matchName: example.com\n" +
+				"    toPorts:\n" +
+				"      - ports:\n" +
+				"          - port: \"80\"\n" +
+				"  - toEntities:\n" +
+				"      - world\n" +
+				"    toPorts:\n" +
+				"      - ports:\n" +
+				"          - port: \"80\"\n" +
+				"        rules:\n" +
+				"          http:\n" +
+				"            - method: GET\n",
+			want: []string{
+				"name: http_internal",
+				"name: allowed",
+				"name: deny",
+			},
+			wantAbsent: []string{
+				"name: restricted_*",
+				"name: cidr",
+				"original_dst",
+			},
+		},
 		"cidr http rules on port opened by tcp rule": {
 			yaml: "egress:\n" +
 				"  - toPorts:\n" +
@@ -250,22 +297,6 @@ func TestGenerateProxyEnvoyFromConfig(t *testing.T) {
 			wantAbsent: []string{
 				"mitm_*",
 			},
-		},
-		"cidr http rules on port opened by udp rule": {
-			yaml: "egress:\n" +
-				"  - toPorts:\n" +
-				"      - ports:\n" +
-				"          - port: \"443\"\n" +
-				"            protocol: UDP\n" +
-				"  - toCIDR:\n" +
-				"      - 10.0.0.0/8\n" +
-				"    toPorts:\n" +
-				"      - ports:\n" +
-				"          - port: \"443\"\n" +
-				"        rules:\n" +
-				"          http:\n" +
-				"            - method: GET\n",
-			err: config.ErrCIDRL7RequiresHTTPPort,
 		},
 		"cidr http rules on port opened by port range": {
 			yaml: "egress:\n" +

@@ -543,6 +543,22 @@ func TestResolveRulesForPort(t *testing.T) {
 				{Domain: "api.example.com", HTTPRules: []config.ResolvedHTTPRule{{Path: "/api"}}},
 			},
 		},
+		"UDP-only entry does not allow the TCP of the port": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchPattern: "*"}},
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "80", Protocol: "UDP"}}}},
+			})},
+			port:     80,
+			wantNone: true,
+		},
+		"ANY entry allows the TCP of the port": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "80", Protocol: "ANY"}}}},
+			})},
+			port: 80,
+			want: []config.ResolvedRule{{Domain: "example.com"}},
+		},
 		"TCP plain L4 still nullifies TCP L7 on same port": {
 			cfg: &config.Config{Egress: egressRules(config.EgressRule{
 				ToFQDNs: []config.FQDNSelector{{MatchName: "api.example.com"}},
@@ -815,6 +831,34 @@ func TestResolveRulesForPort(t *testing.T) {
 			)},
 			port: 443,
 			want: []config.ResolvedRule{{Domain: "github.com"}},
+		},
+		"CIDR rule with HTTP rules adds no domain": {
+			cfg: &config.Config{Egress: egressRules(
+				config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "github.com"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "80"}}}},
+				},
+				config.EgressRule{
+					ToCIDR: []string{"10.0.0.0/8"},
+					ToPorts: []config.PortRule{{
+						Ports: []config.Port{{Port: "80"}},
+						Rules: &config.L7Rules{HTTP: []config.HTTPRule{{Method: "GET"}}},
+					}},
+				},
+			)},
+			port: 80,
+			want: []config.ResolvedRule{{Domain: "github.com"}},
+		},
+		"CIDR rule with HTTP rules alone": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToCIDRSet: []config.CIDRRule{{CIDR: "10.0.0.0/8"}},
+				ToPorts: []config.PortRule{{
+					Ports: []config.Port{{Port: "80"}},
+					Rules: &config.L7Rules{HTTP: []config.HTTPRule{{Method: "GET"}}},
+				}},
+			})},
+			port:     80,
+			wantNone: true,
 		},
 	}
 
@@ -1120,7 +1164,7 @@ func TestResolveRulesHeadersEntries(t *testing.T) {
 	}
 }
 
-func TestResolveOpenPorts(t *testing.T) {
+func TestResolveOpenTCPPorts(t *testing.T) {
 	t.Parallel()
 
 	tests := map[string]struct {
@@ -1173,18 +1217,146 @@ func TestResolveOpenPorts(t *testing.T) {
 			)},
 			want: []int{3000},
 		},
+		"UDP entry not open": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToPorts: []config.PortRule{{Ports: []config.Port{
+					{Port: "443", Protocol: config.ProtoUDP},
+					{Port: "8443", Protocol: config.ProtoTCP},
+				}}},
+			})},
+			want: []int{8443},
+		},
+		"ANY entry open": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "443", Protocol: config.ProtoAny}}}},
+			})},
+			want: []int{443},
+		},
+		"TCP range opens its first port": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToPorts: []config.PortRule{{Ports: []config.Port{
+					{Port: "8000", EndPort: 8100, Protocol: config.ProtoTCP},
+					{Port: "9000", EndPort: 9100, Protocol: config.ProtoUDP},
+				}}},
+			})},
+			want: []int{8000},
+		},
 	}
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			got := tt.cfg.ResolveOpenPorts(t.Context())
+			got := tt.cfg.ResolveOpenTCPPorts(t.Context())
 			if tt.want == nil {
 				assert.Empty(t, got)
 			} else {
 				assert.Equal(t, tt.want, got)
 			}
+		})
+	}
+}
+
+func TestOpensTCPPort(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		egress []config.EgressRule
+		want   bool
+	}{
+		"TCP port": {
+			egress: []config.EgressRule{{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "80", Protocol: "TCP"}}}},
+			}},
+			want: true,
+		},
+		"ANY port": {
+			egress: []config.EgressRule{{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "80", Protocol: "ANY"}}}},
+			}},
+			want: true,
+		},
+		"empty protocol": {
+			egress: []config.EgressRule{{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "80"}}}},
+			}},
+			want: true,
+		},
+		"UDP port": {
+			egress: []config.EgressRule{{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "80", Protocol: "UDP"}}}},
+			}},
+		},
+		"TCP range that holds the port": {
+			egress: []config.EgressRule{{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "70", EndPort: 90, Protocol: "TCP"}}}},
+			}},
+			want: true,
+		},
+		"TCP range that ends at the port": {
+			egress: []config.EgressRule{{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "70", EndPort: 80, Protocol: "TCP"}}}},
+			}},
+			want: true,
+		},
+		"TCP range that does not hold the port": {
+			egress: []config.EgressRule{{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "81", EndPort: 90, Protocol: "TCP"}}}},
+			}},
+		},
+		"UDP range that holds the port": {
+			egress: []config.EgressRule{{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "70", EndPort: 90, Protocol: "UDP"}}}},
+			}},
+		},
+		"another TCP port": {
+			egress: []config.EgressRule{{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "8080", Protocol: "TCP"}}}},
+			}},
+		},
+		"port 0": {
+			egress: []config.EgressRule{{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "TCP"}}}},
+			}},
+			want: true,
+		},
+		"port 0 ANY": {
+			egress: []config.EgressRule{{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "ANY"}}}},
+			}},
+			want: true,
+		},
+		"port 0 UDP": {
+			egress: []config.EgressRule{{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "UDP"}}}},
+			}},
+		},
+		"entry without ports": {
+			egress: []config.EgressRule{{
+				ToPorts: []config.PortRule{{}},
+			}},
+			want: true,
+		},
+		"rule with toFQDNs": {
+			egress: []config.EgressRule{{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "80", Protocol: "TCP"}}}},
+			}},
+		},
+		"rule with toCIDR": {
+			egress: []config.EgressRule{{
+				ToCIDR:  []string{"10.0.0.0/8"},
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "80", Protocol: "TCP"}}}},
+			}},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := &config.Config{Egress: egressRules(tt.egress...)}
+			assert.Equal(t, tt.want, cfg.OpensTCPPort(t.Context(), 80))
 		})
 	}
 }
@@ -2265,6 +2437,48 @@ func TestResolveCIDRRules(t *testing.T) {
 			wantIPv4: []config.ResolvedCIDR{
 				{CIDR: "198.51.100.0/24", RuleIndex: 1},
 			},
+		},
+		"L7Ports holds the ports with HTTP rules": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToCIDR: []string{"10.0.0.0/8"},
+					ToPorts: []config.PortRule{
+						{
+							Ports: []config.Port{{Port: "80", Protocol: "TCP"}},
+							Rules: &config.L7Rules{HTTP: []config.HTTPRule{{Method: "GET"}}},
+						},
+						{Ports: []config.Port{{Port: "8080", Protocol: "TCP"}}},
+					},
+				}),
+			},
+			validate: true,
+			wantIPv4: []config.ResolvedCIDR{{
+				CIDR: "10.0.0.0/8",
+				Ports: []config.ResolvedPortProto{
+					{Port: 80, Protocol: "TCP"},
+					{Port: 8080, Protocol: "TCP"},
+				},
+				L7Ports: map[int]bool{80: true},
+			}},
+		},
+		"L7Ports leaves out a port that an entry without HTTP rules lists": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToCIDR: []string{"10.0.0.0/8"},
+					ToPorts: []config.PortRule{
+						{
+							Ports: []config.Port{{Port: "80", Protocol: "TCP"}},
+							Rules: &config.L7Rules{HTTP: []config.HTTPRule{{Method: "GET"}}},
+						},
+						{Ports: []config.Port{{Port: "80", Protocol: "TCP"}}},
+					},
+				}),
+			},
+			validate: true,
+			wantIPv4: []config.ResolvedCIDR{{
+				CIDR:  "10.0.0.0/8",
+				Ports: []config.ResolvedPortProto{{Port: 80, Protocol: "TCP"}},
+			}},
 		},
 	}
 

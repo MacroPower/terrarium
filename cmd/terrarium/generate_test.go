@@ -1581,9 +1581,92 @@ func TestGenerateEnvoyFromConfig(t *testing.T) {
 					}},
 				},
 			)},
-			caBundlePath: "/etc/ssl/bundle.pem",
-			want:         []string{"tls_passthrough"},
-			notWant:      []string{"mitm_*"},
+			err: config.ErrCIDRL7RequiresHTTPPort,
+		},
+		"cidr http rules on extra port opened by udp rule": {
+			cfg: &config.Config{Egress: egressRules(
+				config.EgressRule{
+					ToCIDR: []string{"10.1.0.0/24"},
+					ToPorts: []config.PortRule{{
+						Ports: []config.Port{{Port: "8443", Protocol: config.ProtoTCP}},
+						Rules: &config.L7Rules{HTTP: []config.HTTPRule{{Method: "GET"}}},
+					}},
+				},
+				config.EgressRule{
+					ToPorts: []config.PortRule{{
+						Ports: []config.Port{{Port: "8443", Protocol: config.ProtoUDP}},
+					}},
+				},
+			)},
+			err: config.ErrCIDRL7RequiresHTTPPort,
+		},
+		"cidr http rules on extra port opened by any rule": {
+			cfg: &config.Config{Egress: egressRules(
+				config.EgressRule{
+					ToCIDR: []string{"10.1.0.0/24"},
+					ToPorts: []config.PortRule{{
+						Ports: []config.Port{{Port: "8443", Protocol: config.ProtoTCP}},
+						Rules: &config.L7Rules{HTTP: []config.HTTPRule{{Method: "GET"}}},
+					}},
+				},
+				config.EgressRule{
+					ToPorts: []config.PortRule{{
+						Ports: []config.Port{{Port: "8443", Protocol: config.ProtoAny}},
+					}},
+				},
+			)},
+			want:    []string{"name: open_port_8443"},
+			notWant: []string{"tls_passthrough_8443"},
+		},
+		"udp rule does not open the TLS listener of port 443": {
+			cfg: &config.Config{Egress: egressRules(
+				config.EgressRule{
+					ToPorts: []config.PortRule{{
+						Ports: []config.Port{{Port: "443", Protocol: config.ProtoUDP}},
+					}},
+				},
+				config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{{
+						Ports: []config.Port{{Port: "443", Protocol: config.ProtoTCP}},
+					}},
+				},
+			)},
+			want:    []string{"tls_passthrough", "example.com"},
+			notWant: []string{"passthrough_open"},
+		},
+		"udp rule does not open the TLS listener of an extra port": {
+			cfg: &config.Config{Egress: egressRules(
+				config.EgressRule{
+					ToPorts: []config.PortRule{{
+						Ports: []config.Port{{Port: "8443", Protocol: config.ProtoUDP}},
+					}},
+				},
+				config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{{
+						Ports: []config.Port{{Port: "8443", Protocol: config.ProtoTCP}},
+					}},
+				},
+			)},
+			want:    []string{"tls_passthrough_8443", "example.com"},
+			notWant: []string{"tls_passthrough_8443_open"},
+		},
+		"tcp range opens the TLS listener of its first port": {
+			cfg: &config.Config{Egress: egressRules(
+				config.EgressRule{
+					ToPorts: []config.PortRule{{
+						Ports: []config.Port{{Port: "443", EndPort: 450, Protocol: config.ProtoTCP}},
+					}},
+				},
+				config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{{
+						Ports: []config.Port{{Port: "443", Protocol: config.ProtoTCP}},
+					}},
+				},
+			)},
+			want: []string{"tls_passthrough", "name: passthrough_open"},
 		},
 		"cidr http rules beside toPorts entry without ports": {
 			cfg: &config.Config{Egress: egressRules(
@@ -1958,10 +2041,282 @@ func TestGenerateEnvoyFromConfigOpenPortListener(t *testing.T) {
 	}
 }
 
+// bootstrapVirtualHosts returns, for each listener of the Envoy
+// bootstrap conf, the names of the virtual hosts of each filter chain
+// of the listener. The result holds the listeners by their name and
+// the chains in their order. A chain whose first network filter has no
+// route config has no virtual hosts.
+func bootstrapVirtualHosts(t *testing.T, conf string) map[string][][]string {
+	t.Helper()
+
+	var bootstrap struct {
+		StaticResources struct {
+			Listeners []struct {
+				Name         string `yaml:"name"`
+				FilterChains []struct {
+					Filters []struct {
+						TypedConfig struct {
+							RouteConfig struct {
+								VirtualHosts []struct {
+									Name string `yaml:"name"`
+								} `yaml:"virtual_hosts"`
+							} `yaml:"route_config"`
+						} `yaml:"typed_config"`
+					} `yaml:"filters"`
+				} `yaml:"filter_chains"`
+			} `yaml:"listeners"`
+		} `yaml:"static_resources"`
+	}
+
+	require.NoError(t, yaml.Unmarshal([]byte(conf), &bootstrap))
+
+	listeners := map[string][][]string{}
+
+	for _, l := range bootstrap.StaticResources.Listeners {
+		chains := make([][]string, 0, len(l.FilterChains))
+
+		for _, fc := range l.FilterChains {
+			require.NotEmpty(t, fc.Filters, "filters of a filter chain of listener %s", l.Name)
+
+			names := []string{}
+			for _, vhost := range fc.Filters[0].TypedConfig.RouteConfig.VirtualHosts {
+				names = append(names, vhost.Name)
+			}
+
+			chains = append(chains, names)
+		}
+
+		listeners[l.Name] = chains
+	}
+
+	return listeners
+}
+
+// TestGenerateEnvoyFromConfigCIDRHTTPListener checks which bootstraps
+// hold the listener that applies the HTTP rules of a rule with toCIDR
+// or toCIDRSet on port 80. Only that listener holds the virtual host
+// of those rules, which forwards to the original destination of a
+// connection. The HTTP forward listener serves the TCP of port 80 to
+// an address of the host, so it holds only the virtual hosts of the
+// toFQDNs rules.
+func TestGenerateEnvoyFromConfigCIDRHTTPListener(t *testing.T) {
+	t.Parallel()
+
+	tcp := func(port string) []config.Port {
+		return []config.Port{{Port: port, Protocol: "TCP"}}
+	}
+
+	http := func(method string) config.PortRule {
+		return config.PortRule{
+			Ports: tcp("80"),
+			Rules: &config.L7Rules{HTTP: []config.HTTPRule{{Method: method}}},
+		}
+	}
+
+	fqdn := config.EgressRule{
+		ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+		ToPorts: []config.PortRule{{Ports: tcp("80")}},
+	}
+
+	tests := map[string]struct {
+		// want holds the names of the virtual hosts of each filter
+		// chain of the CIDR HTTP listener. It is nil when the
+		// bootstrap must not hold the listener.
+		want [][]string
+		// wantForward holds the names of the virtual hosts of the
+		// HTTP forward listener.
+		wantForward []string
+		egress      []config.EgressRule
+		vmMode      bool
+	}{
+		"CIDR rule with HTTP rules": {
+			egress: []config.EgressRule{{
+				ToCIDR:  []string{"10.1.0.0/24"},
+				ToPorts: []config.PortRule{http("GET")},
+			}},
+			want:        [][]string{{}, {"cidr"}},
+			wantForward: []string{},
+		},
+		"CIDR rule with HTTP rules in VM mode": {
+			egress: []config.EgressRule{{
+				ToCIDR:  []string{"10.1.0.0/24"},
+				ToPorts: []config.PortRule{http("GET")},
+			}},
+			vmMode:      true,
+			want:        [][]string{{}, {"cidr"}},
+			wantForward: []string{},
+		},
+		"CIDR rule with HTTP rules beside an FQDN rule": {
+			egress: []config.EgressRule{
+				fqdn,
+				{
+					ToCIDRSet: []config.CIDRRule{{CIDR: "10.1.0.0/24", Except: []string{"10.1.0.3/32"}}},
+					ToPorts:   []config.PortRule{http("GET")},
+				},
+			},
+			want:        [][]string{{"allowed"}, {"allowed", "cidr"}},
+			wantForward: []string{"allowed"},
+		},
+		"CIDR rules with nested CIDRs": {
+			egress: []config.EgressRule{
+				{ToCIDR: []string{"10.0.0.0/8"}, ToPorts: []config.PortRule{http("GET")}},
+				{ToCIDR: []string{"10.1.0.0/16"}, ToPorts: []config.PortRule{http("POST")}},
+			},
+			want:        [][]string{{}, {"cidr"}, {"cidr"}},
+			wantForward: []string{},
+		},
+		"world CIDRs": {
+			egress: []config.EgressRule{{
+				ToCIDR:  []string{"0.0.0.0/0", "::/0"},
+				ToPorts: []config.PortRule{http("GET")},
+			}},
+			want:        [][]string{{"cidr"}},
+			wantForward: []string{},
+		},
+		// In VM mode, the NAT prerouting chain sends the forwarded
+		// TCP of port 80 to the CIDR HTTP listener, whatever CIDR
+		// holds its destination. So the listener forwards every
+		// request to the CIDR of a rule without HTTP rules.
+		"CIDR rule without toPorts beside a CIDR rule with HTTP rules in VM mode": {
+			egress: []config.EgressRule{
+				{ToCIDR: []string{"10.1.0.0/24"}, ToPorts: []config.PortRule{http("GET")}},
+				{ToCIDR: []string{"10.2.0.0/24"}},
+			},
+			vmMode:      true,
+			want:        [][]string{{}, {"cidr"}, {"cidr"}},
+			wantForward: []string{},
+		},
+		"CIDR rule without HTTP rules": {
+			egress: []config.EgressRule{
+				fqdn,
+				{ToCIDR: []string{"10.1.0.0/24"}, ToPorts: []config.PortRule{{Ports: tcp("80")}}},
+			},
+			wantForward: []string{"allowed"},
+		},
+		// Every HTTP request of port 80 passes, so the HTTP rules
+		// do not deny a request.
+		"rule with toPorts and no L3 selector opens port 80": {
+			egress: []config.EgressRule{
+				{ToPorts: []config.PortRule{{Ports: tcp("80")}}},
+				{ToCIDR: []string{"10.1.0.0/24"}, ToPorts: []config.PortRule{http("GET")}},
+			},
+			wantForward: []string{"open"},
+		},
+		"rule with toPorts and no L3 selector opens port 0": {
+			egress: []config.EgressRule{
+				{ToPorts: []config.PortRule{{Ports: tcp("0")}}},
+				{ToCIDR: []string{"10.1.0.0/24"}, ToPorts: []config.PortRule{http("GET")}},
+			},
+			wantForward: []string{"open"},
+		},
+		"rule with toPorts and no L3 selector has an entry without ports": {
+			egress: []config.EgressRule{
+				{ToPorts: []config.PortRule{{}}},
+				{ToCIDR: []string{"10.1.0.0/24"}, ToPorts: []config.PortRule{http("GET")}},
+			},
+			wantForward: []string{"open"},
+		},
+		"matchPattern star allows every domain on port 80": {
+			egress: []config.EgressRule{
+				{
+					ToFQDNs: []config.FQDNSelector{{MatchPattern: "*"}},
+					ToPorts: []config.PortRule{{Ports: tcp("80")}},
+				},
+				{ToCIDR: []string{"10.1.0.0/24"}, ToPorts: []config.PortRule{http("GET")}},
+			},
+			wantForward: []string{"allowed"},
+		},
+		// A rule that lists port 80 only for UDP does not allow the
+		// TCP of the port. So it does not open the HTTP forward
+		// listener, and the HTTP rules of the CIDR rule apply.
+		"rule with toPorts and no L3 selector opens port 80 for UDP": {
+			egress: []config.EgressRule{
+				{ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "80", Protocol: "UDP"}}}}},
+				{ToCIDR: []string{"10.1.0.0/24"}, ToPorts: []config.PortRule{http("GET")}},
+			},
+			want:        [][]string{{}, {"cidr"}},
+			wantForward: []string{},
+		},
+		"rule with toPorts and no L3 selector opens port 0 for UDP": {
+			egress: []config.EgressRule{
+				{ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "UDP"}}}}},
+				{ToCIDR: []string{"10.1.0.0/24"}, ToPorts: []config.PortRule{http("GET")}},
+			},
+			want:        [][]string{{}, {"cidr"}},
+			wantForward: []string{},
+		},
+		"matchPattern star on port 80 for UDP": {
+			egress: []config.EgressRule{
+				{
+					ToFQDNs: []config.FQDNSelector{{MatchPattern: "*"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "80", Protocol: "UDP"}}}},
+				},
+				{ToCIDR: []string{"10.1.0.0/24"}, ToPorts: []config.PortRule{http("GET")}},
+			},
+			want:        [][]string{{}, {"cidr"}},
+			wantForward: []string{},
+		},
+		// The entry without HTTP rules allows every connection to
+		// port 80 of the CIDR. The CIDR catch-all listener forwards
+		// that TCP, and no listener applies the HTTP rules.
+		"entry without HTTP rules for port 80 in the same rule": {
+			egress: []config.EgressRule{{
+				ToCIDR:  []string{"10.1.0.0/24"},
+				ToPorts: []config.PortRule{http("GET"), {Ports: tcp("80")}},
+			}},
+			wantForward: []string{},
+		},
+	}
+
+	for name, tt := range tests {
+		// The cases share rules and their subtests run in parallel,
+		// and the validation normalizes a policy in place.
+		cfg := &config.Config{Egress: egressRules(tt.egress...)}
+		require.NoError(t, cfg.Validate(t.Context()))
+
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			conf, err := GenerateEnvoyFromConfig(t.Context(), cfg, "", "", tt.vmMode)
+			require.NoError(t, err)
+
+			vhosts := bootstrapVirtualHosts(t, conf)
+
+			require.Contains(t, vhosts, "http_forward")
+			require.Len(t, vhosts["http_forward"], 1)
+			assert.Equal(t, tt.wantForward, vhosts["http_forward"][0])
+
+			// No other listener holds the virtual host that forwards
+			// to the original destination.
+			for listener, chains := range vhosts {
+				if listener == "cidr_http" {
+					continue
+				}
+
+				for _, chain := range chains {
+					assert.NotContains(t, chain, "cidr", "virtual hosts of listener %s", listener)
+				}
+			}
+
+			if tt.want == nil {
+				assert.NotContains(t, vhosts, "cidr_http")
+
+				return
+			}
+
+			require.Contains(t, vhosts, "cidr_http")
+			assert.Equal(t, tt.want, vhosts["cidr_http"])
+			assert.Equal(t, config.CIDRHTTPPort, bootstrapListeners(t, conf)["cidr_http"].Port)
+		})
+	}
+}
+
 // TestGenerateEnvoyFromConfigOriginalDstListenersLoad checks that the
-// envoy on PATH loads the bootstrap of a policy with the CIDR
-// catch-all listener and the bootstrap of a policy with open port
-// listeners. No proxy bootstrap holds those listeners, so
+// envoy on PATH loads the bootstraps with the listeners that forward
+// to the original destination of a connection. One policy gives the
+// CIDR catch-all listener, one gives open port listeners, and one
+// gives the CIDR HTTP listener. No proxy bootstrap holds those
+// listeners, so
 // [TestProxyCoverageBootstraps] does not load their fields.
 func TestGenerateEnvoyFromConfigOriginalDstListenersLoad(t *testing.T) {
 	t.Parallel()
@@ -1983,6 +2338,49 @@ func TestGenerateEnvoyFromConfigOriginalDstListenersLoad(t *testing.T) {
 		}}}},
 	)}
 
+	// The HTTP rules of the CIDR rules compare a header value, and the
+	// FQDN rule has a wildcard domain. One CIDR rule has no HTTP
+	// rules, so one chain forwards every request. So the chains of the
+	// CIDR HTTP listener hold every filter, every per-filter config,
+	// and every route that the listener can hold.
+	cidrHTTP := &config.Config{Egress: egressRules(
+		config.EgressRule{
+			ToFQDNs: []config.FQDNSelector{{MatchPattern: "*.example.com"}},
+			ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "80", Protocol: "TCP"}}}},
+		},
+		config.EgressRule{
+			ToCIDRSet: []config.CIDRRule{
+				{CIDR: "10.0.0.0/8", Except: []string{"10.1.0.0/16"}},
+				{CIDR: "fd00::/8", Except: []string{"fd00:1::/32"}},
+			},
+			ToPorts: []config.PortRule{{
+				Ports: []config.Port{{Port: "80", Protocol: "TCP"}},
+				Rules: &config.L7Rules{HTTP: []config.HTTPRule{{
+					Method: "GET",
+					Path:   "/api/.*",
+					HeaderMatches: []config.HeaderMatch{
+						{Name: "X-Token", Value: "secret"},
+						{Name: "X-Trace", Value: "on", Mismatch: config.MismatchLOG},
+					},
+				}}},
+			}},
+		},
+		config.EgressRule{
+			ToCIDR: []string{"10.1.2.0/24"},
+			ToPorts: []config.PortRule{{
+				Ports: []config.Port{{Port: "80", Protocol: "TCP"}},
+				Rules: &config.L7Rules{HTTP: []config.HTTPRule{{Method: "POST"}}},
+			}},
+		},
+		config.EgressRule{ToCIDR: []string{"192.168.0.0/16"}},
+	)}
+
+	// The subtests share the policies and run in parallel, and the
+	// validation normalizes a policy in place.
+	for _, cfg := range []*config.Config{cidr, openPorts, cidrHTTP} {
+		require.NoError(t, cfg.Validate(t.Context()))
+	}
+
 	tests := map[string]struct {
 		cfg *config.Config
 		// want holds the names of the listeners that the bootstrap
@@ -1990,6 +2388,15 @@ func TestGenerateEnvoyFromConfigOriginalDstListenersLoad(t *testing.T) {
 		want   []string
 		vmMode bool
 	}{
+		"CIDR HTTP listener in container mode": {
+			cfg:  cidrHTTP,
+			want: []string{"cidr_http", "http_forward"},
+		},
+		"CIDR HTTP listener in VM mode": {
+			cfg:    cidrHTTP,
+			want:   []string{"cidr_http", "http_forward"},
+			vmMode: true,
+		},
 		"CIDR catch-all listener in container mode": {
 			cfg:  cidr,
 			want: []string{"cidr_catch_all"},
