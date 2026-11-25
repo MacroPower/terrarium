@@ -346,6 +346,19 @@ func TestApplyRules_FQDNTLSPreRoutingOtherRules(t *testing.T) {
 			},
 			noDNAT: true,
 		},
+		"rule that opens every TCP port and every UDP port": {
+			other: config.EgressRule{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0"}}}},
+			},
+			noDNAT: true,
+		},
+		// The rule allows only UDP, so the serverNames still apply
+		// to the forwarded TCP.
+		"rule that opens every UDP port": {
+			other: config.EgressRule{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "UDP"}}}},
+			},
+		},
 	}
 
 	for name, tc := range tcs {

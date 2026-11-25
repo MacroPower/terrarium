@@ -736,9 +736,13 @@ func generateProxyEnvoyBootstrap(
 	case cfg.IsEgressBlocked():
 		params.Mode = envoy.ProxyModeBlocked
 
-	case cfg.IsEgressUnrestricted() || cfg.HasUnrestrictedOpenPorts(ctx):
-		// A toPorts-only rule with no ports allows all destinations
-		// on all ports; Cilium OR semantics override any L7 rules.
+	case cfg.IsEgressUnrestricted() || cfg.OpensEveryTCPPort(ctx):
+		// A toPorts-only rule that opens every TCP port allows TCP
+		// to every destination on every port. Egress rules allow
+		// the traffic that any one of them allows, so that rule
+		// overrides the L7 rules of the other rules. A rule that
+		// lists port 0 only for UDP does not open a TCP port, and
+		// the proxy forwards only TCP.
 		params.Mode = envoy.ProxyModeOpen
 
 	default:
@@ -958,12 +962,14 @@ func checkProxyPolicy(ctx context.Context, cfg *config.Config, openPortRules []c
 
 // openTCPPorts returns the single TCP ports from the resolved
 // toPorts-only rules. Ranges and non-TCP protocols are excluded
-// (warned about in [checkProxyPolicy]).
+// (warned about in [checkProxyPolicy]). An entry with Port 0 stands
+// for every port of its protocol, so it does not add a port. See
+// [config.Config.OpensEveryTCPPort] for such an entry with TCP.
 func openTCPPorts(openPortRules []config.ResolvedOpenPort) map[int]bool {
 	out := make(map[int]bool)
 
 	for _, op := range openPortRules {
-		if op.Protocol == config.ProtoTCP && op.EndPort == 0 {
+		if op.Protocol == config.ProtoTCP && op.Port != 0 && op.EndPort == 0 {
 			out[op.Port] = true
 		}
 	}

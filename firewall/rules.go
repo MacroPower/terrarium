@@ -414,7 +414,7 @@ func addFilterRules(
 	fqdnRulePorts := cfg.ResolveFQDNNonTCPPorts(ctx)
 	catchAllFQDNRules := cfg.ResolveCatchAllFQDNRules()
 	icmpFQDNRules := cfg.ResolveICMPFQDNRules()
-	unrestrictedIdx, unrestricted := cfg.UnrestrictedOpenPortsIndex(ctx)
+	unrestrictedIdx, unrestricted := cfg.UnrestrictedOpenPortsIndex()
 
 	// Create FQDN sets before rules reference them.
 	fqdnSets := make(map[int]setRef)
@@ -590,17 +590,19 @@ func addFilterRules(
 	addICMPRules(conn, table, terrariumChain, allowICMPs, icmpFQDNSets, uids, emitter)
 
 	if unrestricted {
-		// Unrestricted open ports: ACCEPT all user traffic, and log
-		// it with the index of the first rule that opens every port.
-		// The NAT REDIRECT rules still send the TCP of the FQDN ports
-		// to Envoy. On port 80, the HTTP forward listener allows every
-		// request when the rule opens every TCP port, see
-		// [config.Config.OpensTCPPort]. The listeners of the other
-		// ports keep their L7 filtering.
+		// Unrestricted open ports: a rule with toPorts and no L3
+		// selector has a toPorts entry without ports, which allows
+		// every protocol on every port. ACCEPT all user traffic, and
+		// log it with the index of the first such rule. The NAT
+		// REDIRECT rules still send the TCP of the FQDN ports to
+		// Envoy. On port 80, the HTTP forward listener allows every
+		// request, see [config.Config.OpensTCPPort]. The listeners of
+		// the other ports keep their L7 filtering.
 		emitter.accept(conn, table, terrariumChain, unrestrictedIdx,
 			matchFilteredTraffic(uids))
 	} else {
-		// Open port rules.
+		// Open port rules. A rule that lists port 0 opens every
+		// port of the protocol of that entry, and no other protocol.
 		for _, op := range openPortRules {
 			addOpenPortRule(conn, table, terrariumChain, op, uids, emitter)
 		}
@@ -678,7 +680,7 @@ func addFilterRules(
 		natPreRouting := addNATPreRouting(conn, table, resolvedPorts, openPortListeners, cidrHTTP, cidrTLSPorts,
 			cfg.TCPForwards, deny4, denyPortOnly, cidr4, catchAllFQDNRules, catchAllSets, uids)
 		addFQDNTLSPreRouting(conn, table, natPreRouting, catchAllFQDNRules, catchAllSets,
-			openPortRules, unrestricted)
+			openPortRules, cfg.OpensEveryTCPPort(ctx))
 		addForwardChain(conn, table, terrariumChain)
 		addInputChain(conn, table, terrariumChain, originalDstPorts)
 	}

@@ -690,10 +690,24 @@ func addCIDRChains(
 // TCP single ports are handled by Envoy via NAT REDIRECT. The emitter
 // logs the first packet of each new flow that an ACCEPT matches, with
 // the egress index of the rule.
+//
+// An entry with Port 0 stands for every port of its protocol. Its
+// ACCEPT matches only that protocol, so it does not accept another
+// protocol, such as ICMP. For TCP, the entry gets a direct ACCEPT as a
+// port range does.
 func addOpenPortRule(
 	conn Conn, table *nftables.Table, chain *nftables.Chain,
 	op config.ResolvedOpenPort, uids UIDs, emitter logEmitter,
 ) {
+	if op.Port == 0 {
+		emitter.accept(conn, table, chain, op.EgressIndex,
+			matchFilteredTraffic(uids),
+			matchL4Proto(protoNum(op.Protocol)),
+		)
+
+		return
+	}
+
 	if op.Protocol == config.ProtoUDP {
 		emitter.accept(conn, table, chain, op.EgressIndex,
 			matchFilteredTraffic(uids),
@@ -2565,9 +2579,9 @@ func addAllowNATPreRoutingAccept(
 // adds one more ACCEPT rule for each TCP port range that a rule
 // without an L3 selector lists. See [addOpenPortRule].
 //
-// When unrestricted is true, a rule without an L3 selector opens
-// every port, and the filter chain accepts all forwarded TCP. The
-// function then adds nothing.
+// When everyTCPPort is true, a rule without an L3 selector opens
+// every TCP port, and the filter chain accepts all forwarded TCP. The
+// function then adds nothing. See [config.Config.OpensEveryTCPPort].
 //
 // The ACCEPT rules and the DNAT rules match only TCP to an address
 // that the host does not own. The FORWARD chain never sees TCP to an
@@ -2578,10 +2592,10 @@ func addAllowNATPreRoutingAccept(
 func addFQDNTLSPreRouting(
 	conn Conn, table *nftables.Table, chain *nftables.Chain,
 	catchAllFQDNRules []config.CatchAllFQDNRule, catchAllSets map[int]setRef,
-	openPorts []config.ResolvedOpenPort, unrestricted bool,
+	openPorts []config.ResolvedOpenPort, everyTCPPort bool,
 ) {
 	dnats := fqdnTLSRedirectMatches(catchAllFQDNRules, catchAllSets, false)
-	if len(dnats) == 0 || unrestricted {
+	if len(dnats) == 0 || everyTCPPort {
 		return
 	}
 

@@ -446,26 +446,42 @@ func TestGenerateProxyEnvoyFromConfig(t *testing.T) {
 				"mitm_*",
 			},
 		},
-		"cidr http rules beside toPorts entry with port 0 for UDP": {
+		"fqdn rule beside toPorts entry with port 0": {
 			yaml: "egress:\n" +
-				"  - toPorts:\n" +
-				"      - ports:\n" +
-				"          - port: \"0\"\n" +
-				"            protocol: UDP\n" +
-				"  - toCIDR:\n" +
-				"      - 10.0.0.0/8\n" +
+				"  - toFQDNs:\n" +
+				"      - matchName: example.com\n" +
 				"    toPorts:\n" +
 				"      - ports:\n" +
 				"          - port: \"443\"\n" +
-				"        rules:\n" +
-				"          http:\n" +
-				"            - method: GET\n",
+				"  - toPorts:\n" +
+				"      - ports:\n" +
+				"          - port: \"0\"\n",
 			want: []string{
 				"name: open",
 			},
 			wantAbsent: []string{
-				"tls_internal_443",
-				"mitm_*",
+				"internal_listener:",
+			},
+		},
+		// The proxy forwards only TCP, and port 0 for UDP does not
+		// open a TCP port. So the proxy keeps the rule of the domain.
+		"fqdn rule beside toPorts entry with port 0 for UDP": {
+			yaml: "egress:\n" +
+				"  - toFQDNs:\n" +
+				"      - matchName: example.com\n" +
+				"    toPorts:\n" +
+				"      - ports:\n" +
+				"          - port: \"443\"\n" +
+				"  - toPorts:\n" +
+				"      - ports:\n" +
+				"          - port: \"0\"\n" +
+				"            protocol: UDP\n",
+			want: []string{
+				"example.com:443",
+				"name: tls_internal_443",
+			},
+			wantAbsent: []string{
+				"name: open",
 			},
 		},
 	}

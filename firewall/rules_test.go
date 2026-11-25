@@ -558,48 +558,134 @@ func TestApplyRules_FQDNZombieCTOrdering(t *testing.T) {
 		"ESTABLISHED must come before Lookup (zombie/CT semantics)")
 }
 
-func TestApplyRules_UnrestrictedOpenPorts(t *testing.T) {
+// TestApplyRules_PortOnly_Protocols checks the ACCEPT rules of
+// terrarium_output for a rule with toPorts and no L3 selector. A
+// toPorts entry without ports accepts every protocol, and the accept
+// then replaces the chains of the CIDR rules. Port 0 accepts every
+// port only of the protocol of its entry, so ICMP and each other
+// protocol stay with the other rules.
+func TestApplyRules_PortOnly_Protocols(t *testing.T) {
 	t.Parallel()
 
-	rec := &ruleRecorder{}
-	cfg := &config.Config{
-		Egress: egressRules(
-			// Port-only rule (no L3 selector) = unrestricted open port.
-			config.EgressRule{
-				ToPorts: []config.PortRule{{Ports: []config.Port{
-					{Port: "443"},
-				}}},
-			},
-			config.EgressRule{
-				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
-				ToPorts: []config.PortRule{{Ports: []config.Port{
-					{Port: "443"},
-				}}},
-			},
-		),
+	ports := func(ports ...config.Port) config.PortRule {
+		return config.PortRule{Ports: ports}
 	}
 
-	err := firewall.ApplyRules(t.Context(), rec, cfg, testUIDs)
-	require.NoError(t, err)
+	tests := map[string]struct {
+		toPorts []config.PortRule
+		// want holds the ACCEPT rules that terrarium_output holds
+		// for the rule, in rule order. Each entry names the
+		// transport protocol of the rule, and its destination port
+		// when the rule matches one. See [ruleL4ProtoDesc].
+		want []string
+		// unrestricted reports whether the rule accepts all traffic,
+		// so that the CIDR rule of the policy does not get a chain.
+		unrestricted bool
+	}{
+		"toPorts entry without ports": {
+			toPorts:      []config.PortRule{{}},
+			want:         []string{"any"},
+			unrestricted: true,
+		},
+		"wildcard TCP port": {
+			toPorts: []config.PortRule{ports(config.Port{Port: "0", Protocol: "TCP"})},
+			want:    []string{"TCP"},
+		},
+		"wildcard UDP port": {
+			toPorts: []config.PortRule{ports(config.Port{Port: "0", Protocol: "UDP"})},
+			want:    []string{"UDP"},
+		},
+		"wildcard ANY port": {
+			toPorts: []config.PortRule{ports(config.Port{Port: "0", Protocol: "ANY"})},
+			want:    []string{"TCP", "UDP"},
+		},
+		"wildcard port without a protocol": {
+			toPorts: []config.PortRule{ports(config.Port{Port: "0"})},
+			want:    []string{"TCP", "UDP"},
+		},
+		"wildcard TCP port with an end port": {
+			toPorts: []config.PortRule{ports(config.Port{Port: "0", EndPort: 9000, Protocol: "TCP"})},
+			want:    []string{"TCP"},
+		},
+		"wildcard TCP port beside a UDP port": {
+			toPorts: []config.PortRule{ports(
+				config.Port{Port: "5353", Protocol: "UDP"},
+				config.Port{Port: "0", Protocol: "TCP"},
+			)},
+			want: []string{"TCP", "UDP 5353"},
+		},
+		"wildcard UDP port beside a TCP port": {
+			// Envoy handles the TCP of a single port, so the port
+			// does not get an ACCEPT.
+			toPorts: []config.PortRule{ports(
+				config.Port{Port: "8443", Protocol: "TCP"},
+				config.Port{Port: "0", Protocol: "UDP"},
+			)},
+			want: []string{"UDP"},
+		},
+		"wildcard TCP port before an entry without ports": {
+			toPorts:      []config.PortRule{ports(config.Port{Port: "0", Protocol: "TCP"}), {}},
+			want:         []string{"any"},
+			unrestricted: true,
+		},
+		"TCP port": {
+			toPorts: []config.PortRule{ports(config.Port{Port: "8443", Protocol: "TCP"})},
+		},
+	}
 
-	// When HasUnrestrictedOpenPorts(), CIDR chains are skipped.
-	names := rec.chainNames()
-	assert.NotContains(t, names, "cidr_0")
+	modes := map[string]firewall.UIDs{
+		"container": testUIDs,
+		"VM":        testVMUIDs,
+	}
 
-	// terrarium_output has blanket UID 1000 ACCEPT.
-	terrariumRules := rec.rulesForChain("terrarium_output")
+	for name, tc := range tests {
+		for modeName, uids := range modes {
+			t.Run(name+"/"+modeName, func(t *testing.T) {
+				t.Parallel()
 
-	var hasBlanketAccept bool
+				cfg := &config.Config{Egress: egressRules(
+					config.EgressRule{ToCIDR: []string{"10.0.0.0/8"}},
+					config.EgressRule{ToPorts: tc.toPorts},
+				)}
 
-	for _, r := range terrariumRules {
-		v, _ := ruleVerdict(r)
-		if v == expr.VerdictAccept && ruleHasMetaKey(r, expr.MetaKeySKUID) {
-			hasBlanketAccept = true
+				rec := &ruleRecorder{}
+
+				err := firewall.ApplyRules(t.Context(), rec, cfg, uids)
+				require.NoError(t, err)
+
+				var got []string
+
+				for _, r := range rec.rulesForChain("terrarium_output") {
+					if verdict, _ := ruleVerdict(r); verdict != expr.VerdictAccept {
+						continue
+					}
+
+					// In container mode, each ACCEPT matches the UID
+					// of the workload. In VM mode, the chain holds
+					// only the traffic that the policy filters.
+					assert.Equal(t, !uids.VMMode, ruleMatchesUID(r, uids.Terrarium))
+
+					desc := ruleL4ProtoDesc(r)
+					if ports := ruleDstPorts(r); ports != "" {
+						desc += " " + ports
+					}
+
+					got = append(got, desc)
+				}
+
+				assert.Equal(t, tc.want, got, "ACCEPT rules of terrarium_output")
+
+				// The accept of all traffic covers the CIDR rule. An
+				// accept of one protocol does not, because the CIDR
+				// rule also allows ICMP.
+				if tc.unrestricted {
+					assert.NotContains(t, rec.chainNames(), "cidr_0")
+				} else {
+					assert.Contains(t, rec.chainNames(), "cidr_0")
+				}
+			})
 		}
 	}
-
-	assert.True(t, hasBlanketAccept,
-		"unrestricted open ports should have blanket UID 1000 ACCEPT")
 }
 
 func TestApplyRules_OpenTCPSinglePortGoThroughEnvoy(t *testing.T) {
@@ -6939,14 +7025,46 @@ func TestApplyRules_LogRules_PerRuleAllowIndex(t *testing.T) {
 				{ToPorts: []config.PortRule{udp("5353")}},
 				// 2: ICMP rule.
 				{ICMPs: []config.ICMPRule{{Fields: []config.ICMPField{{Family: "IPv4", Type: "8"}}}}},
-				// 3: the first rule that opens every port.
-				{ToPorts: []config.PortRule{{}}},
-				// 4: a second rule that opens every port.
+				// 3: a rule that lists port 0. The accept of rule 4
+				// covers it.
 				{ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0"}}}}},
+				// 4: the first rule that opens every port of every
+				// protocol.
+				{ToPorts: []config.PortRule{{}}},
+				// 5: a second rule that opens every port of every
+				// protocol.
+				{ToPorts: []config.PortRule{{}}},
 			},
 			want: map[string][]int{
 				// ICMP, then the accept of all filtered traffic.
-				"terrarium_output": {2, 3},
+				"terrarium_output": {2, 4},
+			},
+			wantDeny: map[string][]int{
+				"output":           {-1},
+				"terrarium_output": {-1},
+			},
+		},
+		"port-only rules that list port 0": {
+			egress: []config.EgressRule{
+				// 0: CIDR rule.
+				{ToCIDR: []string{"10.0.0.0/8"}},
+				// 1: open UDP port.
+				{ToPorts: []config.PortRule{udp("5353")}},
+				// 2: ICMP rule.
+				{ICMPs: []config.ICMPRule{{Fields: []config.ICMPField{{Family: "IPv4", Type: "8"}}}}},
+				// 3: every TCP port.
+				{ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "TCP"}}}}},
+				// 4: every UDP port.
+				{ToPorts: []config.PortRule{udp("0")}},
+				// 5: every TCP port and every UDP port. Rules 3 and
+				// 4 already hold both accepts.
+				{ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0"}}}}},
+			},
+			want: map[string][]int{
+				"cidr_0": {0},
+				// ICMP, every TCP port, every UDP port, and the
+				// open UDP port.
+				"terrarium_output": {2, 3, 4, 1},
 			},
 			wantDeny: map[string][]int{
 				"output":           {-1},

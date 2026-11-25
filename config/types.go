@@ -1153,9 +1153,11 @@ type ResolvedDenyPort struct {
 }
 
 // ResolvedOpenPort is a resolved open port with its normalized protocol.
+// In a result of [Config.ResolveOpenPortRules], Port 0 stands for every
+// port of the protocol.
 type ResolvedOpenPort struct {
 	Protocol string
-	Port     int
+	Port     int // 0 = every port of Protocol
 	EndPort  int // 0 = no range
 	// EgressIndex is the index in the egress list of the rule that
 	// allows the port.

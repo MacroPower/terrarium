@@ -717,26 +717,22 @@ func (c *Config) ExtraPorts(ctx context.Context) []int {
 	return extra
 }
 
-// HasUnrestrictedOpenPorts reports whether any port-only egress rule
-// (no toFQDNs, toCIDR, or toCIDRSet) contains a toPorts entry with
-// an empty Ports list. Under Cilium semantics, empty Ports means "all
-// ports"; combined with the implicit wildcard L3 (no L3 selector),
-// this allows all traffic. Terrarium represents this as an
-// unrestricted ACCEPT for the user UID in iptables, which subsumes
-// CIDR except DROPs and CIDR ACCEPTs from other rules (Cilium OR
-// semantics across rules).
-func (c *Config) HasUnrestrictedOpenPorts(ctx context.Context) bool {
-	_, ok := c.UnrestrictedOpenPortsIndex(ctx)
-
-	return ok
-}
-
 // UnrestrictedOpenPortsIndex returns the egress index of the first
-// port-only egress rule that opens every port, and true. It returns
-// false when no rule opens every port. A rule opens every port when one
-// of its toPorts entries has an empty Ports list, or lists port 0 or a
-// port that does not resolve. See [Config.HasUnrestrictedOpenPorts].
-func (c *Config) UnrestrictedOpenPortsIndex(ctx context.Context) (int, bool) {
+// rule with toPorts and no L3 selector that allows every protocol on
+// every port, and true. It returns false when the policy does not hold
+// such a rule. Such a rule has a toPorts entry with an empty Ports
+// list. In Cilium, an empty Ports list selects every port of every
+// protocol, and a rule without an L3 selector selects every
+// destination. So the rule allows all traffic, which includes ICMP.
+// The firewall accepts the traffic of the workload with one rule.
+// Egress rules allow the traffic that any one of them allows. So that
+// rule also covers the traffic of the CIDR rules and of the other
+// rules with toPorts.
+//
+// A rule that lists port 0 is not such a rule. Port 0 opens every port
+// of the protocol of its entry and no other protocol, see
+// [Config.ResolveOpenPortRules].
+func (c *Config) UnrestrictedOpenPortsIndex() (int, bool) {
 	eRules := c.EgressRules()
 	for ri := range eRules {
 		if len(eRules[ri].ToFQDNs) > 0 || len(eRules[ri].ToCIDR) > 0 || len(eRules[ri].ToCIDRSet) > 0 {
@@ -746,13 +742,6 @@ func (c *Config) UnrestrictedOpenPortsIndex(ctx context.Context) (int, bool) {
 		for _, pr := range eRules[ri].ToPorts {
 			if len(pr.Ports) == 0 {
 				return ri, true
-			}
-
-			for _, p := range pr.Ports {
-				n, err := ResolvePort(ctx, p.Port)
-				if err != nil || n == 0 {
-					return ri, true
-				}
 			}
 		}
 	}
@@ -768,6 +757,14 @@ func (c *Config) UnrestrictedOpenPortsIndex(ctx context.Context) (int, bool) {
 // egress index of the first of them. The result is in port order, not
 // in egress order. A range of a later rule can come before a port of
 // an earlier rule that the range holds.
+//
+// Port 0 opens every port of the protocol of its entry and no other
+// protocol, as it does in Cilium. It resolves to an entry with Port 0
+// for that protocol, beside the entries of the other ports. The
+// entries with Port 0 come first in the result. Port 0 has no range.
+// Validation accepts an endPort beside it and ignores the endPort, as
+// Cilium does. A toPorts entry with an empty Ports list does not add
+// an entry, see [Config.UnrestrictedOpenPortsIndex].
 func (c *Config) ResolveOpenPortRules(ctx context.Context) []ResolvedOpenPort {
 	seen := make(map[string]bool)
 
@@ -782,11 +779,17 @@ func (c *Config) ResolveOpenPortRules(ctx context.Context) []ResolvedOpenPort {
 		for _, pr := range openRules[ri].ToPorts {
 			for _, p := range pr.Ports {
 				resolved, err := ResolvePort(ctx, p.Port)
-				if err != nil || resolved == 0 {
+				if err != nil {
 					continue
 				}
 
 				n := int(resolved)
+
+				endPort := p.EndPort
+				if n == 0 {
+					endPort = 0
+				}
+
 				proto := normalizeProtocol(p.Protocol)
 				protos := []string{proto}
 				if proto == ProtoAny {
@@ -794,13 +797,13 @@ func (c *Config) ResolveOpenPortRules(ctx context.Context) []ResolvedOpenPort {
 				}
 
 				for _, pr := range protos {
-					k := pr + "/" + strconv.Itoa(n) + "/" + strconv.Itoa(p.EndPort)
+					k := pr + "/" + strconv.Itoa(n) + "/" + strconv.Itoa(endPort)
 					if !seen[k] {
 						seen[k] = true
 
 						result = append(result, ResolvedOpenPort{
 							Port:        n,
-							EndPort:     p.EndPort,
+							EndPort:     endPort,
 							Protocol:    pr,
 							EgressIndex: ri,
 						})
@@ -829,8 +832,9 @@ func (c *Config) ResolveOpenPortRules(ctx context.Context) []ResolvedOpenPort {
 // [Config.ResolveOpenPortRules]. A port with protocol ANY or without
 // a protocol also gives a TCP entry. For a range, the result holds
 // only its first port. A rule that lists a port only for UDP does not
-// add the port. The result is in port order and holds each port one
-// time.
+// add the port. An entry with Port 0 does not add a port, see
+// [Config.OpensEveryTCPPort]. The result is in port order and holds
+// each port one time.
 //
 // The TCP listeners of Envoy treat each port of the result as open.
 // See [Config.CheckCIDRL7Ports] for the HTTP rules of a rule with
@@ -842,7 +846,7 @@ func (c *Config) ResolveOpenTCPPorts(ctx context.Context) []int {
 	var result []int
 
 	for _, r := range openRules {
-		if r.Protocol == ProtoTCP && !seen[r.Port] {
+		if r.Protocol == ProtoTCP && r.Port != 0 && !seen[r.Port] {
 			seen[r.Port] = true
 			result = append(result, r.Port)
 		}
@@ -854,50 +858,34 @@ func (c *Config) ResolveOpenTCPPorts(ctx context.Context) []int {
 // OpensTCPPort reports whether a rule with toPorts and no L3 selector
 // allows every TCP connection to port. Such a rule lists the port for
 // TCP, for ANY, or without a protocol, as a single port or inside a
-// range, or it opens every TCP port. A rule opens every TCP port when
-// one of its toPorts entries has an empty Ports list. So does a rule
-// that lists port 0 or a port that does not resolve for TCP, for ANY,
-// or without a protocol. A rule that lists the port, or port 0, only
-// for UDP does not allow its TCP.
+// range, or it opens every TCP port, see [Config.OpensEveryTCPPort].
+// A rule that lists the port, or port 0, only for UDP does not allow
+// its TCP.
 func (c *Config) OpensTCPPort(ctx context.Context, port int) bool {
-	if c.opensEveryTCPPort(ctx) {
+	if c.OpensEveryTCPPort(ctx) {
 		return true
 	}
 
 	return slices.ContainsFunc(c.ResolveOpenPortRules(ctx), func(op ResolvedOpenPort) bool {
-		return op.Protocol == ProtoTCP && op.Port <= port && port <= max(op.Port, op.EndPort)
+		return op.Protocol == ProtoTCP && op.Port != 0 &&
+			op.Port <= port && port <= max(op.Port, op.EndPort)
 	})
 }
 
-// opensEveryTCPPort reports whether a rule with toPorts and no L3
-// selector opens every TCP port, see [Config.OpensTCPPort]. Unlike
-// [Config.HasUnrestrictedOpenPorts], it skips a port 0 entry whose
-// protocol is UDP.
-func (c *Config) opensEveryTCPPort(ctx context.Context) bool {
-	eRules := c.EgressRules()
-	for ri := range eRules {
-		if len(eRules[ri].ToFQDNs) > 0 || len(eRules[ri].ToCIDR) > 0 || len(eRules[ri].ToCIDRSet) > 0 {
-			continue
-		}
-
-		for _, pr := range eRules[ri].ToPorts {
-			if len(pr.Ports) == 0 {
-				return true
-			}
-
-			for _, p := range pr.Ports {
-				n, err := ResolvePort(ctx, p.Port)
-				if err != nil || n == 0 {
-					proto := normalizeProtocol(p.Protocol)
-					if proto == ProtoTCP || proto == ProtoAny {
-						return true
-					}
-				}
-			}
-		}
+// OpensEveryTCPPort reports whether a rule with toPorts and no L3
+// selector allows every TCP connection to every port. Such a rule has
+// a toPorts entry with an empty Ports list, see
+// [Config.UnrestrictedOpenPortsIndex], or it lists port 0 for TCP, for
+// ANY, or without a protocol. A rule that lists port 0 only for UDP
+// opens every UDP port and does not open a TCP port.
+func (c *Config) OpensEveryTCPPort(ctx context.Context) bool {
+	if _, ok := c.UnrestrictedOpenPortsIndex(); ok {
+		return true
 	}
 
-	return false
+	return slices.ContainsFunc(c.ResolveOpenPortRules(ctx), func(op ResolvedOpenPort) bool {
+		return op.Protocol == ProtoTCP && op.Port == 0
+	})
 }
 
 // ResolveOpenPortListeners returns the TCP ports whose per-port
@@ -918,7 +906,8 @@ func (c *Config) opensEveryTCPPort(ctx context.Context) bool {
 //
 // The result leaves out port 80. The HTTP forward listener of Envoy
 // handles that port, and it allows every HTTP request when a rule
-// opens the port.
+// opens the port. The result also leaves out port 0, which stands for
+// every port and does not get a listener.
 //
 // Each port of the result is also a port of [Config.ResolvePorts].
 // The listener of the port listens on [ProxyPortBase] plus the port.
@@ -928,7 +917,7 @@ func (c *Config) ResolveOpenPortListeners(ctx context.Context) []int {
 	// The entries come in port order, and each port has at most one
 	// TCP entry without an end port.
 	for _, op := range c.ResolveOpenPortRules(ctx) {
-		if op.Protocol != ProtoTCP || op.EndPort != 0 || op.Port == PlainHTTPPort {
+		if op.Protocol != ProtoTCP || op.Port == 0 || op.EndPort != 0 || op.Port == PlainHTTPPort {
 			continue
 		}
 

@@ -1411,6 +1411,15 @@ func TestResolveOpenTCPPorts(t *testing.T) {
 			})},
 			want: []int{8000},
 		},
+		"port 0 adds no port": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToPorts: []config.PortRule{{Ports: []config.Port{
+					{Port: "0", Protocol: config.ProtoTCP},
+					{Port: "8443", Protocol: config.ProtoTCP},
+				}}},
+			})},
+			want: []int{8443},
+		},
 	}
 
 	for name, tt := range tests {
@@ -1632,6 +1641,15 @@ func TestResolveOpenPortListeners(t *testing.T) {
 			)},
 			want: []int{2525, 9090},
 		},
+		"port 0 does not get a listener": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToPorts: []config.PortRule{{Ports: []config.Port{
+					{Port: "0", Protocol: "TCP"},
+					{Port: "8443", Protocol: "TCP"},
+				}}},
+			})},
+			want: []int{8443},
+		},
 		"unrestricted egress": {
 			cfg: &config.Config{},
 		},
@@ -1770,6 +1788,73 @@ func TestResolveOpenPortRules(t *testing.T) {
 				{Port: 8000, EndPort: 9000, Protocol: "TCP", EgressIndex: 1},
 			},
 		},
+		"port 0 with TCP opens every TCP port": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "TCP"}}}},
+			})},
+			want: []config.ResolvedOpenPort{{Port: 0, Protocol: "TCP"}},
+		},
+		"port 0 with UDP opens every UDP port": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "UDP"}}}},
+			})},
+			want: []config.ResolvedOpenPort{{Port: 0, Protocol: "UDP"}},
+		},
+		"port 0 with ANY expands": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "ANY"}}}},
+			})},
+			want: []config.ResolvedOpenPort{
+				{Port: 0, Protocol: "TCP"},
+				{Port: 0, Protocol: "UDP"},
+			},
+		},
+		"port 0 without a protocol expands": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0"}}}},
+			})},
+			want: []config.ResolvedOpenPort{
+				{Port: 0, Protocol: "TCP"},
+				{Port: 0, Protocol: "UDP"},
+			},
+		},
+		"port 0 has no range": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", EndPort: 9000, Protocol: "TCP"}}}},
+			})},
+			want: []config.ResolvedOpenPort{{Port: 0, Protocol: "TCP"}},
+		},
+		"port 0 comes before the other ports of the rules": {
+			cfg: &config.Config{Egress: egressRules(
+				config.EgressRule{
+					ToPorts: []config.PortRule{{Ports: []config.Port{
+						{Port: "8443", Protocol: "TCP"},
+						{Port: "5353", Protocol: "UDP"},
+					}}},
+				},
+				config.EgressRule{
+					ToPorts: []config.PortRule{
+						{Ports: []config.Port{{Port: "443", Protocol: "TCP"}}},
+						{Ports: []config.Port{{Port: "0", Protocol: "UDP"}}},
+					},
+				},
+				config.EgressRule{
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "UDP"}}}},
+				},
+			)},
+			want: []config.ResolvedOpenPort{
+				{Port: 0, Protocol: "UDP", EgressIndex: 1},
+				{Port: 443, Protocol: "TCP", EgressIndex: 1},
+				{Port: 5353, Protocol: "UDP"},
+				{Port: 8443, Protocol: "TCP"},
+			},
+		},
+		"entry without ports adds no entry": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToPorts: []config.PortRule{{}, {Ports: []config.Port{{Port: "8080", Protocol: "TCP"}}}},
+			})},
+			want: []config.ResolvedOpenPort{{Port: 8080, Protocol: "TCP"}},
+		},
 		"port of several rules holds the first egress index": {
 			cfg: &config.Config{Egress: egressRules(
 				config.EgressRule{
@@ -1802,37 +1887,69 @@ func TestResolveOpenPortRules(t *testing.T) {
 	}
 }
 
-func TestHasUnrestrictedOpenPorts(t *testing.T) {
+// TestOpensEveryTCPPort checks the rules with toPorts and no L3
+// selector that open every TCP port. Port 0 opens every port only of
+// the protocol of its entry.
+func TestOpensEveryTCPPort(t *testing.T) {
 	t.Parallel()
 
+	portOnly := func(ports ...config.Port) config.EgressRule {
+		return config.EgressRule{ToPorts: []config.PortRule{{Ports: ports}}}
+	}
+
 	tests := map[string]struct {
-		cfg  *config.Config
-		want bool
+		egress []config.EgressRule
+		want   bool
 	}{
-		"empty Ports list is unrestricted": {
-			cfg: &config.Config{Egress: egressRules(config.EgressRule{
-				ToPorts: []config.PortRule{{}},
-			})},
+		"entry without ports": {
+			egress: []config.EgressRule{{ToPorts: []config.PortRule{{}}}},
+			want:   true,
+		},
+		"port 0 with TCP": {
+			egress: []config.EgressRule{portOnly(config.Port{Port: "0", Protocol: "TCP"})},
+			want:   true,
+		},
+		"port 0 with ANY": {
+			egress: []config.EgressRule{portOnly(config.Port{Port: "0", Protocol: "ANY"})},
+			want:   true,
+		},
+		"port 0 without a protocol": {
+			egress: []config.EgressRule{portOnly(config.Port{Port: "0"})},
+			want:   true,
+		},
+		"port 0 with UDP": {
+			egress: []config.EgressRule{portOnly(config.Port{Port: "0", Protocol: "UDP"})},
+		},
+		"port 0 with UDP beside a TCP port": {
+			egress: []config.EgressRule{portOnly(
+				config.Port{Port: "0", Protocol: "UDP"},
+				config.Port{Port: "443", Protocol: "TCP"},
+			)},
+		},
+		"port 0 with UDP and port 0 with TCP in two rules": {
+			egress: []config.EgressRule{
+				portOnly(config.Port{Port: "0", Protocol: "UDP"}),
+				portOnly(config.Port{Port: "0", Protocol: "TCP"}),
+			},
 			want: true,
 		},
-		"port 0 counts as unrestricted": {
-			cfg: &config.Config{Egress: egressRules(config.EgressRule{
-				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0"}}}},
-			})},
-			want: true,
+		"TCP range of every port": {
+			egress: []config.EgressRule{portOnly(config.Port{Port: "1", EndPort: 65535, Protocol: "TCP"})},
 		},
-		"specific port is not unrestricted": {
-			cfg: &config.Config{Egress: egressRules(config.EgressRule{
-				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "443"}}}},
-			})},
-			want: false,
+		"single TCP port": {
+			egress: []config.EgressRule{portOnly(config.Port{Port: "443", Protocol: "TCP"})},
 		},
-		"FQDN rule with port 0 not unrestricted": {
-			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+		"FQDN rule with port 0": {
+			egress: []config.EgressRule{{
 				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
 				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0"}}}},
-			})},
-			want: false,
+			}},
+		},
+		"CIDR rule with an entry without ports": {
+			egress: []config.EgressRule{{
+				ToCIDR:  []string{"10.0.0.0/8"},
+				ToPorts: []config.PortRule{{}},
+			}},
 		},
 	}
 
@@ -1840,11 +1957,16 @@ func TestHasUnrestrictedOpenPorts(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			assert.Equal(t, tt.want, tt.cfg.HasUnrestrictedOpenPorts(t.Context()))
+			cfg := &config.Config{Egress: egressRules(tt.egress...)}
+			assert.Equal(t, tt.want, cfg.OpensEveryTCPPort(t.Context()))
 		})
 	}
 }
 
+// TestUnrestrictedOpenPortsIndex checks the rules with toPorts and no
+// L3 selector that allow every protocol on every port. Only a toPorts
+// entry without ports makes such a rule. Port 0 opens every port only
+// of the protocol of its entry, so a rule with port 0 is not one.
 func TestUnrestrictedOpenPortsIndex(t *testing.T) {
 	t.Parallel()
 
@@ -1853,7 +1975,7 @@ func TestUnrestrictedOpenPortsIndex(t *testing.T) {
 		want   int
 		wantOK bool
 	}{
-		"first rule that opens every port": {
+		"first rule with an entry without ports": {
 			cfg: &config.Config{Egress: egressRules(
 				config.EgressRule{ToCIDR: []string{"10.0.0.0/8"}},
 				config.EgressRule{
@@ -1867,18 +1989,59 @@ func TestUnrestrictedOpenPortsIndex(t *testing.T) {
 					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0"}}}},
 				},
 				config.EgressRule{ToPorts: []config.PortRule{{}}},
+				config.EgressRule{ToPorts: []config.PortRule{{}}},
 			)},
-			want:   3,
+			want:   4,
 			wantOK: true,
 		},
-		"no rule opens every port": {
+		"entry without ports beside an entry with ports": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToPorts: []config.PortRule{
+					{Ports: []config.Port{{Port: "443", Protocol: "TCP"}}},
+					{},
+				},
+			})},
+			want:   0,
+			wantOK: true,
+		},
+		"single port": {
 			cfg: &config.Config{Egress: egressRules(
 				config.EgressRule{
 					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "443"}}}},
 				},
 			)},
-			want:   0,
-			wantOK: false,
+		},
+		"port 0 with TCP": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "TCP"}}}},
+			})},
+		},
+		"port 0 with UDP": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "UDP"}}}},
+			})},
+		},
+		"port 0 with ANY": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "ANY"}}}},
+			})},
+		},
+		"port 0 without a protocol": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0"}}}},
+			})},
+		},
+		"FQDN rule with an entry without ports": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{{}},
+			})},
+		},
+		"CIDR set rule with an entry without ports": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToCIDRSet: []config.CIDRRule{{CIDR: "10.0.0.0/8"}},
+				ToPorts:   []config.PortRule{{}},
+			})},
 		},
 	}
 
@@ -1886,7 +2049,7 @@ func TestUnrestrictedOpenPortsIndex(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			got, ok := tt.cfg.UnrestrictedOpenPortsIndex(t.Context())
+			got, ok := tt.cfg.UnrestrictedOpenPortsIndex()
 			assert.Equal(t, tt.wantOK, ok)
 			assert.Equal(t, tt.want, got)
 		})
@@ -4891,7 +5054,7 @@ func TestResolveWildcardPortSpellings(t *testing.T) {
 			"ResolveCIDRRules IPv4":          cidr4,
 			"ResolveCIDRRules IPv6":          cidr6,
 			"ResolveOpenPortRules":           cfg.ResolveOpenPortRules(t.Context()),
-			"HasUnrestrictedOpenPorts":       cfg.HasUnrestrictedOpenPorts(t.Context()),
+			"OpensEveryTCPPort":              cfg.OpensEveryTCPPort(t.Context()),
 		}
 	}
 

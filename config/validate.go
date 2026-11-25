@@ -1303,8 +1303,13 @@ func validateL7Rules(rule EgressRule, ruleIdx int, hasFQDNs bool) error {
 // opens in any mode, see [Config.ResolveOpenTCPPorts]. A caller that
 // runs the policy in one mode checks the ports again with the ports
 // that its mode opens.
+//
+// It accepts the policy when a rule with toPorts and no L3 selector
+// opens every TCP port, see [Config.OpensEveryTCPPort]. Proxy mode
+// then allows every connection. A rule that lists port 0 only for UDP
+// does not open a TCP port, so the check runs for such a policy.
 func (c *Config) validateCIDRL7Ports(ctx context.Context) error {
-	if c.HasUnrestrictedOpenPorts(ctx) {
+	if c.OpensEveryTCPPort(ctx) {
 		return nil
 	}
 

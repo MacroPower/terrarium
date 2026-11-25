@@ -1069,6 +1069,61 @@ func TestValidate(t *testing.T) {
 				),
 			},
 		},
+		"L7 with toCIDR on extra port with port 0 open for TCP valid": {
+			cfg: &config.Config{
+				Egress: egressRules(
+					config.EgressRule{
+						ToPorts: []config.PortRule{{
+							Ports: []config.Port{{Port: "0", Protocol: config.ProtoTCP}},
+						}},
+					},
+					config.EgressRule{
+						ToCIDR: []string{"10.0.0.0/8"},
+						ToPorts: []config.PortRule{{
+							Ports: []config.Port{{Port: "8443"}},
+							Rules: &config.L7Rules{HTTP: []config.HTTPRule{{Method: "GET"}}},
+						}},
+					},
+				),
+			},
+		},
+		"L7 with toCIDR on extra port with port 0 open without a protocol valid": {
+			cfg: &config.Config{
+				Egress: egressRules(
+					config.EgressRule{
+						ToPorts: []config.PortRule{{
+							Ports: []config.Port{{Port: "0"}},
+						}},
+					},
+					config.EgressRule{
+						ToCIDR: []string{"10.0.0.0/8"},
+						ToPorts: []config.PortRule{{
+							Ports: []config.Port{{Port: "8443"}},
+							Rules: &config.L7Rules{HTTP: []config.HTTPRule{{Method: "GET"}}},
+						}},
+					},
+				),
+			},
+		},
+		"L7 with toCIDR on extra port with port 0 open for UDP rejected": {
+			cfg: &config.Config{
+				Egress: egressRules(
+					config.EgressRule{
+						ToPorts: []config.PortRule{{
+							Ports: []config.Port{{Port: "0", Protocol: config.ProtoUDP}},
+						}},
+					},
+					config.EgressRule{
+						ToCIDR: []string{"10.0.0.0/8"},
+						ToPorts: []config.PortRule{{
+							Ports: []config.Port{{Port: "8443"}},
+							Rules: &config.L7Rules{HTTP: []config.HTTPRule{{Method: "GET"}}},
+						}},
+					},
+				),
+			},
+			err: config.ErrCIDRL7RequiresHTTPPort,
+		},
 		"L7 with toCIDR on TLS port beside an entry without L7 in the same rule valid": {
 			cfg: &config.Config{
 				Egress: egressRules(config.EgressRule{

@@ -363,19 +363,17 @@ its toPorts entries has no serverNames and has one of these forms:
 A rule of either kind overrides the HTTP rules of the CIDR rule on the port.
 Terrarium then accepts the policy and does not apply those HTTP rules. Entries
 of either kind that cover the port only for UDP do not override them in either
-mode. A rule with toPorts and no L3 selector that lists port 0 only for UDP is
-the exception. In proxy mode, that rule opens every port and overrides the HTTP
-rules, as the table of the toPorts-only entries shows.
+mode.
 
 The modes differ for the other toPorts entries of a rule without an L3 selector.
 This table lists the ports that each entry opens for the HTTP rules of a CIDR
 rule:
 
-| Entry of the toPorts-only rule        | Container mode | Proxy mode |
-| ------------------------------------- | -------------- | ---------- |
-| A port with `endPort`                 | The first port | None       |
-| No ports                              | None           | Every port |
-| Port 0 for any protocol, UDP included | None           | Every port |
+| Entry of the toPorts-only rule                 | Container mode | Proxy mode |
+| ---------------------------------------------- | -------------- | ---------- |
+| A port with `endPort`                          | The first port | None       |
+| No ports                                       | None           | Every port |
+| Port 0 for TCP, for ANY, or without a protocol | None           | Every port |
 
 When no rule opens the port in the mode that runs the policy, `terrarium proxy`
 and `terrarium generate` reject the policy.

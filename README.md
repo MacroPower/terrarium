@@ -1032,6 +1032,27 @@ all hold ports do not deny ICMP. So ping to their destinations still works
 when an `egress` rule allows it. An `egressDeny` rule with `icmps` denies only
 its ICMP types.
 
+A rule with `toPorts` and no L3 selector selects every destination. The filter
+chain accepts the traffic of this table for such a rule:
+
+| Ports of the rule without an L3 selector             | Accepted traffic                                    |
+| ---------------------------------------------------- | --------------------------------------------------- |
+| A `toPorts` entry without `ports`                    | Every protocol, such as UDP and ICMP                |
+| Port `0` with the protocol TCP                       | TCP on every port                                   |
+| Port `0` with the protocol UDP                       | UDP on every port                                   |
+| Port `0` with the protocol ANY or without a protocol | TCP and UDP on every port                           |
+| A port other than `0`                                | UDP on that port or port range, TCP on a port range |
+
+Rules whose `toPorts` entries match several rows get the accepts of each of
+those rows. Rules without an L3 selector whose `toPorts` entries all hold ports
+do not allow ICMP. So ping works only when another rule allows it, such as a
+rule with `icmps`.
+
+The NAT chain sends locally originated TCP to Envoy before the filter chain
+evaluates it. So the accepts for TCP apply to the
+[forwarded TCP](#forwarded-tcp) of daemon mode. For locally originated TCP,
+[Open TCP ports](#open-tcp-ports) lists the ports that such a rule opens.
+
 #### Open TCP ports
 
 A rule with `toPorts` and no L3 selector opens each TCP port that it lists as
@@ -1292,8 +1313,9 @@ these rules allows on a port without a listener of its own:
   allows TCP on every port to the address. The CIDR catch-all listener forwards
   that TCP. In daemon mode, the VM forwards the TCP of a container without
   Envoy.
-- In daemon mode, a rule without an L3 selector that opens every port or lists
-  a TCP port range. The VM forwards the TCP of a container without Envoy.
+- In daemon mode, a rule without an L3 selector that
+  [opens every TCP port](#open-tcp-ports) or lists a TCP port range. The VM
+  forwards the TCP of a container without Envoy.
 
 The addresses of the host include `127.0.0.0/8`, `::1`, and the addresses of
 the VM or of the container. The FQDN TLS listener forwards to the destination
@@ -1348,8 +1370,9 @@ chain then sends forwarded IPv4 TCP to an address of a domain of that rule to
 the [FQDN TLS listener](#fqdn-server-names). The chain does not send TCP to an
 address of the VM to that listener. It also leaves to the `forward` chain the
 TCP that one of the rules at the end of this section allows, such as a CIDR rule
-that covers the address. When a rule without an L3 selector opens every port,
-the chain does not send any TCP to the FQDN TLS listener.
+that covers the address. When a rule without an L3 selector
+[opens every TCP port](#open-tcp-ports), the chain does not send any TCP to the
+FQDN TLS listener.
 
 Forwarded TCP of each IP family to the port of a transparent listener of
 Envoy, such as port 15080 of any address, also goes to Envoy. The
@@ -1383,8 +1406,10 @@ of these rules allows:
 - An FQDN rule without ports. The `toPorts` entries with `serverNames` do not
   count.
 - A rule without an L3 selector that lists a TCP port range.
-- A rule without an L3 selector that opens every port, with port `0` or
-  without `ports`.
+- A rule without an L3 selector that [opens every TCP port](#open-tcp-ports).
+  Such a rule has a `toPorts` entry without `ports`, or it lists port `0` for
+  TCP, for ANY, or without a protocol. A rule that lists port `0` only for UDP
+  does not allow TCP.
 
 The chain drops every other TCP. Over IPv6, it therefore drops the TCP of a
 container to the TCP ports of FQDN rules and to the open TCP ports, unless one
@@ -1754,14 +1779,18 @@ flows of these rules:
 - The UDP ports of FQDN rules.
 - FQDN rules without ports.
 - ICMP rules.
-- Port-only rules that open every port, with port `0` or without `ports`.
+- Port-only rules that list port `0`, for each protocol that they open on every
+  port.
+- Port-only rules that have a `toPorts` entry without `ports`.
 
 When several rules allow a packet, the event holds the index of one of them,
 which is not always the first one in `egress`. The firewall checks the rules
-by kind and by port, not in the order of `egress`. A policy with a port-only
-rule that opens every port accepts all traffic with one firewall rule. The
-firewall checks that rule after the ICMP rules. Each other allow event of the
-policy holds the index of the first rule that opens every port.
+by kind and by port, not in the order of `egress`.
+
+Port-only rules with a `toPorts` entry without `ports` allow every protocol on
+every port. A policy with such a rule accepts all traffic with one firewall
+rule. The firewall checks that rule after the ICMP rules. Each other allow
+event of the policy holds the index of the first such rule.
 
 With `logging.firewall.enabled`, the firewall also logs the first packet of
 each new flow that an `egressDeny` rule drops. The deny event of such a packet
