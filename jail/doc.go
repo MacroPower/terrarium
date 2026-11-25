@@ -50,14 +50,21 @@
 //
 // Before Exec arms the transition, it moves the locked thread into a
 // mount namespace of its own. It makes each mount of that namespace
-// private and mounts a devpts instance on each devpts mount, such as
-// /dev/pts. The workload keeps the terminal that it inherits as an
-// open descriptor, and /dev/ptmx allocates its pseudoterminals in the
-// instance of the workload. Some container runtimes, such as LXC, bind
-// the multiplexer node /dev/pts/ptmx of an instance to /dev/ptmx. Exec
-// binds the multiplexer node of the new instance over each such mount.
+// private and mounts a devpts instance on each mount of a whole devpts
+// instance, such as /dev/pts. The workload keeps the terminal that it
+// inherits as an open descriptor, and /dev/ptmx allocates its
+// pseudoterminals in the instance of the workload. Some container
+// runtimes, such as LXC, bind the multiplexer node /dev/pts/ptmx of an
+// instance to /dev/ptmx. Exec binds the multiplexer node of the new
+// instance over each such mount.
+//
+// A container runtime also mounts one pseudoterminal of an instance
+// when it binds the console of a container to /dev/console. Exec binds
+// /dev/null over each such mount, so the path opens the null device
+// for the workload.
+//
 // The profile denies mount and umount, so the workload cannot uncover
-// the instance of the caller.
+// the instance or the pseudoterminal of the caller.
 //
 // The profile also denies CAP_DAC_READ_SEARCH. Each descriptor that
 // the workload inherits, such as /dev/null on its standard input,
@@ -90,20 +97,21 @@
 //   - The workload does not see a mount or an unmount that another
 //     mount namespace performs after Exec.
 //   - Exec returns [ErrDevptsOutsideRoot] when the mount namespace of
-//     the caller holds a mount of a whole devpts instance outside the
-//     root directory of the caller. A caller in a chroot has such a
-//     mount, such as the /dev/pts of the host. The mount does not have
-//     a path from the root directory, so Exec cannot mount an instance
-//     on it. The profile grants CAP_SYS_CHROOT, so a root workload can
-//     leave a chroot and open the pseudoterminals of that mount.
+//     the caller holds a mount of a whole devpts instance or of one
+//     pseudoterminal outside the root directory of the caller. A caller
+//     in a chroot has such a mount, such as the /dev/pts of the host.
+//     The mount does not have a path from the root directory, so Exec
+//     cannot mount on it. The profile grants CAP_SYS_CHROOT, so a root
+//     workload can leave a chroot and open the pseudoterminals of that
+//     mount.
 //   - Exec returns [ErrSharedOutsideRoot] when a mount outside the root
 //     directory of the caller is shared or a slave. Such a mount
 //     receives the mounts of another mount namespace, so a devpts
 //     instance can appear outside the root directory after Exec.
-//   - Exec covers the devpts mounts of a whole instance and of its
-//     multiplexer node only. A mount of one pseudoterminal keeps its
-//     path, such as the pseudoterminal that a container runtime binds
-//     to /dev/console. So a root workload can read that terminal.
+//   - The path of a mount of one pseudoterminal, such as /dev/console
+//     in a container, opens the null device for the workload. Exec
+//     returns an error when the caller has such a mount and its
+//     /dev/null is not the null device.
 //   - Exec hides pseudoterminals only. The device nodes of other
 //     terminals, such as the serial console /dev/ttyS0 and the virtual
 //     console /dev/tty1, are not on a devpts mount.

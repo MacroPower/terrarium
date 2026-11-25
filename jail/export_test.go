@@ -45,6 +45,9 @@ var (
 	// ErrSharedMount is a test-only alias for [errSharedMount].
 	ErrSharedMount = errSharedMount
 
+	// ErrNullDevice is a test-only alias for [errNullDevice].
+	ErrNullDevice = errNullDevice
+
 	// ErrMountinfoSyntax is a test-only alias for [errMountinfoSyntax].
 	ErrMountinfoSyntax = errMountinfoSyntax
 

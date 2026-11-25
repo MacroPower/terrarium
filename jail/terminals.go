@@ -24,6 +24,16 @@ const devptsType = "devpts"
 // devpts instance.
 const ptmxNode = "ptmx"
 
+// nullDevice is the path of the null device, which [coverNodes] binds
+// onto each mount of one pseudoterminal.
+const nullDevice = "/dev/null"
+
+// The device number of the null device.
+const (
+	nullMajor = 1
+	nullMinor = 3
+)
+
 // The keys of the devpts options that name the owner and the group of
 // new pseudoterminals.
 const (
@@ -66,6 +76,10 @@ var (
 	// its mounts to another mount namespace.
 	errSharedMount = errors.New("devpts mount is shared")
 
+	// The error of [checkNullDevice] for a [nullDevice] that is not
+	// the null device.
+	errNullDevice = errors.New(nullDevice + " is not the null device")
+
 	// The error of [mountReachable], [checkWorkingDir], and
 	// [checkDevptsIDs] when statx(2) does not report a mount ID. Linux
 	// 5.8 and later report it. It is also the error of
@@ -91,8 +105,9 @@ var (
 )
 
 // isolateTerminals moves the calling thread into a new mount namespace
-// and covers each devpts mount of that namespace with a new devpts
-// instance.
+// and covers each devpts mount of that namespace. A new devpts instance
+// covers each mount of a whole instance, and the null device covers
+// each mount of one pseudoterminal.
 //
 // The process that the thread then executes cannot open the
 // pseudoterminals of the caller's namespace by path. It keeps the
@@ -106,8 +121,9 @@ var (
 // mount cannot uncover a covered instance.
 //
 // IsolateTerminals returns [ErrDevptsOutsideRoot] when the new
-// namespace holds a mount of a whole devpts instance outside the root
-// directory of the thread, which [coverDevpts] cannot cover. It returns
+// namespace holds a mount of a whole devpts instance or of one
+// pseudoterminal outside the root directory of the thread.
+// [coverDevpts] cannot cover such a mount. IsolateTerminals returns
 // [ErrSharedOutsideRoot] when a mount outside the root directory
 // receives the mounts of another namespace, because such a mount can
 // receive a devpts instance after the check.
@@ -145,13 +161,14 @@ func isolateTerminals(procRoot string) error {
 
 // checkOutsideDevpts returns [ErrDevptsOutsideRoot] when the mount
 // namespace of the calling thread holds a mount of a whole devpts
-// instance outside the root directory of the thread.
+// instance or of one pseudoterminal outside the root directory of the
+// thread.
 //
 // A caller in a chroot has such a mount, such as the /dev/pts of the
-// host. The mount does not have a path from the root directory, so
-// [coverDevpts] cannot mount an instance on it. A root workload can
-// leave the chroot with CAP_SYS_CHROOT, and it then opens the
-// pseudoterminals of that mount.
+// host or the /dev/console of a container. The mount does not have a
+// path from the root directory, so [coverDevpts] cannot mount on it. A
+// root workload can leave the chroot with CAP_SYS_CHROOT, and it then
+// opens the pseudoterminals of that mount.
 //
 // The mounts file of the kernel lists only the mounts under the root
 // directory. So checkOutsideDevpts reads the mounts of the namespace
@@ -160,12 +177,13 @@ func isolateTerminals(procRoot string) error {
 // mount namespace to read a mount outside the root directory.
 //
 // The kernel does not report the mount point of a mount outside the
-// root directory. So checkOutsideDevpts also returns the error for a
-// mount of a whole devpts instance that another mount covers.
+// root directory. So checkOutsideDevpts also returns the error for
+// such a mount that another mount covers.
 //
-// For a mount of one node of a devpts instance, checkOutsideDevpts
-// does not return the error. [coverDevpts] leaves such a mount under
-// the root directory too.
+// For a mount of the multiplexer node of a devpts instance,
+// checkOutsideDevpts does not return the error. An open of that node
+// allocates a pseudoterminal, and it does not open the pseudoterminal
+// of another session.
 //
 // The function returns [ErrSharedOutsideRoot] when a mount outside
 // the root directory is shared or a slave. [isolateTerminals]
@@ -175,7 +193,8 @@ func isolateTerminals(procRoot string) error {
 // later mounts a devpts instance on a mount of that peer group, the
 // instance appears outside the root directory of the workload. The
 // check returns [ErrDevptsOutsideRoot] first when the namespace holds
-// a mount of a whole devpts instance outside the root directory.
+// a mount of a whole devpts instance or of one pseudoterminal outside
+// the root directory.
 //
 // The root directory of the thread must be the root of its mount. The
 // mounts under the root directory are then the mounts below that
@@ -244,8 +263,13 @@ func checkOutsideDevpts() error {
 			return err
 		}
 
-		if node.root() == "/" {
+		switch root := node.root(); root {
+		case "/" + ptmxNode:
+		case "/":
 			return fmt.Errorf("%w: device %d:%d", ErrDevptsOutsideRoot, sm.sbDevMajor, sm.sbDevMinor)
+		default:
+			return fmt.Errorf("%w: node %s of device %d:%d",
+				ErrDevptsOutsideRoot, root, sm.sbDevMajor, sm.sbDevMinor)
 		}
 	}
 
@@ -565,8 +589,9 @@ func mountCovers(mounts []mountEntry, parent uint64, cwd string) bool {
 	return false
 }
 
-// coverDevpts mounts a new devpts instance on each devpts mount of the
-// calling thread's mount namespace.
+// coverDevpts covers each devpts mount of the calling thread's mount
+// namespace. It mounts a new devpts instance on each mount of a whole
+// instance.
 //
 // Each new instance takes the options of the mount that it covers, so
 // new pseudoterminals get the same owner, group, and mode as before.
@@ -580,14 +605,16 @@ func mountCovers(mounts []mountEntry, parent uint64, cwd string) bool {
 // pseudoterminal in the instance of that node. So coverDevpts binds
 // the multiplexer node of the new instance onto each such mount.
 //
-// CoverDevpts leaves three kinds of devpts mounts as they are:
+// A mount of one pseudoterminal reaches the terminal of another
+// session, such as the console that a container runtime binds to
+// /dev/console. So coverDevpts binds the null device onto each such
+// mount, as [coverNodes] describes.
 //
-//   - A mount of one node of an instance other than its multiplexer
-//     node, such as the console that a container runtime binds to
-//     /dev/console. That mount reaches only that node.
+// CoverDevpts leaves two kinds of devpts mounts as they are:
+//
 //   - A mount of the multiplexer node of an instance that no covered
-//     mount shows. Its pseudoterminals do not have a path from the
-//     root directory either.
+//     mount shows. An open of that node allocates a pseudoterminal,
+//     and it does not open the pseudoterminal of another session.
 //   - A mount that no path reaches, because another mount covers it or
 //     one of its parent directories. [checkWorkingDir] refuses a
 //     working directory that such a cover hides, so a relative path
@@ -597,7 +624,7 @@ func mountCovers(mounts []mountEntry, parent uint64, cwd string) bool {
 // directory of the thread. So coverDevpts does not cover a devpts mount
 // outside the root directory of a caller in a chroot.
 // [checkOutsideDevpts] refuses such a mount when it mounts a whole
-// devpts instance.
+// devpts instance or one pseudoterminal.
 func coverDevpts(procRoot string) error {
 	path := filepath.Join(procRoot, "thread-self", "mountinfo")
 
@@ -663,7 +690,12 @@ func coverDevpts(procRoot string) error {
 		}
 	}
 
-	return coverPtmx(mounts, covers)
+	err = coverPtmx(mounts, covers)
+	if err != nil {
+		return err
+	}
+
+	return coverNodes(mounts)
 }
 
 // coverPtmx binds the multiplexer node of a new devpts instance onto
@@ -703,6 +735,79 @@ func coverPtmx(mounts []mountEntry, covers map[string]string) error {
 		if err != nil {
 			return fmt.Errorf("binding the multiplexer of %s on %s: %w", cover, m.point, err)
 		}
+	}
+
+	return nil
+}
+
+// coverNodes binds the null device onto each mount of one node of a
+// devpts instance other than its multiplexer node. Each such node is a
+// pseudoterminal.
+//
+// A container runtime mounts one pseudoterminal when it binds the
+// console of a container to /dev/console. LXC also binds
+// pseudoterminals to /dev/tty1 and the other console devices of a
+// container. A new devpts instance cannot cover such a mount, because
+// its mount point is not a directory. After the bind, an open of the
+// mount point opens the null device.
+//
+// CoverNodes leaves a mount that no path reaches, as [coverDevpts]
+// describes. [coverDevpts] calls it after it mounted the new
+// instances, so coverNodes also leaves a mount under the mount point
+// of a new instance.
+func coverNodes(mounts []mountEntry) error {
+	checked := false
+
+	for _, m := range mounts {
+		if m.fstype != devptsType || m.root == "/" || m.root == "/"+ptmxNode {
+			continue
+		}
+
+		reachable, err := mountReachable(m)
+		if err != nil {
+			return err
+		}
+
+		if !reachable {
+			continue
+		}
+
+		if m.shared {
+			return fmt.Errorf("%w: %s", errSharedMount, m.point)
+		}
+
+		if !checked {
+			err = checkNullDevice()
+			if err != nil {
+				return fmt.Errorf("covering %s: %w", m.point, err)
+			}
+
+			checked = true
+		}
+
+		err = unix.Mount(nullDevice, m.point, "", unix.MS_BIND, "")
+		if err != nil {
+			return fmt.Errorf("binding %s on %s: %w", nullDevice, m.point, err)
+		}
+	}
+
+	return nil
+}
+
+// checkNullDevice returns [errNullDevice] when [nullDevice] is not the
+// null device. The workload opens the file that [coverNodes] binds. A
+// read of the null device returns the end of the file, and the null
+// device discards each write.
+func checkNullDevice() error {
+	var st unix.Stat_t
+
+	err := unix.Stat(nullDevice, &st)
+	if err != nil {
+		return fmt.Errorf("reading the type of %s: %w", nullDevice, err)
+	}
+
+	if st.Mode&unix.S_IFMT != unix.S_IFCHR || st.Rdev != unix.Mkdev(nullMajor, nullMinor) {
+		return errNullDevice
 	}
 
 	return nil

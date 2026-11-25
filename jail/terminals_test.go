@@ -440,6 +440,114 @@ func isolateInTestRoot(t *testing.T, root string) {
 		assert.Equal(t, caller, devptsMounts(t))
 	})
 
+	t.Run("leaves a mount of one pseudoterminal that no path reaches", func(t *testing.T) {
+		// After the tmpfs mount on /cover, the path /cover/console
+		// resolves to a file of that tmpfs mount.
+		require.NoError(t, os.Mkdir("/cover", 0o755))
+		require.NoError(t, os.WriteFile("/cover/console", nil, 0o600))
+		require.NoError(t, unix.Mount("/dev/pts/0", "/cover/console", "", unix.MS_BIND, ""))
+		require.NoError(t, unix.Mount("tmpfs", "/cover", "tmpfs", 0, "mode=755"))
+		require.NoError(t, os.WriteFile("/cover/console", nil, 0o600))
+
+		want, err := mountsAt("/cover/console")
+		require.NoError(t, err)
+		require.Len(t, want, 1)
+
+		got := isolateAndListMounts("/cover/console")
+
+		require.NoError(t, unix.Unmount("/cover", 0))
+		require.NoError(t, unix.Unmount("/cover/console", 0))
+		require.NoError(t, os.RemoveAll("/cover"))
+
+		require.NoError(t, got.err)
+		assert.Equal(t, want, got.mounts,
+			"a mount of one pseudoterminal that no path reaches must stay as it is")
+		assert.Equal(t, caller, devptsMounts(t))
+	})
+
+	t.Run("refuses to bind over a shared mount of one pseudoterminal", func(t *testing.T) {
+		var got error
+
+		// The mount on /dev/pts is private, so the mount on
+		// /dev/console stays in the peer group of the caller.
+		onNewThread(func() {
+			got = unix.Unshare(unix.CLONE_NEWNS)
+			if got == nil {
+				got = unix.Mount("", "/dev/pts", "", unix.MS_PRIVATE, "")
+			}
+
+			if got == nil {
+				got = jail.CoverDevpts("/proc")
+			}
+		})
+
+		require.ErrorIs(t, got, jail.ErrSharedMount)
+		require.ErrorContains(t, got, "/dev/console")
+		assert.Equal(t, caller, devptsMounts(t))
+	})
+
+	t.Run("refuses to cover a pseudoterminal with another file than the null device", func(t *testing.T) {
+		// The mount of a regular file covers the null device.
+		require.NoError(t, os.WriteFile("/regular", nil, 0o600))
+		require.NoError(t, unix.Mount("/regular", "/dev/null", "", unix.MS_BIND, ""))
+
+		got := isolateAndListMounts("/dev/console")
+
+		require.NoError(t, unix.Unmount("/dev/null", 0))
+		require.NoError(t, os.Remove("/regular"))
+
+		require.ErrorIs(t, got.err, jail.ErrNullDevice)
+		require.ErrorContains(t, got.err, "/dev/console")
+		assert.Equal(t, caller, devptsMounts(t))
+	})
+
+	t.Run("refuses to cover a pseudoterminal with another device than the null device", func(t *testing.T) {
+		// The mount of a pseudoterminal covers the null device. The
+		// pseudoterminal is a character device with another device
+		// number, and it holds the line of another session.
+		require.NoError(t, unix.Mount("/dev/pts/0", "/dev/null", "", unix.MS_BIND, ""))
+
+		got := isolateAndListMounts("/dev/console")
+
+		require.NoError(t, unix.Unmount("/dev/null", 0))
+
+		// The mount on /dev/null is also a mount of one pseudoterminal,
+		// so the error can name either mount point.
+		require.ErrorIs(t, got.err, jail.ErrNullDevice)
+		assert.Equal(t, caller, devptsMounts(t))
+	})
+
+	t.Run("refuses to cover a pseudoterminal without a null device", func(t *testing.T) {
+		// enterTestRoot bound the null device of the host to /dev/null.
+		// The descriptor holds a copy of that mount, so that the test
+		// can mount it again. A descriptor of the mount itself keeps
+		// the mount busy.
+		null, err := unix.OpenTree(unix.AT_FDCWD, "/dev/null", unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC)
+		require.NoError(t, err)
+
+		defer unix.Close(null) //nolint:errcheck // the result of the test does not depend on the close.
+
+		require.NoError(t, unix.Unmount("/dev/null", 0))
+		require.NoError(t, os.Remove("/dev/null"))
+
+		got := isolateAndListMounts("/dev/console")
+
+		require.NoError(t, os.WriteFile("/dev/null", nil, 0o600))
+		require.NoError(t, unix.MoveMount(null, "", unix.AT_FDCWD, "/dev/null", unix.MOVE_MOUNT_F_EMPTY_PATH))
+
+		// Isolation checks the null device before it binds the null
+		// device onto the first mount of one pseudoterminal.
+		require.ErrorIs(t, got.err, unix.ENOENT)
+		require.ErrorContains(t, got.err, "covering /dev/console")
+		require.NotErrorIs(t, got.err, jail.ErrNullDevice)
+		assert.Equal(t, caller, devptsMounts(t))
+
+		var st unix.Stat_t
+
+		require.NoError(t, unix.Stat("/dev/null", &st))
+		assert.Equal(t, unix.Mkdev(1, 3), st.Rdev, "the test must restore the null device")
+	})
+
 	t.Run("lists the mounts below a mount in pages", func(t *testing.T) {
 		root := rootMountID(t)
 
@@ -480,7 +588,34 @@ func isolateInTestRoot(t *testing.T, root string) {
 		assert.Equal(t, caller, devptsMounts(t))
 	})
 
-	t.Run("covers the devpts mounts of a chroot that holds every devpts instance", func(t *testing.T) {
+	t.Run("refuses a mount of one pseudoterminal outside the root directory", func(t *testing.T) {
+		mountChroot(t)
+
+		var got error
+
+		// The thread unmounts each devpts instance outside the chroot
+		// in a mount namespace of its own. That namespace keeps the
+		// mount of one pseudoterminal on /dev/console, which is
+		// outside the chroot.
+		onNewThread(func() {
+			got = unmountDevptsInstances()
+			if got == nil {
+				got = enterChroot()
+			}
+
+			if got == nil {
+				got = jail.IsolateTerminals("/proc")
+			}
+		})
+
+		unmountChroot(t)
+
+		require.ErrorIs(t, got, jail.ErrDevptsOutsideRoot)
+		require.ErrorContains(t, got, "node /1 of device")
+		assert.Equal(t, caller, devptsMounts(t))
+	})
+
+	t.Run("covers the devpts mounts of a chroot that holds every devpts mount", func(t *testing.T) {
 		mountChroot(t)
 
 		var (
@@ -488,12 +623,11 @@ func isolateInTestRoot(t *testing.T, root string) {
 			err error
 		)
 
-		// The thread unmounts each devpts instance outside the chroot
-		// in a mount namespace of its own. That namespace keeps the
-		// mount of one devpts node on /dev/console and the mounts of
-		// the other file systems outside the chroot.
+		// The thread unmounts each devpts mount outside the chroot in
+		// a mount namespace of its own. That namespace keeps the
+		// mounts of the other file systems outside the chroot.
 		onNewThread(func() {
-			err = unmountDevptsInstances()
+			err = unmountDevptsMounts()
 			if err == nil {
 				err = enterChroot()
 			}
@@ -531,12 +665,12 @@ func isolateInTestRoot(t *testing.T, root string) {
 
 				var got error
 
-				// The chroot holds every devpts instance of the
+				// The chroot holds every devpts mount of the
 				// namespace of the caller. But the mount of
 				// chrootParent outside the chroot receives the mounts
 				// of the namespace that the thread leaves.
 				onNewThread(func() {
-					got = unmountDevptsInstances()
+					got = unmountDevptsMounts()
 					if got != nil {
 						return
 					}
@@ -580,13 +714,21 @@ func isolateInTestRoot(t *testing.T, root string) {
 			got.mounts.points,
 			"the workload must get one more devpts mount, on the mount that holds the terminals")
 		assert.Equal(t, uint32(0), got.index, "the workload must allocate in an instance of its own")
+		assert.Equal(t, unix.Mkdev(1, 3), got.consoleDevice,
+			"the workload must find the null device on the mount of one pseudoterminal")
+		assert.Empty(t, got.consoleInput,
+			"the workload must not read the pseudoterminal of the caller through the mount of its node")
 		assert.Equal(t, "inherited-line\n", got.line, "the workload must keep the terminal that it inherits")
 		require.ErrorIs(t, got.readNew, unix.EAGAIN,
 			"the terminal that the workload allocates must not hold the input of another session")
 
-		// The caller shares its mounts with a peer group, and the mount
+		// The caller shares its mounts with a peer group, and the mounts
 		// of the workload must not propagate to them.
 		assert.Equal(t, caller, devptsMounts(t))
+
+		console, err := mountsAt("/dev/console")
+		require.NoError(t, err)
+		assert.Len(t, console, 1, "the caller must keep the mount of the pseudoterminal uncovered")
 
 		session, err := unix.Open("/dev/pts/0", unix.O_RDONLY|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 		require.NoError(t, err)
@@ -630,8 +772,9 @@ func runInNamespaces(t *testing.T, pattern string) {
 }
 
 // enterTestRoot gives the process a root directory on a tmpfs mount at
-// root. The root directory holds one devpts instance on /dev/pts and
-// the proc file system on /proc. It shares its mounts with a peer
+// root. The root directory holds one devpts instance on /dev/pts, the
+// null device of the host on /dev/null, and the proc file system on
+// /proc. It shares its mounts with a peer
 // group, as the root directory of a host that runs systemd does.
 //
 // EnterTestRoot changes the root directory with pivot_root(2) and
@@ -663,6 +806,11 @@ func enterTestRoot(t *testing.T, root string) {
 	require.NoError(t, unix.Mount("devpts", filepath.Join(root, "dev", "pts"), "devpts",
 		unix.MS_NOSUID|unix.MS_NOEXEC, testDevptsOptions))
 	require.NoError(t, unix.Mount("/proc", filepath.Join(root, "proc"), "", unix.MS_BIND|unix.MS_REC, ""))
+
+	// A user namespace cannot create a device node, so the root
+	// directory takes the null device from a mount of the host.
+	require.NoError(t, os.WriteFile(filepath.Join(root, "dev", "null"), nil, 0o600))
+	require.NoError(t, unix.Mount("/dev/null", filepath.Join(root, "dev", "null"), "", unix.MS_BIND, ""))
 
 	cwd, err := unix.Open(".", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	require.NoError(t, err)
@@ -764,7 +912,8 @@ func enterChroot() error {
 // unmountDevptsInstances moves the calling thread into a new mount
 // namespace and unmounts each devpts instance that
 // [isolateInTestRoot] mounted under the root directory. It leaves the
-// instance of [mountChroot].
+// instance of [mountChroot] and the mount of one pseudoterminal on
+// /dev/console.
 func unmountDevptsInstances() error {
 	err := unix.Unshare(unix.CLONE_NEWNS)
 	if err != nil {
@@ -786,6 +935,24 @@ func unmountDevptsInstances() error {
 		if err != nil {
 			return fmt.Errorf("unmounting %s: %w", point, err)
 		}
+	}
+
+	return nil
+}
+
+// unmountDevptsMounts moves the calling thread into a new mount
+// namespace and unmounts each devpts mount that [isolateInTestRoot]
+// mounted under the root directory. It leaves the instance of
+// [mountChroot].
+func unmountDevptsMounts() error {
+	err := unmountDevptsInstances()
+	if err != nil {
+		return err
+	}
+
+	err = unix.Unmount("/dev/console", 0)
+	if err != nil {
+		return fmt.Errorf("unmounting /dev/console: %w", err)
 	}
 
 	return nil
@@ -829,15 +996,16 @@ func shareChrootParent(propagation uintptr) (int, error) {
 	return ns, nil
 }
 
-// mountOtherDevpts adds the devpts mounts that [jail.CoverDevpts] must
-// leave as they are:
+// mountOtherDevpts adds these devpts mounts:
 //
 //   - /dev/console is a mount of the node of pseudoterminal 1, as a
-//     container runtime creates it.
+//     container runtime creates it. [jail.CoverDevpts] must bind the
+//     null device onto it.
 //   - /hidden/pts and /hidden/gone are devpts instances under a
 //     directory that a tmpfs mount then covers. The path /hidden/pts
 //     resolves to a directory of that tmpfs mount, and the path
-//     /hidden/gone does not exist.
+//     /hidden/gone does not exist. [jail.CoverDevpts] must leave them
+//     as they are.
 func mountOtherDevpts(t *testing.T) {
 	t.Helper()
 
@@ -1012,11 +1180,17 @@ type isolated struct {
 	// line is the line that the workload reads from the terminal that
 	// it inherits.
 	line string
+	// consoleInput is what the workload reads from /dev/console while
+	// the pseudoterminal of that mount holds a line.
+	consoleInput string
 	// entries are the names in /dev/pts before the workload allocates
 	// a pseudoterminal.
 	entries []string
 	// mounts are the devpts mounts of the workload.
 	mounts devptsState
+	// consoleDevice is the device number of the file that the
+	// workload finds at /dev/console.
+	consoleDevice uint64
 	// index is the index of the pseudoterminal that the workload
 	// allocates.
 	index uint32
@@ -1072,9 +1246,44 @@ func observeIsolated(master, terminal int) isolated {
 		return got
 	}
 
+	// In the mount namespace of the caller, /dev/console is a mount of
+	// the terminal that the workload inherits, which now holds a line.
+	got.consoleDevice, got.consoleInput, got.err = readConsole()
+	if got.err != nil {
+		return got
+	}
+
 	got.line, got.err = readLine(terminal)
 
 	return got
+}
+
+// readConsole opens /dev/console in the mount namespace of the calling
+// thread. It returns the device number of the file and the bytes that
+// one read returns, which are empty at the end of the file.
+func readConsole() (uint64, string, error) {
+	console, err := unix.Open("/dev/console", unix.O_RDONLY|unix.O_NOCTTY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return 0, "", fmt.Errorf("opening /dev/console: %w", err)
+	}
+
+	defer unix.Close(console) //nolint:errcheck // the result of the test does not depend on the close.
+
+	var st unix.Stat_t
+
+	err = unix.Fstat(console, &st)
+	if err != nil {
+		return 0, "", fmt.Errorf("reading the type of /dev/console: %w", err)
+	}
+
+	buf := make([]byte, 64)
+
+	n, err := unix.Read(console, buf)
+	if err != nil {
+		return 0, "", fmt.Errorf("reading /dev/console: %w", err)
+	}
+
+	return st.Rdev, string(buf[:n]), nil
 }
 
 // allocated holds what a workload observes after it allocates a

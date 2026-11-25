@@ -49,10 +49,11 @@ var (
 	ErrInheritedDirectory = errors.New("inherited directory reaches the terminals of the caller")
 
 	// ErrDevptsOutsideRoot indicates that the mount namespace of the
-	// caller holds a mount of a whole devpts instance outside the root
-	// directory of the caller, as it does for a caller in a chroot.
-	// [Exec] cannot hide the pseudoterminals of that mount, and a root
-	// workload can leave a chroot.
+	// caller holds a mount of a whole devpts instance or of one
+	// pseudoterminal outside the root directory of the caller. A
+	// caller in a chroot has such a mount. [Exec] cannot hide the
+	// pseudoterminals of that mount, and a root workload can leave a
+	// chroot.
 	ErrDevptsOutsideRoot = errors.New("devpts mount outside the root directory")
 
 	// ErrSharedOutsideRoot indicates that a mount outside the root

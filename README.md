@@ -2157,10 +2157,10 @@ Workloads also cannot open the pseudoterminal of another session, because
 - The `terrarium.workload` profile, loaded into the kernel.
 - A caller that is root or holds `CAP_SYS_ADMIN`, because `terrarium jail`
   creates a mount namespace.
-- A root directory that holds each mount of a whole devpts instance in the
-  mount namespace of the caller, with only private mounts outside it. Chroots
-  on a host do not meet this requirement, and [Terminals](#terminals) gives the
-  reason.
+- A root directory that holds each mount of a whole devpts instance or of one
+  pseudoterminal in the mount namespace of the caller, with only private mounts
+  outside it. Chroots on a host do not meet this requirement, and
+  [Terminals](#terminals) gives the reason.
 - `lockdown=integrity` on the kernel command line, because lockdown backstops
   the `/dev/mem` and module-load denies.
 
@@ -2185,26 +2185,29 @@ A workload cannot open the pseudoterminal of another session, such as the
 terminal of an SSH login. The profile lets a root workload read every file, and
 a read of another session's terminal takes the lines that the user types there.
 So `terrarium jail` starts the workload in a mount namespace of its own and
-mounts a devpts instance on each devpts mount, such as `/dev/pts`. The
-following table lists what the workload finds for each terminal.
+mounts a devpts instance on each mount of a whole devpts instance, such as
+`/dev/pts`. The following table lists what the workload finds for each
+terminal.
 
-| Terminal                                                                           | Workload                                                        |
-| ---------------------------------------------------------------------------------- | --------------------------------------------------------------- |
-| The terminal that the workload inherits                                            | Stays open, and stays the controlling terminal                  |
-| Pseudoterminals of other sessions in `/dev/pts`                                    | Do not have a path, so an open fails with `ENOENT`              |
-| Pseudoterminals that the workload allocates                                        | Have a path only in the `/dev/pts` of that workload             |
-| A pseudoterminal on a mount of its own node, such as `/dev/console` in a container | Keeps its path, so a root workload can still read it            |
-| Other terminals, such as `/dev/ttyS0` and `/dev/tty1`                              | Keep their device nodes, so a root workload can still read them |
+| Terminal                                                                                               | Workload                                                        |
+| ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------- |
+| The terminal that the workload inherits                                                                | Stays open, and stays the controlling terminal                  |
+| Pseudoterminals of other sessions in `/dev/pts`                                                        | Do not have a path, so an open fails with `ENOENT`              |
+| Pseudoterminals that the workload allocates                                                            | Have a path only in the `/dev/pts` of that workload             |
+| A pseudoterminal on a mount of its own node, such as `/dev/console` in a container                     | Opens the null device, so a read does not return input          |
+| Other terminals of a host, such as the serial console `/dev/ttyS0` and the virtual console `/dev/tty1` | Keep their device nodes, so a root workload can still read them |
 
-`terrarium jail` covers the devpts mounts of a whole instance and of its
-multiplexer node only. Container runtimes mount one node of an instance when
-they bind a pseudoterminal to `/dev/console`. LXC also binds pseudoterminals to
-`/dev/tty1` and the other console devices of a container. LXC binds the
-multiplexer node `/dev/pts/ptmx` to `/dev/ptmx` as well. `terrarium jail` binds
-the multiplexer node of the new instance over that mount, so the workload
-allocates its pseudoterminals in its own instance.
+Container runtimes mount one node of an instance when they bind a
+pseudoterminal to `/dev/console`. LXC also binds pseudoterminals to `/dev/tty1`
+and the other console devices of a container. `terrarium jail` binds
+`/dev/null` over each such mount, so the path opens the null device for the
+workload.
 
-The workload cannot remove the devpts instance, because the profile denies
+LXC binds the multiplexer node `/dev/pts/ptmx` to `/dev/ptmx` as well.
+`terrarium jail` binds the multiplexer node of the new instance over that
+mount, so the workload allocates its pseudoterminals in its own instance.
+
+The workload cannot remove these mounts, because the profile denies
 `mount` and `umount` and does not grant `sys_admin`. To allocate a
 pseudoterminal, the workload needs profile rules that grant `rw` on
 `/dev/ptmx` and on the paths in `/dev/pts`.
@@ -2235,18 +2238,22 @@ sees:
   longer exists. It also exits with an error when another mount covers the
   working directory. A path relative to such a directory can lead to the
   terminals of the caller.
+- **Console.** In a container, `/dev/console` opens the null device for the
+  workload, and the null device discards each write. `terrarium jail` exits
+  with an error when it finds a mount of one pseudoterminal and its `/dev/null`
+  is not the null device.
 - **Chroot.** `terrarium jail` exits with an error when its mount namespace
-  holds a mount of a whole devpts instance outside its root directory. In a
-  chroot, the `/dev/pts` of the host is such a mount. The mount does not have
-  a path from the root directory, so `terrarium jail` cannot mount an instance
-  on it. The profile grants `sys_chroot`, so a root workload can leave a chroot
-  and open the pseudoterminals of that mount. `terrarium jail` also exits with
-  an error when a mount outside its root directory is shared or a slave. Such a
-  mount receives the mounts of another mount namespace, so a devpts instance
-  can appear outside the root directory after the workload starts. A container
-  runtime that changes the root directory with `pivot_root(2)` removes the
-  mounts of the host from the mount namespace, so `terrarium jail` runs in such
-  a container.
+  holds a mount of a whole devpts instance or of one pseudoterminal outside its
+  root directory. In a chroot, the `/dev/pts` of the host is such a mount. The
+  mount does not have a path from the root directory, so `terrarium jail`
+  cannot mount on it. The profile grants `sys_chroot`, so a root workload can
+  leave a chroot and open the pseudoterminals of that mount. `terrarium jail`
+  also exits with an error when a mount outside its root directory is shared or
+  a slave. Such a mount receives the mounts of another mount namespace, so a
+  devpts instance can appear outside the root directory after the workload
+  starts. A container runtime that changes the root directory with
+  `pivot_root(2)` removes the mounts of the host from the mount namespace, so
+  `terrarium jail` runs in such a container.
 - **Owner and group.** Each devpts instance takes the `uid` and `gid` options
   of the mount that it covers. A user namespace might not map that owner or
   group, such as the user namespace that `unshare -r` creates. The instance

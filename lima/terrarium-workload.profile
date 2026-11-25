@@ -166,10 +166,12 @@ profile terrarium.workload flags=(attach_disconnected,mediate_deleted) {
   # --- Mount / kernel-path writes (cap deny is handled by the allow-list
   # omission; these are the path-side complements).
   #
-  # `terrarium jail` mounts a devpts instance on each devpts mount before
-  # it enters this profile. The instance hides the pseudoterminals of
-  # other sessions, which `/** r` lets a root workload read. The mount
-  # denies and the omission of sys_admin keep the instance in place.
+  # `terrarium jail` mounts a devpts instance on each mount of a whole
+  # devpts instance before it enters this profile. It binds /dev/null
+  # over each mount of one pseudoterminal, such as /dev/console in a
+  # container. These mounts hide the pseudoterminals of other sessions,
+  # which `/** r` lets a root workload read. The mount denies and the
+  # omission of sys_admin keep these mounts in place.
   deny mount,
   deny remount,
   deny umount,
