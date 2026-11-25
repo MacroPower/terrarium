@@ -25,8 +25,9 @@ const (
 // firewall, the firewall log, and the DNS cache. `terrarium daemon`
 // and `terrarium init` run them, and `terrarium proxy` does not.
 //
-// `terrarium status` reports on an instance of such a mode, and
-// [Reader.DefaultInstanceID] prefers one.
+// `terrarium status` reports on an instance of such a mode. Among
+// the running instances, and among the stopped ones,
+// [Reader.DefaultInstanceID] prefers an instance of such a mode.
 func (m Mode) HasFirewall() bool {
 	return m == ModeDaemon || m == ModeInit
 }

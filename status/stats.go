@@ -14,15 +14,16 @@ import (
 // when stats is enabled. Failures land on [StatsSection.Err] so the
 // renderer can still produce useful output.
 //
-// The heartbeat of the summary is the heartbeat of the latest
-// instance whose mode has a firewall (see
-// [eventstore.Mode.HasFirewall]). A `terrarium proxy` run can write
-// to the same store, and its heartbeat does not describe the daemon.
-// The instance is the instance of
-// [eventstore.Reader.DefaultInstanceID], except in a store that
-// holds only proxy runs. The summary then holds no heartbeat, because
-// a proxy has no firewall, no firewall log, and no DNS cache to
-// report on.
+// The heartbeat of the summary is the heartbeat of the instance of
+// [eventstore.Reader.DefaultFirewallInstanceID]. That instance is an
+// init or daemon run that is still running, or the latest init or
+// daemon run when each of them stopped. A `terrarium proxy` run can
+// write to the same store, and its heartbeat does not describe the
+// daemon. The `terrarium stats` commands read the same instance by
+// default, except when they read a proxy run. In a store that holds
+// only proxy runs, the summary does not hold a heartbeat, because a
+// proxy has no firewall, no firewall log, and no DNS cache to report
+// on.
 func collectStats(ctx context.Context, cfg *config.Config) StatsSection {
 	if cfg == nil || !cfg.StatsEnabled() {
 		return StatsSection{}
@@ -56,22 +57,12 @@ func collectStats(ctx context.Context, cfg *config.Config) StatsSection {
 
 	defer r.Close() //nolint:errcheck // read-only.
 
-	// The list holds the instance with the latest start first.
-	instances, err := r.Instances(ctx)
+	// The ID is empty when the store holds no init or daemon run,
+	// and the empty ID selects no heartbeat.
+	instanceID, _, err := r.DefaultFirewallInstanceID(ctx)
 	if err != nil {
 		s.Err = fmt.Errorf("resolving instance: %w", err)
 		return s
-	}
-
-	// The empty ID selects no heartbeat.
-	var instanceID string
-
-	for _, in := range instances {
-		if in.Mode.HasFirewall() {
-			instanceID = in.ID
-
-			break
-		}
 	}
 
 	h, err := r.Health(ctx, instanceID)

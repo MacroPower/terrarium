@@ -709,10 +709,12 @@ func (s *Store) LastWriteTime() time.Time {
 //
 // An instance of each [Mode] records heartbeats. A reader therefore
 // takes an instance with an old heartbeat and without an end for an
-// instance whose process stopped without a [Store.Close]. The pruner
-// of [Retention.MaxAge] does the same. See [Retention]. A proxy has
-// no nflog reader and no DNS cache, so the counters of those two are
-// zero in its heartbeats.
+// instance whose process stopped without a [Store.Close].
+// [Reader.DefaultInstanceID] prefers the other instances without an
+// end, which are the running ones. The pruner of [Retention.MaxAge]
+// also takes such an instance for a stopped one. See [Retention]. A
+// proxy has no nflog reader and no DNS cache, so the counters of
+// those two are zero in its heartbeats.
 type Heartbeat struct {
 	// RecordedAt is the wall-clock time the snapshot was taken.
 	RecordedAt time.Time
@@ -1196,10 +1198,10 @@ func (s *Store) pruneByAge() {
 }
 
 // instanceStaleAfter is the age of the latest heartbeat at which
-// [Store.pruneInstancesByAge] takes an instance without an end for an
-// instance that stopped. A running instance records one heartbeat in
-// each [HeartbeatInterval], so its latest heartbeat stays below this
-// age.
+// [Store.pruneInstancesByAge] and [Reader.DefaultInstanceID] take an
+// instance without an end for an instance that stopped. A running
+// instance records one heartbeat in each [HeartbeatInterval], so its
+// latest heartbeat stays below this age.
 const instanceStaleAfter = 2 * HeartbeatInterval
 
 // removableInstancesSQL selects the IDs of the instances that

@@ -202,6 +202,74 @@ func TestCollectStatsHeartbeatInstance(t *testing.T) {
 	}
 }
 
+// TestCollectStatsHeartbeatOfRunningInstance checks that the section
+// holds the heartbeat of an init or daemon run that is running when
+// another run started later and ended.
+func TestCollectStatsHeartbeatOfRunningInstance(t *testing.T) {
+	t.Parallel()
+
+	tcs := map[string]struct {
+		// later is the mode of the run that started later and ended.
+		later eventstore.Mode
+	}{
+		"later daemon ended":   {later: eventstore.ModeDaemon},
+		"later init run ended": {later: eventstore.ModeInit},
+		"later proxy ended":    {later: eventstore.ModeProxy},
+	}
+
+	for name, tc := range tcs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			path := filepath.Join(t.TempDir(), "stats.db")
+
+			running, err := eventstore.Open(t.Context(), path,
+				eventstore.WithBatchInterval(20*time.Millisecond),
+				eventstore.WithMode(eventstore.ModeDaemon))
+			require.NoError(t, err)
+
+			t.Cleanup(func() { assert.NoError(t, running.Close()) })
+
+			require.NoError(t, running.RecordHeartbeat(t.Context(), eventstore.Heartbeat{
+				RecordedAt:          time.Now(),
+				EventStoreDropCount: 1,
+			}))
+
+			ended, err := eventstore.Open(t.Context(), path,
+				eventstore.WithBatchInterval(20*time.Millisecond),
+				eventstore.WithMode(tc.later))
+			require.NoError(t, err)
+
+			require.NoError(t, ended.RecordHeartbeat(t.Context(), eventstore.Heartbeat{
+				RecordedAt:          time.Now(),
+				EventStoreDropCount: 2,
+			}))
+
+			require.NoError(t, ended.Close())
+
+			// The writer of the running store commits the heartbeat
+			// after the call that records it.
+			require.Eventually(t, func() bool {
+				r, err := eventstore.OpenReader(t.Context(), path)
+				if err != nil {
+					return false
+				}
+
+				defer r.Close() //nolint:errcheck // read-only handle in polling closure.
+
+				_, ok, err := r.LatestHeartbeat(t.Context(), running.InstanceID())
+
+				return err == nil && ok
+			}, 5*time.Second, 20*time.Millisecond)
+
+			got := collectStats(t.Context(), statsCfg(path))
+			require.NoError(t, got.Err)
+			assert.Equal(t, int64(1), got.EventStoreDropCount)
+			assert.False(t, got.HeartbeatRecordedAt.IsZero())
+		})
+	}
+}
+
 func TestCollectStatsStoppedProxyAfterDaemon(t *testing.T) {
 	t.Parallel()
 

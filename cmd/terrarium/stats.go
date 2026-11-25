@@ -85,7 +85,8 @@ func (f *statsFlags) register(cmd *cobra.Command) {
 	cmd.Flags().StringVar(&f.source, "source", "",
 		"filter by event source (dns, envoy, firewall)")
 	cmd.Flags().StringVar(&f.instance, "instance", "",
-		"filter by instance id (defaults to the latest daemon or init run, or else the latest run)")
+		"filter by instance id (defaults to a run that is still running, or to the latest run "+
+			"when each run stopped, with daemon and init runs before proxy runs)")
 	cmd.Flags().StringVar(&f.format, "format", "table",
 		"output format: table, json, csv")
 	cmd.Flags().StringVar(&f.dbPath, "db", "",
@@ -224,11 +225,13 @@ func openStatsReader(ctx context.Context, path string) (*eventstore.Reader, erro
 
 // resolveInstance returns the instance ID to filter on. The empty
 // explicit ID selects the instance of
-// [eventstore.Reader.DefaultInstanceID]. That instance is the latest
-// init or daemon run, or the latest proxy run in a store that holds
-// only proxy runs. The MCP tools read the same instance by default.
-// The status report reads the heartbeat of the same init or daemon
-// run. It reads no heartbeat in a store that holds only proxy runs.
+// [eventstore.Reader.DefaultInstanceID]. That instance is a run that
+// is still running when the store holds one, and the latest run when
+// each run stopped. In both cases, an init or daemon run comes before
+// a proxy run. The MCP tools read the same instance by default. The
+// status report reads the heartbeat of the instance of
+// [eventstore.Reader.DefaultFirewallInstanceID], which is the same
+// instance unless the default is a proxy run.
 func resolveInstance(ctx context.Context, r *eventstore.Reader, explicit string) (string, error) {
 	if explicit != "" {
 		return explicit, nil

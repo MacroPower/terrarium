@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io/fs"
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -249,8 +251,9 @@ func TestStatsListReadsLatestRun(t *testing.T) {
 	now := time.Now()
 	path := filepath.Join(t.TempDir(), "stats.db")
 
-	// The first store stays open, so its run records no end, as a
-	// process does that stops without closing the store.
+	// The first store stays open, so its run does not record an end,
+	// and neither does a process that stops without closing the
+	// store.
 	unended, err := eventstore.Open(t.Context(), path,
 		eventstore.WithBatchSize(1),
 		eventstore.WithBatchInterval(10*time.Millisecond))
@@ -277,6 +280,17 @@ func TestStatsListReadsLatestRun(t *testing.T) {
 
 		return err == nil && len(page.Events) == 1
 	}, 2*time.Second, 20*time.Millisecond)
+
+	// The run did not record a heartbeat, so a reader measures from
+	// its start. After a start of one hour ago, the reader takes the
+	// run for one that stopped.
+	raw, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(2000)")
+	require.NoError(t, err)
+
+	_, err = raw.ExecContext(t.Context(), `UPDATE instances SET started_at = ? WHERE id = ?`,
+		now.Add(-time.Hour).UnixMicro(), unended.InstanceID())
+	require.NoError(t, err)
+	require.NoError(t, raw.Close())
 
 	later, err := eventstore.Open(t.Context(), path)
 	require.NoError(t, err)
@@ -312,8 +326,11 @@ func TestStatsDefaultInstance(t *testing.T) {
 
 	tcs := map[string]struct {
 		// modes lists the modes of the runs, with the earliest start
-		// first. Every run is in progress.
+		// first.
 		modes []eventstore.Mode
+		// ended lists the indexes in modes of the runs that ended.
+		// Every other run is running.
+		ended []int
 		// want is the index in modes of the run that the commands
 		// read.
 		want int
@@ -340,6 +357,28 @@ func TestStatsDefaultInstance(t *testing.T) {
 		// The store holds no init or daemon run.
 		"latest proxy": {
 			modes: []eventstore.Mode{eventstore.ModeProxy, eventstore.ModeProxy},
+			want:  1,
+		},
+		"earlier proxy after the later proxy ended": {
+			modes: []eventstore.Mode{eventstore.ModeProxy, eventstore.ModeProxy},
+			ended: []int{1},
+			want:  0,
+		},
+		"earlier daemon after the later daemon ended": {
+			modes: []eventstore.Mode{eventstore.ModeDaemon, eventstore.ModeDaemon},
+			ended: []int{1},
+			want:  0,
+		},
+		"proxy after the daemon ended": {
+			modes: []eventstore.Mode{eventstore.ModeDaemon, eventstore.ModeProxy},
+			ended: []int{0},
+			want:  1,
+		},
+		"latest daemon after every run ended": {
+			modes: []eventstore.Mode{
+				eventstore.ModeDaemon, eventstore.ModeDaemon, eventstore.ModeProxy,
+			},
+			ended: []int{0, 1, 2},
 			want:  1,
 		},
 	}
@@ -372,6 +411,11 @@ func TestStatsDefaultInstance(t *testing.T) {
 					Decision: eventstore.DecisionDeny,
 					Domain:   domainOf(i),
 				})
+
+				// The close of a store writes its event.
+				if slices.Contains(tc.ended, i) {
+					require.NoError(t, store.Close())
+				}
 			}
 
 			require.Eventually(t, func() bool {

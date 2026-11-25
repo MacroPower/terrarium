@@ -1209,15 +1209,34 @@ Every `terrarium stats` command takes `--since`, `--until`,
 so it does not take `--limit`. The CLI opens the DB read-only, so it has no
 daemon dependency.
 
-Without `--instance`, each command reads the events of the `terrarium daemon`
-or `terrarium init` run with the latest start. `terrarium status` reports the
-heartbeat of the same run. When the database holds no such run, each command
-reads the `terrarium proxy` run with the latest start. The run that a command
-reads might have ended.
+Without `--instance`, each command reads the events of the default run, which
+is the first run of this order:
+
+1. Runs that are still running come before runs that stopped.
+2. `terrarium daemon` and `terrarium init` runs come before `terrarium proxy`
+   runs.
+3. Runs with a later start come before runs with an earlier start.
+
+Several runs can write to one database at the same time, such as two proxies.
+When the run with the latest start ends, the default run is therefore a run
+that is still running. When every run stopped, the default run is the
+`terrarium daemon` or `terrarium init` run with the latest start, or the
+`terrarium proxy` run with the latest start in a database that holds only
+proxy runs.
+
+Each run records a heartbeat at its start and then one every minute.
+Terrarium takes a run for a running one when the run did not record an end
+and its latest heartbeat is at most two minutes old. The process of a run can
+stop without a clean exit, and the run then does not record an end. Such a
+run stays a running run for two minutes after its latest heartbeat.
+
+`terrarium status` reports the heartbeat of the first `terrarium daemon` or
+`terrarium init` run of the same order. That run is the default run, except
+when the default run is a proxy.
 
 To read another run, pass its ID with `--instance`. For example, pass the ID
-of a proxy that writes to the database of a daemon, or the ID of an earlier
-run that is still running.
+of a proxy that writes to the database of a daemon, or the ID of the earlier
+of two proxies that are both still running.
 
 Each event of `terrarium stats list` holds these fields that say where the
 flow went and which rule decided it:

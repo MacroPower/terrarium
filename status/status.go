@@ -224,10 +224,11 @@ type EnvoySection struct {
 // [nflog.Reader], and the [dnscache.Cache] of the running daemon. The
 // CLI reads them through the heartbeat row that the daemon writes
 // into `instance_metrics` (see [eventstore.Reader.LatestHeartbeat]).
-// The section holds the heartbeat of the latest instance of the store
-// with the mode [eventstore.ModeDaemon] or [eventstore.ModeInit]. It
-// never holds the heartbeat of a `terrarium proxy` run that writes to
-// the same store.
+// The section holds the heartbeat of the instance of
+// [eventstore.Reader.DefaultFirewallInstanceID], which has the mode
+// [eventstore.ModeDaemon] or [eventstore.ModeInit]. It never holds
+// the heartbeat of a `terrarium proxy` run that writes to the same
+// store.
 type StatsSection struct {
 	// LastEvent is the timestamp of the most recent event. Zero
 	// when no events have been written. Sourced from
@@ -236,7 +237,8 @@ type StatsSection struct {
 	LastEvent time.Time
 
 	// HeartbeatRecordedAt is the wall-clock time of the most
-	// recent heartbeat row of the latest init or daemon instance.
+	// recent heartbeat row of the init or daemon instance of the
+	// section. See [StatsSection] for that instance.
 	// Zero when that instance recorded no heartbeat, and when the
 	// store holds no init or daemon instance.
 	// The renderer uses [time.Since] against this to decide

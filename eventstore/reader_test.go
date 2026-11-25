@@ -817,6 +817,10 @@ func TestReader_DefaultInstanceID(t *testing.T) {
 
 	const schema = v1SchemaSQL + `PRAGMA user_version = 1;`
 
+	// Each start lies in 1970, so each instance without an end is a
+	// stopped instance, which a process that stopped without a Close
+	// leaves behind. TestReader_DefaultInstanceIDRunning covers running
+	// instances.
 	tcs := map[string]struct {
 		rows   string
 		want   string
@@ -829,19 +833,19 @@ func TestReader_DefaultInstanceID(t *testing.T) {
 			want:   "new",
 			wantOK: true,
 		},
-		"a later ended instance wins over an instance without an end": {
+		"a later ended instance wins over an instance that stopped without an end": {
 			rows: `INSERT INTO instances (id, started_at, ended_at, mode) VALUES
 				('crashed', 100, NULL, 'init'), ('ended', 200, 250, 'init');`,
 			want:   "ended",
 			wantOK: true,
 		},
-		"a later instance without an end wins over an ended instance": {
+		"a later instance that stopped without an end wins over an ended instance": {
 			rows: `INSERT INTO instances (id, started_at, ended_at, mode) VALUES
-				('ended', 100, 150, 'init'), ('running', 200, NULL, 'init');`,
-			want:   "running",
+				('ended', 100, 150, 'init'), ('stopped', 200, NULL, 'init');`,
+			want:   "stopped",
 			wantOK: true,
 		},
-		"latest start wins among instances without an end": {
+		"latest start wins among instances that stopped without an end": {
 			rows: `INSERT INTO instances (id, started_at, ended_at, mode) VALUES
 				('old', 100, NULL, 'init'), ('new', 200, NULL, 'init');`,
 			want:   "new",
@@ -865,7 +869,7 @@ func TestReader_DefaultInstanceID(t *testing.T) {
 			want:   "init",
 			wantOK: true,
 		},
-		"an ended daemon wins over a later proxy without an end": {
+		"an ended daemon wins over a later proxy that stopped without an end": {
 			rows: `INSERT INTO instances (id, started_at, ended_at, mode) VALUES
 				('daemon', 100, 150, 'daemon'), ('proxy', 200, NULL, 'proxy');`,
 			want:   "daemon",
@@ -961,21 +965,277 @@ func TestReader_DefaultInstanceIDByMode(t *testing.T) {
 	}
 }
 
-func TestReader_DefaultInstanceIDAfterRunWithoutEnd(t *testing.T) {
+// instanceRow is one instance that [seedInstances] writes. Each
+// duration is an age, which counts back from the time of the write.
+type instanceRow struct {
+	id   string
+	mode eventstore.Mode
+
+	// started is the age of the start.
+	started time.Duration
+
+	// ended is the age of the end. The zero value leaves the instance
+	// without an end.
+	ended time.Duration
+
+	// heartbeat is the age of the latest heartbeat. The zero value
+	// leaves the instance without a heartbeat.
+	heartbeat time.Duration
+}
+
+// seedInstances creates a database at path with the schema that
+// [eventstore.Open] writes. The database holds only the instances of
+// rows.
+func seedInstances(t *testing.T, path string, rows []instanceRow) {
+	t.Helper()
+
+	writeStore(t, path, nil)
+	execRaw(t, path, `DELETE FROM instance_metrics`)
+	execRaw(t, path, `DELETE FROM instances`)
+
+	now := time.Now()
+
+	for _, row := range rows {
+		var end sql.NullInt64
+
+		if row.ended != 0 {
+			end = sql.NullInt64{Int64: now.Add(-row.ended).UnixMicro(), Valid: true}
+		}
+
+		execRaw(t, path, `INSERT INTO instances (id, started_at, ended_at, mode) VALUES (?, ?, ?, ?)`,
+			row.id, now.Add(-row.started).UnixMicro(), end, string(row.mode))
+
+		if row.heartbeat != 0 {
+			execRaw(t, path, `INSERT INTO instance_metrics (instance_id, recorded_at) VALUES (?, ?)`,
+				row.id, now.Add(-row.heartbeat).UnixMicro())
+		}
+	}
+}
+
+// TestReader_DefaultInstanceIDRunning checks that the default
+// instances come from the running instances when the store holds
+// one. An instance is running when it has no end and its latest
+// heartbeat, or its start, is younger than two times
+// [eventstore.HeartbeatInterval].
+func TestReader_DefaultInstanceIDRunning(t *testing.T) {
+	t.Parallel()
+
+	const (
+		fresh = time.Second
+		stale = 2*eventstore.HeartbeatInterval + time.Minute
+	)
+
+	tcs := map[string]struct {
+		// rows lists the instances with the earliest start first.
+		rows []instanceRow
+		// want is the ID of [eventstore.Reader.DefaultInstanceID],
+		// which is empty when the method returns ok=false.
+		want string
+		// wantFirewall is the ID of
+		// [eventstore.Reader.DefaultFirewallInstanceID], which is
+		// empty when the method returns ok=false.
+		wantFirewall string
+	}{
+		"no instance": {},
+		"an earlier running proxy wins over a later ended proxy": {
+			rows: []instanceRow{
+				{id: "running", mode: eventstore.ModeProxy, started: 2 * time.Hour, heartbeat: fresh},
+				{
+					id:        "ended",
+					mode:      eventstore.ModeProxy,
+					started:   time.Hour,
+					ended:     time.Minute,
+					heartbeat: time.Minute,
+				},
+			},
+			want: "running",
+		},
+		"an earlier running daemon wins over a later ended daemon": {
+			rows: []instanceRow{
+				{id: "running", mode: eventstore.ModeDaemon, started: 2 * time.Hour, heartbeat: fresh},
+				{
+					id:        "ended",
+					mode:      eventstore.ModeDaemon,
+					started:   time.Hour,
+					ended:     time.Minute,
+					heartbeat: time.Minute,
+				},
+			},
+			want:         "running",
+			wantFirewall: "running",
+		},
+		// A store records one last heartbeat when it closes.
+		"a fresh heartbeat does not make an ended instance a running one": {
+			rows: []instanceRow{
+				{id: "running", mode: eventstore.ModeProxy, started: 2 * time.Hour, heartbeat: fresh},
+				{id: "ended", mode: eventstore.ModeProxy, started: time.Hour, ended: fresh, heartbeat: fresh},
+			},
+			want: "running",
+		},
+		"a stale heartbeat makes an instance without an end a stopped one": {
+			rows: []instanceRow{
+				{id: "running", mode: eventstore.ModeProxy, started: 3 * time.Hour, heartbeat: fresh},
+				{id: "crashed", mode: eventstore.ModeProxy, started: 2 * time.Hour, heartbeat: stale},
+			},
+			want: "running",
+		},
+		"a later ended instance wins over an instance with a stale heartbeat": {
+			rows: []instanceRow{
+				{id: "crashed", mode: eventstore.ModeInit, started: 2 * time.Hour, heartbeat: stale},
+				{id: "ended", mode: eventstore.ModeInit, started: time.Hour, ended: time.Minute},
+			},
+			want:         "ended",
+			wantFirewall: "ended",
+		},
+		"a later ended instance wins over an old instance without a heartbeat": {
+			rows: []instanceRow{
+				{id: "crashed", mode: eventstore.ModeProxy, started: stale},
+				{id: "ended", mode: eventstore.ModeProxy, started: time.Minute, ended: fresh},
+			},
+			want: "ended",
+		},
+		"a fresh start takes the place of a missing heartbeat": {
+			rows: []instanceRow{
+				{id: "running", mode: eventstore.ModeProxy, started: time.Minute},
+				{id: "ended", mode: eventstore.ModeProxy, started: 30 * time.Second, ended: fresh},
+			},
+			want: "running",
+		},
+		"latest start wins among running instances": {
+			rows: []instanceRow{
+				{id: "old", mode: eventstore.ModeProxy, started: 2 * time.Hour, heartbeat: fresh},
+				{id: "new", mode: eventstore.ModeProxy, started: time.Hour, heartbeat: fresh},
+				{id: "ended", mode: eventstore.ModeProxy, started: time.Minute, ended: fresh},
+			},
+			want: "new",
+		},
+		"a running daemon wins over a later running proxy": {
+			rows: []instanceRow{
+				{id: "daemon", mode: eventstore.ModeDaemon, started: 2 * time.Hour, heartbeat: fresh},
+				{id: "proxy", mode: eventstore.ModeProxy, started: time.Hour, heartbeat: fresh},
+			},
+			want:         "daemon",
+			wantFirewall: "daemon",
+		},
+		"a running proxy wins over a later ended daemon": {
+			rows: []instanceRow{
+				{id: "proxy", mode: eventstore.ModeProxy, started: 2 * time.Hour, heartbeat: fresh},
+				{id: "daemon", mode: eventstore.ModeDaemon, started: time.Hour, ended: time.Minute},
+			},
+			want:         "proxy",
+			wantFirewall: "daemon",
+		},
+		"a running proxy wins over a daemon with a stale heartbeat": {
+			rows: []instanceRow{
+				{id: "daemon", mode: eventstore.ModeDaemon, started: 2 * time.Hour, heartbeat: stale},
+				{id: "proxy", mode: eventstore.ModeProxy, started: time.Hour, heartbeat: fresh},
+			},
+			want:         "proxy",
+			wantFirewall: "daemon",
+		},
+		"an earlier running init run wins over an ended daemon and a running proxy": {
+			rows: []instanceRow{
+				{id: "init", mode: eventstore.ModeInit, started: 3 * time.Hour, heartbeat: fresh},
+				{id: "daemon", mode: eventstore.ModeDaemon, started: 2 * time.Hour, ended: time.Hour},
+				{id: "proxy", mode: eventstore.ModeProxy, started: time.Hour, heartbeat: fresh},
+			},
+			want:         "init",
+			wantFirewall: "init",
+		},
+		"the latest daemon wins when every instance stopped": {
+			rows: []instanceRow{
+				{id: "ended", mode: eventstore.ModeDaemon, started: 4 * time.Hour, ended: 3 * time.Hour},
+				{id: "crashed", mode: eventstore.ModeDaemon, started: 2 * time.Hour, heartbeat: stale},
+				{id: "proxy", mode: eventstore.ModeProxy, started: time.Hour, ended: time.Minute},
+			},
+			want:         "crashed",
+			wantFirewall: "crashed",
+		},
+	}
+
+	for name, tc := range tcs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			path := filepath.Join(t.TempDir(), "stats.db")
+			seedInstances(t, path, tc.rows)
+
+			r := openReader(t, path)
+
+			got, ok, err := r.DefaultInstanceID(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, tc.want != "", ok)
+			assert.Equal(t, tc.want, got)
+
+			got, ok, err = r.DefaultFirewallInstanceID(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantFirewall != "", ok)
+			assert.Equal(t, tc.wantFirewall, got)
+		})
+	}
+}
+
+// TestReader_DefaultInstanceIDRunningWithoutHeartbeats reads a
+// database of schema version 1, which does not hold heartbeats. The
+// start of each instance takes the place of its heartbeat.
+func TestReader_DefaultInstanceIDRunningWithoutHeartbeats(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "stats.db")
+	now := time.Now()
+
+	rawDB(t, path, v1SchemaSQL, `PRAGMA user_version = 1`)
+
+	const insert = `INSERT INTO instances (id, started_at, ended_at, mode) VALUES (?, ?, ?, ?)`
+
+	execRaw(t, path, insert, "crashed", now.Add(-time.Hour).UnixMicro(), nil, "init")
+	execRaw(t, path, insert, "running", now.Add(-time.Minute).UnixMicro(), nil, "init")
+	execRaw(t, path, insert, "ended",
+		now.Add(-30*time.Second).UnixMicro(), now.Add(-time.Second).UnixMicro(), "init")
+
+	r := openReader(t, path)
+
+	got, ok, err := r.DefaultInstanceID(t.Context())
+	require.NoError(t, err)
+	assert.True(t, ok)
+	assert.Equal(t, "running", got)
+
+	got, ok, err = r.DefaultFirewallInstanceID(t.Context())
+	require.NoError(t, err)
+	assert.True(t, ok)
+	assert.Equal(t, "running", got)
+}
+
+// TestReader_DefaultInstanceIDWhileEarlierRunRuns starts two proxies
+// on one database and ends the later one. The earlier proxy is the
+// default while it runs. The later proxy is the default after the
+// process of the earlier one stopped without a Close.
+func TestReader_DefaultInstanceIDWhileEarlierRunRuns(t *testing.T) {
 	t.Parallel()
 
 	path := filepath.Join(t.TempDir(), "stats.db")
 
-	// A store that stays open records no end, as a process does
-	// that stops without a Close.
-	unended, err := eventstore.Open(t.Context(), path)
+	earlier, err := eventstore.Open(t.Context(), path, eventstore.WithMode(eventstore.ModeProxy))
 	require.NoError(t, err)
 
-	t.Cleanup(func() { assert.NoError(t, unended.Close()) })
+	t.Cleanup(func() { assert.NoError(t, earlier.Close()) })
 
-	later := writeStore(t, path, nil)
+	later := writeStore(t, path, nil, eventstore.WithMode(eventstore.ModeProxy))
 
-	got, ok, err := openReader(t, path).DefaultInstanceID(t.Context())
+	r := openReader(t, path)
+
+	got, ok, err := r.DefaultInstanceID(t.Context())
+	require.NoError(t, err)
+	assert.True(t, ok)
+	assert.Equal(t, earlier.InstanceID(), got)
+
+	// A store that stays open does not record an end, and neither
+	// does a process that stops without a Close. The earlier proxy
+	// did not record a heartbeat, so the reader measures from its
+	// start.
+	setInstanceTimes(t, path, earlier.InstanceID(), time.Now().Add(-time.Hour), time.Time{})
+
+	got, ok, err = r.DefaultInstanceID(t.Context())
 	require.NoError(t, err)
 	assert.True(t, ok)
 	assert.Equal(t, later, got)

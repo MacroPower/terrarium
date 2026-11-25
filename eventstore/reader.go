@@ -641,38 +641,97 @@ func (r *Reader) Instances(ctx context.Context) ([]Instance, error) {
 // when their caller names none. It returns ok=false when the store
 // holds no instance.
 //
-// The default is the init or daemon run with the latest start. Those
-// runs are the instances whose mode has a firewall (see
-// [Mode.HasFirewall]), and `terrarium status` reports the heartbeat
-// of the same instance. A `terrarium proxy` run can write to the
-// store of a daemon. A proxy that starts after the daemon does not
-// replace the daemon as the default. When the store holds only proxy
-// runs, the default is the proxy run with the latest start.
+// The default is the first instance of this order:
 //
-// Among instances with the same start, the later row wins, as in the
-// order of [Reader.Instances].
+//   - A running instance comes before a stopped instance.
+//   - An init or daemon run comes before a proxy run. Those runs are
+//     the instances whose mode has a firewall (see
+//     [Mode.HasFirewall]).
+//   - A later start comes before an earlier start.
+//   - Among instances with the same start, the later row comes first,
+//     as in the order of [Reader.Instances].
 //
-// The end of an instance does not change the result. An instance
-// without an end is running, or its process stopped without a
-// [Store.Close], and the store does not record which of the two
-// happened. A running daemon therefore does not win over an init or
-// daemon run that started later.
+// The store does not record whether an instance without an end is
+// running. A process that stops without a [Store.Close] does not
+// record an end either. The reader takes an instance for a running
+// one when it has no end and the age of its latest [Heartbeat] is at
+// most two times [HeartbeatInterval]. For an instance without a
+// heartbeat, the start takes the place of the heartbeat. An instance
+// whose process stopped without a Close therefore stays a running
+// instance for two intervals after its last heartbeat. An instance
+// that does not record a heartbeat stays a running instance for two
+// intervals after its start.
+//
+// Several instances can write to one store at the same time, such as
+// two `terrarium proxy` runs, or a proxy and a daemon. When the
+// instance with the latest start ends, the default is an instance
+// that still runs. A running proxy does not replace a running daemon
+// as the default, whichever of the two started first. A running
+// proxy does replace a daemon that stopped.
+//
+// When every instance stopped, the default is the init or daemon run
+// with the latest start. In a store that holds only proxy runs, it
+// is the proxy run with the latest start.
 //
 // The pruner of [Retention.MaxAge] removes an instance that holds no
 // events and stopped more than MaxAge ago. The default is then
 // another instance.
 func (r *Reader) DefaultInstanceID(ctx context.Context) (string, bool, error) {
+	return r.firstInstanceID(ctx, false)
+}
+
+// DefaultFirewallInstanceID returns the ID of the init or daemon run
+// whose heartbeat `terrarium status` reports. Those runs are the
+// instances whose mode has a firewall (see [Mode.HasFirewall]). It
+// returns ok=false when the store does not hold such an instance.
+//
+// The result is the first init or daemon run in the order of
+// [Reader.DefaultInstanceID]. The two methods return the same
+// instance, except when [Reader.DefaultInstanceID] returns a proxy
+// run. It returns a proxy run for a store that holds only proxy runs.
+// It also returns a proxy run when a proxy is running and every init
+// and daemon run of the store stopped.
+func (r *Reader) DefaultFirewallInstanceID(ctx context.Context) (string, bool, error) {
+	return r.firstInstanceID(ctx, true)
+}
+
+// firstInstanceID returns the ID of the first instance in the order
+// of [Reader.DefaultInstanceID]. With firewallOnly, it selects only
+// from the instances whose mode has a firewall. It returns ok=false
+// when the store does not hold an instance to select from.
+func (r *Reader) firstInstanceID(ctx context.Context, firewallOnly bool) (string, bool, error) {
 	if r.version < eventsSchemaVersion {
 		return "", false, nil
 	}
 
+	// A database of version 1 does not hold heartbeats, so the start
+	// of each of its instances takes the place of the heartbeat.
+	heartbeat, join := "0", ""
+	if r.version >= instanceMetricsSchemaVersion {
+		heartbeat = "COALESCE(m.recorded_at, 0)"
+		join = "LEFT JOIN instance_metrics m ON m.instance_id = i.id"
+	}
+
+	where := ""
+	if firewallOnly {
+		where = "WHERE i.mode IN (?2, ?3)"
+	}
+
 	var id string
 
-	// The two modes are the modes of [Mode.HasFirewall].
-	err := r.db.QueryRowContext(ctx,
-		`SELECT id FROM instances
-		 ORDER BY mode IN (?, ?) DESC, started_at DESC, rowid DESC
-		 LIMIT 1`,
+	// The parameters are the time before which the latest heartbeat
+	// of a stopped instance lies, and the two modes of
+	// [Mode.HasFirewall].
+	//
+	//nolint:gosec // G202: the query joins only constant terms, and values use ? placeholders.
+	err := r.db.QueryRowContext(ctx, `
+		SELECT i.id FROM instances i
+		`+join+`
+		`+where+`
+		ORDER BY (i.ended_at IS NULL AND MAX(i.started_at, `+heartbeat+`) >= ?1) DESC,
+		         i.mode IN (?2, ?3) DESC, i.started_at DESC, i.rowid DESC
+		LIMIT 1`,
+		time.Now().Add(-instanceStaleAfter).UnixMicro(),
 		string(ModeDaemon), string(ModeInit),
 	).Scan(&id)
 

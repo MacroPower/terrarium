@@ -30,9 +30,10 @@
 // the values of [eventstore.ParseSince] and [eventstore.ParseUntil].
 // A call that names no instance reads the instance of
 // [eventstore.Reader.DefaultInstanceID], as the `terrarium stats`
-// commands do. That instance is the latest init or daemon run, or
-// the latest proxy run of a store that holds no init or daemon run.
-// Each result names the instance that it read.
+// commands do. That instance is a run that is still running when the
+// store holds one, and the latest run when each run stopped. In both
+// cases, an init or daemon run comes before a proxy run. Each result
+// names the instance that it read.
 //
 // # Policy snapshots
 //

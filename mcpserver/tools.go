@@ -47,8 +47,9 @@ const heartbeatStaleAfter = 2 * eventstore.HeartbeatInterval
 
 // defaultInstanceDesc states the instance that a tool reads when a
 // call omits `instance`, which is the instance of [resolveInstance].
-const defaultInstanceDesc = "Defaults to the daemon or init run with the latest start, " +
-	"or to the proxy run with the latest start when the store holds no daemon or init run."
+const defaultInstanceDesc = "Defaults to the first run of this order: a run that is still running before a run that stopped, " +
+	"then a daemon or init run before a proxy run, then the latest start. " +
+	"A run is still running when it recorded no end and its latest heartbeat is at most two minutes old."
 
 // The descriptions of the arguments that several tools share.
 const (
@@ -105,7 +106,7 @@ type InstanceInfo struct {
 
 // InstancesResult is the result of the list_instances tool.
 type InstancesResult struct {
-	Default   string         `json:"default"   jsonschema:"ID of the instance that the other tools read when a call omits instance, which is the latest daemon or init run, or the latest proxy run when the store holds no daemon or init run. Empty when the store holds no instance"`
+	Default   string         `json:"default"   jsonschema:"ID of the instance that the other tools read when a call omits instance. It is the first run of this order: a run that is still running before a run that stopped, then a daemon or init run before a proxy run, then the latest start. Empty when the store holds no instance"`
 	Instances []InstanceInfo `json:"instances" jsonschema:"the runs, latest start first"`
 	Total     int            `json:"total"     jsonschema:"number of runs in the store, which can be more than the number of returned runs"`
 }

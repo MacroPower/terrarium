@@ -26,9 +26,10 @@ const instructions = `Terrarium filters the outbound network traffic of a sandbo
 	`No tool changes the policy or the store.
 
 Each run of terrarium is one instance. A tool call without "instance" reads the default run, ` +
-	`which is the latest daemon or init run, or the latest proxy run when the store holds no daemon or init run. ` +
+	`which is a run that is still running when the store holds one, and the latest run when each run stopped. ` +
+	`In both cases, a daemon or init run comes before a proxy run. ` +
 	`Each result names the instance that it read. Use list_instances to find other runs, ` +
-	`such as a proxy run that writes to the store of a daemon. ` +
+	`such as a proxy run that writes to the store of a daemon, or the earlier of two proxy runs that both still run. ` +
 	`To find what the policy blocks, call top_events, then list_events with a "domain" filter. ` +
 	`Call get_health when events that you expect are missing.
 

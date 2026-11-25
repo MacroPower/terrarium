@@ -862,8 +862,11 @@ func TestDefaultInstance(t *testing.T) {
 
 	tcs := map[string]struct {
 		// modes lists the modes of the runs, with the earliest start
-		// first. Every run is in progress.
+		// first.
 		modes []eventstore.Mode
+		// ended lists the indexes in modes of the runs that ended.
+		// Every other run is running.
+		ended []int
 		// want is the index in modes of the run that the tools read.
 		want int
 	}{
@@ -891,6 +894,28 @@ func TestDefaultInstance(t *testing.T) {
 			modes: []eventstore.Mode{eventstore.ModeProxy, eventstore.ModeProxy},
 			want:  1,
 		},
+		"earlier proxy after the later proxy ended": {
+			modes: []eventstore.Mode{eventstore.ModeProxy, eventstore.ModeProxy},
+			ended: []int{1},
+			want:  0,
+		},
+		"earlier daemon after the later daemon ended": {
+			modes: []eventstore.Mode{eventstore.ModeDaemon, eventstore.ModeDaemon},
+			ended: []int{1},
+			want:  0,
+		},
+		"proxy after the daemon ended": {
+			modes: []eventstore.Mode{eventstore.ModeDaemon, eventstore.ModeProxy},
+			ended: []int{0},
+			want:  1,
+		},
+		"latest daemon after every run ended": {
+			modes: []eventstore.Mode{
+				eventstore.ModeDaemon, eventstore.ModeDaemon, eventstore.ModeProxy,
+			},
+			ended: []int{0, 1, 2},
+			want:  1,
+		},
 	}
 
 	for name, tc := range tcs {
@@ -900,8 +925,13 @@ func TestDefaultInstance(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "stats.db")
 			ids := make([]string, 0, len(tc.modes))
 
-			for _, mode := range tc.modes {
-				ids = append(ids, openStore(t, path, eventstore.WithMode(mode)).InstanceID())
+			for i, mode := range tc.modes {
+				store := openStore(t, path, eventstore.WithMode(mode))
+				ids = append(ids, store.InstanceID())
+
+				if slices.Contains(tc.ended, i) {
+					require.NoError(t, store.Close())
+				}
 			}
 
 			session := connect(t, locateAt(path))
