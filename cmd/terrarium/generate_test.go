@@ -975,7 +975,7 @@ func TestOmitAccessLoggers(t *testing.T) {
 
 			require.NoError(t, os.WriteFile(usr.ConfigPath, []byte(tt.policy+tt.stats), 0o600))
 
-			gen, err := generate(t.Context(), usr, false)
+			gen, err := generate(t.Context(), usr, false, containerALSConfig)
 			require.NoError(t, err)
 
 			const warning = "stats: no access log server, envoy access loggers omitted"

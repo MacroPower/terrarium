@@ -487,8 +487,12 @@ func TestSignalReady(t *testing.T) {
 }
 
 // TestInfraFlushWaitFor checks the time that an infra keeps an Envoy
-// running for its last events. The wait is zero for an Envoy that
-// does not send events to the access log server of the infra.
+// running for its last events. The wait is zero only for an infra
+// without an access log server, whose Envoy does not send events.
+//
+// With a server, the infra must wait for every config. A reload keeps
+// the access loggers and the socket of the start, even for a config
+// that disables stats or names another socket.
 func TestInfraFlushWaitFor(t *testing.T) {
 	t.Parallel()
 
@@ -526,13 +530,21 @@ func TestInfraFlushWaitFor(t *testing.T) {
 		},
 		"config without a stats block": {
 			drainTimeout: 5 * time.Second,
+			want:         time.Second + accessLogFlushMargin,
 		},
 		"config disables stats": {
 			stats:        &config.Stats{FlushIntervalMs: 100},
 			drainTimeout: 5 * time.Second,
+			want:         100*time.Millisecond + accessLogFlushMargin,
 		},
 		"config names another socket": {
 			stats:        &config.Stats{Enabled: true, Socket: "/run/terrarium/other.sock"},
+			drainTimeout: 5 * time.Second,
+			want:         time.Second + accessLogFlushMargin,
+		},
+		"config disables stats without an access log server": {
+			stats:        &config.Stats{FlushIntervalMs: 100},
+			noServer:     true,
 			drainTimeout: 5 * time.Second,
 		},
 	}

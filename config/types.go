@@ -1314,8 +1314,14 @@ type Stats struct {
 	// for this interval and a short margin, so that Envoy sends its
 	// last events.
 	FlushIntervalMs uint32 `yaml:"flushIntervalMs,omitempty"`
-	// Enabled gates DNS emission and the Envoy gRPC ALS bootstrap.
-	// When false, no access events are recorded.
+	// Enabled gates DNS emission, the access loggers of the Envoy
+	// bootstrap, and the nflog group of the firewall log. When it is
+	// false at the start of a process, the process does not record
+	// access events. A reload of the daemon keeps the event store and
+	// the access log server of its start. A change to Enabled therefore
+	// takes effect at the next restart. The firewall rules of a reload are
+	// the exception, because they pick the destination of the firewall
+	// log from the reloaded value.
 	Enabled bool `yaml:"enabled"`
 }
 

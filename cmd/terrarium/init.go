@@ -93,7 +93,8 @@ type infra struct {
 	// The stats config the [eventstore.Store] and [accesslog.Server]
 	// were bound to at process start. Reload
 	// diffs against it and warns on path/socket/enabled changes,
-	// which require a process restart.
+	// which require a process restart. The bootstrap of a reload
+	// takes its access loggers from it, see [boundStats.alsConfig].
 	boundStats boundStats
 
 	// The time that [infra.waitForEnvoyFlush] keeps the Envoy of
@@ -111,23 +112,19 @@ type infra struct {
 // sends the events of the requests that it completed before the wait
 // began. See [accessLogFlushWait] for the length of the wait.
 //
-// The wait is zero for an Envoy that does not send events to the
-// access log server of inf. Each of these conditions describes such an
-// Envoy:
+// The wait is zero when inf does not have an access log server. Stats
+// was disabled when the process started, or the event store or the
+// socket did not open. The start and each reload then write a
+// bootstrap without an access logger, as [openStartAccessLog] and
+// [prepareReload] describe, so that Envoy does not send events.
 //
-//   - inf does not have an access log server. Stats was disabled when
-//     the process started, or the event store or the socket did not
-//     open. The start and each reload then write a bootstrap without
-//     an access logger, as [openStartAccessLog] and [prepareReload]
-//     describe.
-//   - cfg disables stats, so the bootstrap of that Envoy does not hold
-//     an access logger.
-//   - cfg names another socket than the one that the server binds. A
-//     reload changes the bootstrap of Envoy but not the socket of the
-//     running server.
+// With an access log server, each Envoy of inf sends its events to
+// that server, so inf waits. The stats.enabled and stats.socket values
+// of cfg do not change the wait. The start binds the socket of its
+// config, and each reload writes a bootstrap with the access loggers
+// of [boundStats.alsConfig], which name the bound socket.
 func (inf *infra) flushWaitFor(cfg *config.Config, drainTimeout time.Duration) time.Duration {
-	if inf.accessLog == nil || !cfg.StatsEnabled() ||
-		cfg.StatsSocket(config.DefaultStatsSocket) != inf.boundStats.socket {
+	if inf.accessLog == nil {
 		return 0
 	}
 
@@ -140,8 +137,8 @@ func (inf *infra) flushWaitFor(cfg *config.Config, drainTimeout time.Duration) t
 // stop, inf keeps the Envoy running for the wait that
 // [infra.flushWaitFor] returns for cfg.
 //
-// The wait depends on the access log server and on the bound stats
-// config of inf, so the caller sets both before it calls setEnvoy.
+// The wait depends on the access log server of inf, so the caller
+// sets that server before it calls setEnvoy.
 func (inf *infra) setEnvoy(proc *envoyProcess, cfg *config.Config, drainTimeout time.Duration) {
 	inf.envoyProc = proc
 	inf.drainTimeout = drainTimeout
@@ -189,6 +186,28 @@ type boundStats struct {
 	socket     string
 	nflogGroup uint16
 	enabled    bool
+}
+
+// alsConfig returns the access loggers of the bootstrap that a reload
+// writes for cfg when the access log server of the daemon runs. It
+// implements [alsSelector].
+//
+// A reload does not bind the socket again. The access loggers
+// therefore name the socket of b, which the server binds, and the
+// bootstrap holds them even when cfg disables stats. The Envoy of the
+// reload adopts neither the stats.socket nor the stats.enabled value
+// of cfg, and [warnStartupOnlyStatsChanges] logs a warning for each of
+// those changes.
+//
+// The buffer size and the flush interval come from cfg, because each
+// reload starts a new Envoy.
+func (b boundStats) alsConfig(_ context.Context, cfg *config.Config) alsConfig {
+	return alsConfig{
+		enabled:  true,
+		socket:   b.socket,
+		bufBytes: cfg.StatsBufferBytes(),
+		flushMs:  cfg.StatsFlushIntervalMs(),
+	}
 }
 
 // setupInfrastructure performs the shared initialization sequence:
@@ -1199,7 +1218,7 @@ func toUint32s(us []uint) []uint32 {
 func generateStartConfigs(ctx context.Context, usr *config.User, uids firewall.UIDs) (*generated, error) {
 	slog.InfoContext(ctx, "generating envoy bootstrap, roots file, and MITM certificates")
 
-	gen, err := generate(ctx, usr, uids.VMMode, certs.WithKeyOwner(int(uids.Envoy)))
+	gen, err := generate(ctx, usr, uids.VMMode, containerALSConfig, certs.WithKeyOwner(int(uids.Envoy)))
 	if err != nil {
 		return nil, fmt.Errorf("generating configs: %w", err)
 	}

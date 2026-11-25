@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -563,24 +564,85 @@ func TestReloadInfrastructureGivesLeafKeysToEnvoy(t *testing.T) {
 	}
 }
 
-// TestReloadInfrastructureOmitsAccessLoggers checks the bootstrap that
-// a reload writes for a config that enables stats. A reload does not
-// start the access log server. So the bootstrap must hold access
-// loggers and the access log cluster only when the daemon runs that
-// server. Otherwise the new Envoy connects to a socket that no server
-// binds.
+// TestReloadInfrastructureAccessLoggers checks the access loggers of
+// the bootstrap that a reload writes. A reload does not start the
+// access log server, and it does not bind the socket of that server
+// again.
 //
-// The reload changes a startup-only stats field, as the reload of
-// [TestReloadInfrastructureKeepsCA] does.
-func TestReloadInfrastructureOmitsAccessLoggers(t *testing.T) {
+// With the server, the bootstrap must hold access loggers that name
+// the socket of the start, whatever the stats block of the new config
+// holds. Otherwise the new Envoy sends its events to a socket that no
+// server binds, or it sends none. The access loggers take only the
+// buffer size and the flush interval from the new config.
+//
+// Without the server, the bootstrap must hold neither an access
+// logger nor the access log cluster.
+//
+// Each case compares the bootstrap of the reload with the bootstrap
+// of a config that holds the same policy and the wanted stats block.
+// The nflog group of the start differs from the group of each config,
+// so each reload stops after it wrote the bootstrap.
+func TestReloadInfrastructureAccessLoggers(t *testing.T) {
 	t.Parallel()
 
+	const (
+		boundSocket = "/run/terrarium-test/bound.sock"
+		otherSocket = "/run/terrarium-test/other.sock"
+	)
+
+	longSocket := "/" + strings.Repeat("a", accesslog.MaxSocketPathLen)
+	wantBound := "stats:\n  enabled: true\n  socket: " + boundSocket + "\n"
+
 	tests := map[string]struct {
-		// server is true for a daemon whose access log server runs.
-		server bool
+		// stats is the stats block of the config of the reload.
+		stats string
+		// wantStats is the stats block of a config whose bootstrap
+		// the reload must write.
+		wantStats string
+		// noServer is true for a daemon without an access log server.
+		noServer bool
 	}{
-		"access log server runs": {server: true},
-		"no access log server":   {},
+		"config names the socket of the start": {
+			stats:     "stats:\n  enabled: true\n  socket: " + boundSocket + "\n",
+			wantStats: wantBound,
+		},
+		"config names another socket": {
+			stats:     "stats:\n  enabled: true\n  socket: " + otherSocket + "\n",
+			wantStats: wantBound,
+		},
+		"config names the default socket": {
+			stats:     "stats:\n  enabled: true\n",
+			wantStats: wantBound,
+		},
+		"config names a socket past the platform limit": {
+			stats:     "stats:\n  enabled: true\n  socket: " + longSocket + "\n",
+			wantStats: wantBound,
+		},
+		"config disables stats": {
+			stats:     "stats:\n  enabled: false\n  socket: " + boundSocket + "\n",
+			wantStats: wantBound,
+		},
+		"config without a stats block": {
+			wantStats: wantBound,
+		},
+		"config sets the buffer and the flush interval": {
+			stats: "stats:\n" +
+				"  enabled: true\n" +
+				"  socket: " + otherSocket + "\n" +
+				"  bufferBytes: 4096\n" +
+				"  flushIntervalMs: 250\n",
+			wantStats: wantBound +
+				"  bufferBytes: 4096\n" +
+				"  flushIntervalMs: 250\n",
+		},
+		"no access log server": {
+			stats:    "stats:\n  enabled: true\n  socket: " + boundSocket + "\n",
+			noServer: true,
+		},
+		"no access log server and another socket": {
+			stats:    "stats:\n  enabled: true\n  socket: " + otherSocket + "\n",
+			noServer: true,
+		},
 	}
 
 	for name, tt := range tests {
@@ -595,12 +657,7 @@ func TestReloadInfrastructureOmitsAccessLoggers(t *testing.T) {
 			usr.CADir = filepath.Join(dir, "ca")
 			usr.CertsDir = filepath.Join(dir, "certs")
 
-			content := portPolicy +
-				"stats:\n" +
-				"  enabled: true\n" +
-				"  firewall:\n" +
-				"    nflogGroup: 5001\n"
-			require.NoError(t, os.WriteFile(usr.ConfigPath, []byte(content), 0o644))
+			require.NoError(t, os.WriteFile(usr.ConfigPath, []byte(portPolicy+tt.stats), 0o644))
 
 			// The reload must stop before it reaches these parts. They
 			// do not run, so a reload that stops them fails the test.
@@ -610,27 +667,38 @@ func TestReloadInfrastructureOmitsAccessLoggers(t *testing.T) {
 				drainTimeout: 30 * time.Second,
 				boundStats: boundStats{
 					enabled:    true,
-					socket:     config.DefaultStatsSocket,
-					nflogGroup: 5000,
+					socket:     boundSocket,
+					nflogGroup: config.DefaultStatsFirewallNFLogGroup + 1,
 				},
 			}
 
-			if tt.server {
+			if !tt.noServer {
 				inf.accessLog = &accesslog.Server{}
 			}
 
-			err := reloadInfrastructure(t.Context(), usr, firewall.UIDs{VMMode: true}, inf)
+			uids := firewall.UIDs{VMMode: true}
+
+			err := reloadInfrastructure(t.Context(), usr, uids, inf)
 			require.ErrorIs(t, err, ErrReloadNFLogGroupChanged)
 
 			bootstrap, err := os.ReadFile(usr.EnvoyConfigPath)
 			require.NoError(t, err)
 			assert.Contains(t, string(bootstrap), mitmDomain, "the bootstrap must still hold the policy")
 
-			if tt.server {
-				assert.Equal(t, accessLogMarkers, accessLogMarkersIn(t, usr.EnvoyConfigPath))
-			} else {
+			if tt.noServer {
 				assert.Empty(t, accessLogMarkersIn(t, usr.EnvoyConfigPath))
+			} else {
+				assert.Equal(t, accessLogMarkers, accessLogMarkersIn(t, usr.EnvoyConfigPath))
 			}
+
+			// The policy does not need a leaf or a roots file, so the
+			// bootstrap of the reload names neither.
+			wantCfg, err := config.ParseConfig(t.Context(), []byte(portPolicy+tt.wantStats))
+			require.NoError(t, err)
+
+			want, err := GenerateEnvoyFromConfig(t.Context(), wantCfg, "", "", uids.VMMode)
+			require.NoError(t, err)
+			assert.Equal(t, want, string(bootstrap))
 		})
 	}
 }
@@ -907,7 +975,9 @@ func requireDNSAnswer(t *testing.T, addr string) {
 // after replaceEnvoy returns, and that the previous Envoy has exited
 // before the replacement starts. The infra then also holds the drain
 // timeout of the replacement and the flush wait of the new config.
-// The flush wait is zero for a new config that disables stats.
+// The infra has an access log server, and the replacement sends its
+// events to that server. The infra therefore waits even for a new
+// config that disables stats or names another socket.
 //
 // replaceEnvoy must not wait for the last events of the previous
 // Envoy, because replaceInfrastructure waits for them at the start of
@@ -952,8 +1022,20 @@ func TestReplaceEnvoy(t *testing.T) {
 			needsEnvoy:    true,
 		},
 		"new config disables stats": {
-			hasBefore:  true,
-			needsEnvoy: true,
+			stats:         &config.Stats{FlushIntervalMs: 100},
+			wantFlushWait: statsWait,
+			hasBefore:     true,
+			needsEnvoy:    true,
+		},
+		"new config names another socket": {
+			stats: &config.Stats{
+				Enabled:         true,
+				Socket:          "/run/terrarium/other.sock",
+				FlushIntervalMs: 100,
+			},
+			wantFlushWait: statsWait,
+			hasBefore:     true,
+			needsEnvoy:    true,
 		},
 	}
 

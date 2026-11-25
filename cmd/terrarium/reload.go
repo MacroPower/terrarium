@@ -375,16 +375,30 @@ func runReloadPhases(
 // cannot reuse the stored CA.
 //
 // The accessLog argument says whether the access log server of the
-// daemon runs. A reload does not start that server. Without it,
-// prepareReload writes the bootstrap again with
-// [generated.omitAccessLoggers], so the new Envoy does not connect to
-// a socket that no server binds. The server does not run when stats
-// was disabled at the start of the daemon, and when the event store
-// or the socket did not open then.
+// daemon runs. A reload does not start that server, and it does not
+// bind the socket of that server again. The access loggers of the
+// bootstrap therefore depend on the server and not on the stats block
+// of the new config:
+//
+//   - With the server, the bootstrap holds the access loggers of
+//     [boundStats.alsConfig] for bound. They name the socket of bound,
+//     which the server binds. The new config can name another socket
+//     or disable stats, and the new Envoy still sends its events to
+//     the server.
+//   - Without the server, prepareReload writes the bootstrap again
+//     with [generated.omitAccessLoggers], so the new Envoy does not
+//     connect to a socket that no server binds. The server does not
+//     run when stats was disabled at the start of the daemon, and
+//     when the event store or the socket did not open then.
 func prepareReload(
 	ctx context.Context, usr *config.User, uids firewall.UIDs, bound boundStats, accessLog bool,
 ) (*reloadInputs, error) {
-	gen, err := generate(ctx, usr, uids.VMMode, certs.WithKeyOwner(int(uids.Envoy)))
+	als := alsSelector(containerALSConfig)
+	if accessLog {
+		als = bound.alsConfig
+	}
+
+	gen, err := generate(ctx, usr, uids.VMMode, als, certs.WithKeyOwner(int(uids.Envoy)))
 	if err != nil {
 		return nil, fmt.Errorf("generating configs: %w", err)
 	}
@@ -685,6 +699,14 @@ func validateStartupOnlyStatsChanges(_ context.Context, bound boundStats, cfg *c
 // enabled at all. Retention values are runtime-mutable and are not
 // flagged here. The nflog group is enforced fatally by
 // [validateStartupOnlyStatsChanges] before this runs.
+//
+// The Envoy of the reload does not adopt the socket or the enabled
+// state of cfg either. See [prepareReload] for its access loggers.
+// The firewall rules of the reload do follow the enabled state of
+// cfg, because [firewall.ApplyRules] picks the destination of the
+// firewall log from cfg. After a reload that disables stats, the
+// firewall writes its log to the kernel log, and the store does not
+// receive firewall events until a restart.
 func warnStartupOnlyStatsChanges(ctx context.Context, bound boundStats, cfg *config.Config) {
 	newEnabled := cfg.StatsEnabled()
 	if bound.enabled != newEnabled {

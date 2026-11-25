@@ -1457,6 +1457,24 @@ A reload of the daemon does not open the database or bind the socket. To
 record the events again, remove the cause of the warning and restart the
 daemon or the proxy.
 
+Each reload also keeps the database and the socket of the start when the new
+config changes `enabled`, `path`, or `socket`. The daemon logs a warning that
+names the changed field, and a restart of the daemon applies the change. The
+Envoy of the reload sends its events to the socket of the start, even when the
+new config sets `enabled: false`. It takes `bufferBytes` and `flushIntervalMs`
+from the new config. The firewall rules of the reload follow `enabled` of the
+new config, so the firewall log changes its destination.
+
+The table gives the events that the daemon records after each such reload,
+until it restarts. The firewall column applies when `logging.firewall.enabled`
+is true.
+
+| Change of the reload                    | DNS and Envoy events                   | Firewall log                                                 |
+| --------------------------------------- | -------------------------------------- | ------------------------------------------------------------ |
+| `path` or `socket` with `enabled: true` | Recorded in the database of the start  | Recorded in the database of the start                        |
+| `enabled` from `true` to `false`        | Recorded in the database of the start  | Written to the kernel log and not recorded                   |
+| `enabled` from `false` to `true`        | Not recorded, because no database runs | Sent to the nflog group, which no reader of the daemon reads |
+
 Envoy sends its events one time in each `flushIntervalMs`, and it does not
 send the events that it still holds when it stops. Terrarium therefore keeps
 an Envoy that records events running for `flushIntervalMs` plus 250
@@ -1485,8 +1503,8 @@ Envoy completes between the end of the wait and its stop.
 
 The wait is at most `envoy.drainTimeout`, which defaults to 5 seconds. With
 a longer flush interval, the store might not hold the events of the last
-interval before the wait. With `stats.enabled: false`, Envoy does not send
-events, and terrarium does not wait.
+interval before the wait. When terrarium starts with `stats.enabled: false`,
+Envoy does not send events, and terrarium does not wait.
 
 The store also records the policy that decides the events. `terrarium init`,
 `terrarium daemon`, and `terrarium proxy` each record one policy snapshot

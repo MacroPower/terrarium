@@ -93,7 +93,7 @@ func warnICMPFamilyMismatches(ctx context.Context, cfg *config.Config) {
 func Generate(
 	ctx context.Context, usr *config.User, vmMode bool, leafOpts ...certs.LeafOption,
 ) (*config.Config, error) {
-	gen, err := generate(ctx, usr, vmMode, leafOpts...)
+	gen, err := generate(ctx, usr, vmMode, containerALSConfig, leafOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -127,9 +127,11 @@ type generated struct {
 }
 
 // generate does what [Generate] describes and returns a [generated]
-// in place of the parsed config alone.
+// in place of the parsed config alone. The bootstrap holds the access
+// loggers that als returns for the parsed config, and generate calls
+// als one time.
 func generate(
-	ctx context.Context, usr *config.User, vmMode bool, leafOpts ...certs.LeafOption,
+	ctx context.Context, usr *config.User, vmMode bool, als alsSelector, leafOpts ...certs.LeafOption,
 ) (*generated, error) {
 	data, err := os.ReadFile(usr.ConfigPath)
 	if err != nil {
@@ -177,7 +179,7 @@ func generate(
 		cfg:       cfg,
 		certsDir:  certsDir,
 		rootsPath: rootsPath,
-		als:       newALSConfig(ctx, cfg, cfg.StatsSocket(config.DefaultStatsSocket)),
+		als:       als(ctx, cfg),
 		vmMode:    vmMode,
 	}
 
@@ -295,7 +297,7 @@ func collectMITMRules(ctx context.Context, cfg *config.Config) []config.Resolved
 // listener. Empty values mean stats is disabled and no access loggers
 // are emitted.
 //
-// Create instances with [newALSConfig].
+// Create instances with [newALSConfig] or [boundStats.alsConfig].
 type alsConfig struct {
 	socket   string
 	bufBytes uint32
@@ -329,6 +331,22 @@ func newALSConfig(ctx context.Context, cfg *config.Config, socket string) alsCon
 		bufBytes: cfg.StatsBufferBytes(),
 		flushMs:  cfg.StatsFlushIntervalMs(),
 	}
+}
+
+// alsSelector returns the access loggers of the bootstrap that
+// [generate] writes for cfg.
+//
+// See [containerALSConfig] and [boundStats.alsConfig] for
+// implementations.
+type alsSelector func(ctx context.Context, cfg *config.Config) alsConfig
+
+// containerALSConfig returns the access loggers that the stats block
+// of cfg selects for a bootstrap of init, of the daemon, or of the
+// generate command. Their socket is the socket of cfg, which defaults
+// to [config.DefaultStatsSocket]. See [newALSConfig] for a socket path
+// that is too long.
+func containerALSConfig(ctx context.Context, cfg *config.Config) alsConfig {
+	return newALSConfig(ctx, cfg, cfg.StatsSocket(config.DefaultStatsSocket))
 }
 
 // httpListenerLog returns the per-listener HttpGrpcAccessLog slice.
@@ -418,9 +436,7 @@ func GenerateEnvoyFromConfig(
 	certsDir, caBundlePath string,
 	vmMode bool,
 ) (string, error) {
-	als := newALSConfig(ctx, cfg, cfg.StatsSocket(config.DefaultStatsSocket))
-
-	return generateEnvoyBootstrap(ctx, cfg, certsDir, caBundlePath, vmMode, als)
+	return generateEnvoyBootstrap(ctx, cfg, certsDir, caBundlePath, vmMode, containerALSConfig(ctx, cfg))
 }
 
 // generateEnvoyBootstrap builds the bootstrap that
