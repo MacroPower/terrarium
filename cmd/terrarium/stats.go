@@ -746,14 +746,22 @@ func runStatsSummary(
 	return renderRows(out, rf.format, entries, headers, csvRows)
 }
 
-// renderRows dispatches structured/csvRows to the format-specific
-// writer. JSON encodes structured (so field names and types come from
-// the caller's JSON-tagged struct); CSV writes lowercase headers and
-// rows; the table renderer uppercases headers and column-aligns rows
-// through [status.NewTabwriter].
-func renderRows(out io.Writer, format outputFormat, structured any, headers []string, csvRows [][]string) error {
+// renderRows writes the rows of a command in the given format. JSON
+// encodes structured as an array, so the field names and the types
+// come from the JSON-tagged struct of the caller. The array is empty
+// when structured does not hold a row. CSV writes lowercase headers
+// and csvRows. The table renderer uppercases the headers and aligns
+// the columns of csvRows through [status.NewTabwriter].
+func renderRows[T any](
+	out io.Writer, format outputFormat, structured []T, headers []string, csvRows [][]string,
+) error {
 	switch format {
 	case formatJSON:
+		// The encoder writes a nil slice as null.
+		if structured == nil {
+			structured = []T{}
+		}
+
 		enc := json.NewEncoder(out)
 		enc.SetIndent("", "  ")
 

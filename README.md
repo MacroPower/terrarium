@@ -1212,6 +1212,11 @@ The summary prints one row for each pair of a source and a decision, so it
 does not take `--limit`. The CLI opens the DB read-only, so it has no daemon
 dependency.
 
+With `--format json`, each `terrarium stats` command prints one array that
+holds an object for each row. The array is empty when the command does not
+have a row to print, such as when no event matches. The table and the CSV
+then hold only their header row.
+
 Without `--instance`, each command that reads events reads the events of the
 default run, which is the first run of this order:
 

@@ -849,6 +849,7 @@ func TestStatsSummary(t *testing.T) {
 		},
 		"no event matches": {
 			args: []string{"--source", "firewall", "--until", "2020-01-02T00:00:00Z"},
+			want: []row{},
 		},
 	}
 
@@ -896,6 +897,70 @@ func TestStatsSummary(t *testing.T) {
 				"firewall,deny,1,"+id+"\n",
 			buf.String())
 	})
+}
+
+// TestStatsEmptyJSON checks that each `terrarium stats` command
+// prints an empty JSON array when it does not have a row to print.
+func TestStatsEmptyJSON(t *testing.T) {
+	t.Parallel()
+
+	// The store holds one event, which the windows of the cases
+	// leave out.
+	dbPath := seedDB(t, []eventstore.Event{
+		{Time: time.Now(), Source: eventstore.SourceDNS, Decision: eventstore.DecisionDeny, Domain: "blocked.example"},
+	})
+
+	// The one run of this store did not record an event.
+	quietPath := filepath.Join(t.TempDir(), "stats.db")
+
+	quiet, err := eventstore.Open(t.Context(), quietPath)
+	require.NoError(t, err)
+	require.NoError(t, quiet.Close())
+
+	// window returns args with the flags of a time window that ends
+	// before the event of dbPath.
+	window := func(args ...string) []string {
+		return append(args, "--since", "2020-01-01T00:00:00Z", "--until", "2020-01-02T00:00:00Z")
+	}
+
+	tcs := map[string]struct {
+		db string
+		// args holds the arguments of the stats command.
+		args []string
+	}{
+		"summary of an empty window":      {db: dbPath, args: window()},
+		"summary of a run without events": {db: quietPath},
+		"top of an empty window":          {db: dbPath, args: window("top")},
+		"top of another decision":         {db: dbPath, args: []string{"top", "--allowed"}},
+		"top with a limit of zero":        {db: dbPath, args: []string{"top", "--limit", "0"}},
+		"top of a run without events":     {db: quietPath, args: []string{"top"}},
+		"list of an empty window":         {db: dbPath, args: window("list")},
+		"list of another source": {
+			db:   dbPath,
+			args: []string{"list", "--source", string(eventstore.SourceEnvoy)},
+		},
+		"list with a limit of zero":    {db: dbPath, args: []string{"list", "--limit", "0"}},
+		"list of a run without events": {db: quietPath, args: []string{"list"}},
+		"instances with a limit of zero": {
+			db:   dbPath,
+			args: []string{"instances", "--limit", "0"},
+		},
+	}
+
+	for name, tc := range tcs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cmd := statsCmd(config.NewUser())
+
+			buf := &bytes.Buffer{}
+			cmd.SetOut(buf)
+			cmd.SetArgs(append(tc.args, "--db", tc.db, "--format", "json"))
+
+			require.NoError(t, cmd.ExecuteContext(t.Context()))
+			assert.Equal(t, "[]\n", buf.String())
+		})
+	}
 }
 
 // TestStatsLimitFlag checks which stats commands take --limit. The
