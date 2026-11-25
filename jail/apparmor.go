@@ -53,13 +53,13 @@ func checkUnconfined(cfg *config) error {
 	return nil
 }
 
-// currentProfile returns the AppArmor label of the calling process,
+// currentProfile returns the AppArmor label of the calling thread,
 // stripped of the mode suffix.
 //
-// The preferred path is /proc/self/attr/apparmor/current, which is
-// AppArmor-specific and robust against multi-LSM stacks that multiplex
-// /proc/self/attr/current. Falls back to /proc/self/attr/current on
-// ENOENT.
+// The preferred path is /proc/thread-self/attr/apparmor/current, which
+// is AppArmor-specific and robust against multi-LSM stacks that
+// multiplex /proc/thread-self/attr/current. Falls back to
+// /proc/thread-self/attr/current on ENOENT.
 func currentProfile(cfg *config) (string, error) {
 	data, err := readAttr(cfg, "current")
 	if err != nil {
@@ -181,11 +181,26 @@ func changeOnExec(cfg *config, profile string) error {
 	}
 }
 
-// readAttr reads a /proc/self/attr/apparmor/<name> file, falling back
-// to /proc/self/attr/<name> on ENOENT so older kernels without the
-// AppArmor-specific subdirectory still work.
+// threadAttrDir returns the directory that holds the security
+// attribute files of the calling thread, which is
+// /proc/thread-self/attr.
+//
+// /proc/self/attr holds the files of the thread group leader. The
+// kernel lets a thread write only its own attribute files. So on every
+// other thread, a write to a file of the leader fails with EACCES. The
+// Go runtime can run every goroutine on a thread that is not the
+// leader. It keeps the main goroutine on the leader only when an init
+// function locks that goroutine to its thread.
+func threadAttrDir(cfg *config) string {
+	return filepath.Join(cfg.procRoot, "thread-self", "attr")
+}
+
+// readAttr reads the apparmor/<name> file in the directory of
+// [threadAttrDir]. It falls back to the <name> file of that directory
+// on ENOENT, for a kernel that does not have the AppArmor-specific
+// subdirectory.
 func readAttr(cfg *config, name string) ([]byte, error) {
-	primary := filepath.Join(cfg.procRoot, "self", "attr", "apparmor", name)
+	primary := filepath.Join(threadAttrDir(cfg), "apparmor", name)
 
 	data, err := os.ReadFile(primary)
 	if err == nil {
@@ -196,7 +211,7 @@ func readAttr(cfg *config, name string) ([]byte, error) {
 		return nil, fmt.Errorf("reading %s: %w", primary, err)
 	}
 
-	fallback := filepath.Join(cfg.procRoot, "self", "attr", name)
+	fallback := filepath.Join(threadAttrDir(cfg), name)
 
 	data, err = os.ReadFile(fallback)
 	if err != nil {
@@ -206,10 +221,11 @@ func readAttr(cfg *config, name string) ([]byte, error) {
 	return data, nil
 }
 
-// openAttr opens a /proc/self/attr/apparmor/<name> file for writing,
-// falling back to /proc/self/attr/<name> on ENOENT.
+// openAttr opens the apparmor/<name> file in the directory of
+// [threadAttrDir] for writing. It falls back to the <name> file of
+// that directory on ENOENT.
 func openAttr(cfg *config, name string) (int, error) {
-	primary := filepath.Join(cfg.procRoot, "self", "attr", "apparmor", name)
+	primary := filepath.Join(threadAttrDir(cfg), "apparmor", name)
 
 	fd, err := unix.Open(primary, unix.O_WRONLY, 0)
 	if err == nil {
@@ -220,7 +236,7 @@ func openAttr(cfg *config, name string) (int, error) {
 		return -1, fmt.Errorf("opening %s: %w", primary, err)
 	}
 
-	fallback := filepath.Join(cfg.procRoot, "self", "attr", name)
+	fallback := filepath.Join(threadAttrDir(cfg), name)
 
 	fd, err = unix.Open(fallback, unix.O_WRONLY, 0)
 	if err != nil {

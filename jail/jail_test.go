@@ -5,6 +5,7 @@ package jail_test
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -23,9 +24,19 @@ type fixtureOpts struct {
 	// omitAppArmorRoot skips creating the securityfs apparmor tree,
 	// triggering ErrAppArmorUnavailable.
 	omitAppArmorRoot bool
-	// currentLabel is written verbatim to
-	// /proc/self/attr/apparmor/current. Empty means no file written.
+	// currentLabel is the content of the current attribute of the
+	// calling thread, /proc/thread-self/attr/apparmor/current. Empty
+	// means no file written.
 	currentLabel string
+	// leaderLabel is the content of the current attribute of the
+	// thread group leader, /proc/self/attr/apparmor/current. The
+	// fixture puts an empty exec attribute next to it. Empty means that
+	// the fixture has no /proc/self tree.
+	leaderLabel string
+	// sharedAttrDir puts the attribute files in the attr directory
+	// itself, as a kernel without the attr/apparmor subdirectory has
+	// them.
+	sharedAttrDir bool
 	// profileNames populates policy/profiles/<id>/name entries.
 	profileNames []string
 	// flatProfiles populates the flat "profiles" fallback file. One
@@ -48,8 +59,13 @@ type fixture struct {
 	execPayload []byte
 	// binPath is an executable file inside the fixture's tempdir
 	// that tests can pass to exec() without relying on the host PATH.
-	binPath     string
-	execveCalls int
+	binPath string
+	// threadAttrDir holds the attribute files of the calling thread.
+	threadAttrDir string
+	// leaderAttrDir holds the attribute files of the thread group
+	// leader. It is empty unless [fixtureOpts.leaderLabel] is set.
+	leaderAttrDir string
+	execveCalls   int
 }
 
 func newFixture(t *testing.T, opts fixtureOpts) *fixture {
@@ -62,21 +78,43 @@ func newFixture(t *testing.T, opts fixtureOpts) *fixture {
 	binPath := filepath.Join(dir, "fake-bin")
 	require.NoError(t, os.WriteFile(binPath, []byte("#!/bin/sh\n"), 0o755))
 
-	// /proc/self/attr/apparmor directory (always present so tests can
-	// write current/exec attr files).
-	attrDir := filepath.Join(procRoot, "self", "attr", "apparmor")
-	require.NoError(t, os.MkdirAll(attrDir, 0o755))
+	// attrDir returns the directory of the attribute files under the
+	// given entry of the proc root.
+	attrDir := func(entry string) string {
+		if opts.sharedAttrDir {
+			return filepath.Join(procRoot, entry, "attr")
+		}
+
+		return filepath.Join(procRoot, entry, "attr", "apparmor")
+	}
+
+	// The attribute directory of the calling thread is always present,
+	// so that tests can write current/exec attr files.
+	threadAttrDir := attrDir("thread-self")
+	require.NoError(t, os.MkdirAll(threadAttrDir, 0o755))
 
 	if opts.currentLabel != "" {
 		require.NoError(t, os.WriteFile(
-			filepath.Join(attrDir, "current"),
+			filepath.Join(threadAttrDir, "current"),
 			[]byte(opts.currentLabel), 0o644))
 	}
 
 	// Pre-create a writable exec attr file so changeOnExec can open
 	// it for writing.
-	execAttr := filepath.Join(attrDir, "exec")
+	execAttr := filepath.Join(threadAttrDir, "exec")
 	require.NoError(t, os.WriteFile(execAttr, nil, 0o644))
+
+	var leaderAttrDir string
+
+	if opts.leaderLabel != "" {
+		leaderAttrDir = attrDir("self")
+		require.NoError(t, os.MkdirAll(leaderAttrDir, 0o755))
+		require.NoError(t, os.WriteFile(
+			filepath.Join(leaderAttrDir, "current"),
+			[]byte(opts.leaderLabel), 0o644))
+		require.NoError(t, os.WriteFile(
+			filepath.Join(leaderAttrDir, "exec"), nil, 0o644))
+	}
 
 	if !opts.omitAppArmorRoot {
 		require.NoError(t, os.MkdirAll(apparmorRoot, 0o755))
@@ -131,8 +169,40 @@ func newFixture(t *testing.T, opts fixtureOpts) *fixture {
 
 	f.cfg = cfg
 	f.binPath = binPath
+	f.threadAttrDir = threadAttrDir
+	f.leaderAttrDir = leaderAttrDir
 
 	return f
+}
+
+// onThreadOtherThanLeader runs fn on an OS thread that is not the
+// thread group leader, and returns after fn has returned.
+func onThreadOtherThanLeader(fn func()) {
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		runtime.LockOSThread()
+
+		if unix.Gettid() == unix.Getpid() {
+			// This goroutine holds the leader thread until the nested
+			// call returns, so the goroutine of that call runs on
+			// another thread.
+			defer runtime.UnlockOSThread()
+
+			onThreadOtherThanLeader(fn)
+
+			return
+		}
+
+		// The goroutine returns with the thread locked, so the Go
+		// runtime ends the thread. A transition that fn armed on the
+		// thread ends with it.
+		fn()
+	}()
+
+	<-done
 }
 
 func TestExecPreflight(t *testing.T) {
@@ -316,6 +386,85 @@ func TestExecPreflight(t *testing.T) {
 		require.Error(t, err)
 		assert.Equal(t, 0, f.execveCalls)
 	})
+}
+
+// TestExecUsesAttrFilesOfCallingThread gives the thread group leader
+// the label of a confined process. A launcher that reads the files of
+// the leader refuses to run, and a launcher that writes them leaves
+// the calling thread unarmed.
+func TestExecUsesAttrFilesOfCallingThread(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		sharedAttrDir bool
+	}{
+		"apparmor attr directory": {},
+		"shared attr directory":   {sharedAttrDir: true},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newFixture(t, fixtureOpts{
+				currentLabel:  "unconfined\n",
+				leaderLabel:   "terrarium.workload (enforce)\n",
+				profileNames:  []string{"terrarium.workload"},
+				sharedAttrDir: tc.sharedAttrDir,
+				attrWriteFn:   unix.Write,
+			})
+
+			err := jail.InternalExec(f.cfg, jail.Options{Profile: "terrarium.workload"}, []string{f.binPath})
+			require.ErrorIs(t, err, unix.ENOEXEC)
+			assert.Equal(t, 1, f.execveCalls)
+
+			armed, err := os.ReadFile(filepath.Join(f.threadAttrDir, "exec"))
+			require.NoError(t, err)
+			assert.Equal(t, "exec terrarium.workload", string(armed))
+
+			leader, err := os.ReadFile(filepath.Join(f.leaderAttrDir, "exec"))
+			require.NoError(t, err)
+			assert.Empty(t, leader)
+		})
+	}
+}
+
+// TestChangeOnExecOnThreadOtherThanLeader writes an arming command to
+// the real /proc on a thread that is not the thread group leader. The
+// command has no profile name, so the kernel does not arm a
+// transition.
+//
+// The kernel checks first that the attribute file belongs to the
+// writing thread. It fails the write with EACCES when the file belongs
+// to another thread. It then passes the command to AppArmor, which
+// rejects a command without a profile name with EINVAL. A kernel that
+// has AppArmor disabled also fails the write with EINVAL.
+func TestChangeOnExecOnThreadOtherThanLeader(t *testing.T) {
+	t.Parallel()
+
+	var openErr, closeErr, armErr error
+
+	onThreadOtherThanLeader(func() {
+		// Without the AppArmor-specific file, another security module
+		// reads the command, and its answer differs. A profile that
+		// confines the test process can also deny the open.
+		fd, err := unix.Open("/proc/thread-self/attr/apparmor/exec", unix.O_WRONLY, 0)
+		if err != nil {
+			openErr = err
+
+			return
+		}
+
+		closeErr = unix.Close(fd)
+		armErr = jail.ChangeOnExec(jail.DefaultConfig(), "")
+	})
+
+	if openErr != nil {
+		t.Skipf("cannot open the AppArmor exec attribute of the thread: %v", openErr)
+	}
+
+	require.NoError(t, closeErr)
+	require.ErrorIs(t, armErr, unix.EINVAL)
 }
 
 func TestCurrentProfileParsing(t *testing.T) {

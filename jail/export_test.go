@@ -15,6 +15,12 @@ var (
 
 	// ProfileLoaded is a test-only alias for [profileLoaded].
 	ProfileLoaded = profileLoaded
+
+	// ChangeOnExec is a test-only alias for [changeOnExec].
+	ChangeOnExec = changeOnExec
+
+	// DefaultConfig is a test-only alias for [defaultConfig].
+	DefaultConfig = defaultConfig
 )
 
 // NewConfig builds a [Config] with the given procRoot and
