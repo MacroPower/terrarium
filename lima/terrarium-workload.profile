@@ -1,7 +1,8 @@
 # The 5.0 ABI lets AppArmor mediate unix sockets, user namespaces,
-# io_uring, and POSIX message queues. The rules on the systemd and D-Bus
-# sockets in this profile depend on the mediation of unix sockets, which
-# Linux 6.17 and later enforce. AppArmor 5.0 and later ship the ABI.
+# io_uring, and POSIX message queues. The rules on the systemd, D-Bus,
+# and Nix daemon sockets in this profile depend on the mediation of unix
+# sockets, which Linux 6.17 and later enforce. AppArmor 5.0 and later
+# ship the ABI.
 # apparmor_parser does not load this profile without the ABI file, and
 # `terrarium jail` does not start a workload without the profile.
 # `terrarium jail` also does not start a workload on a kernel that does
@@ -130,10 +131,21 @@ profile terrarium.workload flags=(attach_disconnected,mediate_deleted) {
   deny /proc/[0-9]*/mem rw,
 
   # --- Rebuild / nix-store manipulation.
+  #
+  # The Nix daemon runs outside this profile, and it treats a root
+  # client as a trusted user. The Nix manual warns that a trusted user
+  # has the access of root, because such a user can replace the content
+  # of a store path that other processes run. So a root workload that
+  # reaches the daemon writes the store through it, despite the deny
+  # rule on /nix/store. The deny rule on the daemon socket keeps the
+  # connect failing with EACCES when another rule grants `w` on the
+  # path. Like the rules on the systemd and D-Bus sockets, it needs a
+  # kernel that checks the connect, which is Linux 6.17 or later.
   deny /etc/nixos/** wl,
   deny /var/lib/nixos/** wl,
   deny /nix/var/nix/profiles/** wl,
   deny /nix/var/nix/gcroots/** wl,
+  deny /nix/var/nix/daemon-socket/socket rw,
   deny /nix/store/** wl,
   deny /boot/** wl,
 

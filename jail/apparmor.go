@@ -62,9 +62,10 @@ const unixFeature = "network_v9/af_unix"
 // not check unix sockets against a profile. The kernel checks them
 // when the file of [unixFeature] reads "yes".
 //
-// The deny rules of the workload profile on the systemd and D-Bus
-// sockets depend on that check. Without it, the kernel loads the
-// profile and lets a root workload connect to both sockets.
+// The deny rules of the workload profile on the systemd, D-Bus, and
+// Nix daemon sockets depend on that check. Without it, the kernel loads
+// the profile and lets a root workload connect to each of those
+// sockets.
 func checkUnixMediation(cfg *config) error {
 	path := filepath.Join(cfg.apparmorRoot, "features", filepath.FromSlash(unixFeature))
 

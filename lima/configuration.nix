@@ -436,8 +436,9 @@ in
   # The unit also fails on a kernel that does not mediate unix sockets,
   # because `terrarium jail` refuses to start a workload on that kernel
   # too. Kernels before Linux 6.17 load the profile and do not check
-  # its deny rules on the systemd and D-Bus sockets. The kernel feature
-  # `network_v9/af_unix` reads `yes` when the kernel checks them.
+  # its deny rules on the systemd, D-Bus, and Nix daemon sockets. The
+  # kernel feature `network_v9/af_unix` reads `yes` when the kernel
+  # checks them.
   #
   # The check is a systemd unit that starts after apparmor.service,
   # because that service loads the profiles. An activation script runs

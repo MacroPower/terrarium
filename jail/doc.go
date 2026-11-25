@@ -30,8 +30,10 @@
 // to the private socket of systemd and to the system D-Bus socket.
 // Through each of those sockets, a root process can stop
 // terrarium.service or start a unit that runs outside the profile.
-// Kernels before Linux 6.17 load the profile and do not check the
-// connect, so the profile does not confine a root workload there.
+// The profile also denies a connect to the socket of the Nix daemon,
+// which trusts a root client and writes the Nix store for it. Kernels
+// before Linux 6.17 load the profile and do not check the connect, so
+// the profile does not confine a root workload there.
 //
 // Exec reads the kernel feature network_v9/af_unix in the features
 // directory of the AppArmor securityfs tree, and it continues only when

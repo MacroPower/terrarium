@@ -2447,17 +2447,24 @@ egressDeny:
 			jailExecDenied("systemd-run true",
 				"Failed to connect to system scope bus via local transport: Operation not permitted",
 				"jail-confinement: systemd-run denied"),
-			// The control sockets of systemd and D-Bus. Through each of
-			// them, a root process can stop terrarium.service or start
-			// a unit that runs outside the profile. AppArmor checks the
-			// connect only under the 5.0 ABI, so these fail when the
-			// profile declares an earlier ABI. They also fail when a
-			// rule grants `w` on either socket path and no deny rule
-			// covers that path.
+			// The control sockets of systemd and D-Bus, and the socket
+			// of the Nix daemon. Through the first two, a root process
+			// can stop terrarium.service or start a unit that runs
+			// outside the profile. The Nix daemon trusts a root client,
+			// so a root process can replace the content of a store path
+			// through it. Systemd listens on the socket of the daemon
+			// and starts the daemon for the first client.
+			//
+			// AppArmor checks the connect only under the 5.0 ABI, so
+			// these fail when the profile declares an earlier ABI. They
+			// also fail when a rule grants `w` on one of the socket
+			// paths and no deny rule covers that path.
 			jailUnixConnectDenied("/run/systemd/private",
 				"jail-confinement: connect to the systemd private socket denied"),
 			jailUnixConnectDenied("/run/dbus/system_bus_socket",
 				"jail-confinement: connect to the system D-Bus socket denied"),
+			jailUnixConnectDenied("/nix/var/nix/daemon-socket/socket",
+				"jail-confinement: connect to the Nix daemon socket denied"),
 			// Deny pairs for the newly-granted sys_ptrace/syslog/perfmon
 			// caps. Each sysctl write is the escalation the cap
 			// complement defends against (lowering ptrace_scope,

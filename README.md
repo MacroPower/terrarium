@@ -2216,7 +2216,8 @@ terrarium jail -- my-workload arg1 arg2
 The `terrarium.workload` profile denies writes under `/var/lib/terrarium/**`,
 `/etc/terrarium/**`, and the MITM CA directory; reads of process `environ`
 and direct memory access via `/proc/*/mem`; writes under `/etc/nixos/**`,
-`/nix/store/**`, `/boot/**`, and systemd/dbus sockets (no rebuild path);
+`/nix/store/**`, `/boot/**`, and the systemd, D-Bus, and Nix daemon sockets
+(no rebuild path);
 `/dev/mem`, `/dev/kmem`, and module loads; and writes to
 `/proc/self/attr/**`, `/proc/thread-self/attr/**`, and
 `/sys/kernel/security/apparmor/**` (no tampering with the policy itself).
@@ -2257,8 +2258,9 @@ without `CAP_MAC_ADMIN`.
 
 Workloads cannot connect to the private socket of systemd or to the system
 D-Bus socket. So they cannot stop `terrarium.service` or start a unit that
-runs outside the profile. [Unix sockets](#unix-sockets) describes the rules
-for every other unix socket.
+runs outside the profile. They also cannot connect to the socket of the Nix
+daemon, so they cannot change the Nix store through the daemon.
+[Unix sockets](#unix-sockets) describes the rules for every other unix socket.
 
 Workloads also cannot open the pseudoterminal of another session, because
 `terrarium jail` starts each workload in a mount namespace of its own.
@@ -2390,17 +2392,18 @@ The `terrarium.workload` profile limits the unix sockets that a workload
 reaches, because a root process can leave the profile through the socket of a
 host service. Through the private socket of systemd or the system D-Bus
 socket, a root process can stop `terrarium.service` or start a unit that runs
-outside the profile. The following table lists what the profile decides for
-each socket.
+outside the profile. The Nix daemon treats a root client as a trusted user.
+Trusted users can replace the content of a store path that other processes run.
+The following table lists what the profile decides for each socket.
 
-| Socket                                                                         | Workload                                                 |
-| ------------------------------------------------------------------------------ | -------------------------------------------------------- |
-| `/run/systemd/private`, `/run/systemd/notify`, `/run/dbus/system_bus_socket`   | Cannot connect or send, and the call fails with `EACCES` |
-| `/dev/log`, and `dev-log`, `socket`, and `stdout` in `/run/systemd/journal`    | Can connect and send, so the workload can write its logs |
-| `/run/uuidd/request`                                                           | Can connect and send, so libuuid can ask uuidd for UUIDs |
-| Sockets that the user of the workload owns in an eCryptfs `.Private` directory | Can connect and send                                     |
-| Every other socket path, such as `/run/systemd/journal/io.systemd.journal`     | Cannot connect or send, and the call fails with `EACCES` |
-| Abstract sockets and unnamed sockets                                           | Can connect and send only to processes under the profile |
+| Socket                                                                                                            | Workload                                                 |
+| ----------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| `/run/systemd/private`, `/run/systemd/notify`, `/run/dbus/system_bus_socket`, `/nix/var/nix/daemon-socket/socket` | Cannot connect or send, and the call fails with `EACCES` |
+| `/dev/log`, and `dev-log`, `socket`, and `stdout` in `/run/systemd/journal`                                       | Can connect and send, so the workload can write its logs |
+| `/run/uuidd/request`                                                                                              | Can connect and send, so libuuid can ask uuidd for UUIDs |
+| Sockets that the user of the workload owns in an eCryptfs `.Private` directory                                    | Can connect and send                                     |
+| Every other socket path, such as `/run/systemd/journal/io.systemd.journal`                                        | Cannot connect or send, and the call fails with `EACCES` |
+| Abstract sockets and unnamed sockets                                                                              | Can connect and send only to processes under the profile |
 
 AppArmor checks a connect or a send to a socket path against the file rules of
 the profile, and each needs `w` on the path. The rules of the profile itself do
@@ -2412,9 +2415,12 @@ the workload owns in the `.Private` directories that eCryptfs uses under
 that grants `w` on its path.
 
 No other rule grants `w` on a socket path. So the workload cannot reach the
-socket of another host service, such as nscd, the Nix daemon, or containerd.
-Without nscd, glibc looks up each user, group, and host name inside the process
-of the workload.
+socket of another host service, such as nscd or containerd. Without nscd, glibc
+looks up each user, group, and host name inside the process of the workload.
+
+The profile also holds a deny rule on each socket path in the first row of the
+table. Deny rules win over allow rules. So those sockets stay closed when you
+add a rule that grants `w` on a directory that holds one of them.
 
 An abstract or unnamed socket does not have a path, so the `unix` rules of the
 profile decide it. The workload can create a socket pair, and it can listen on
@@ -2440,10 +2446,10 @@ requirements behaves as follows:
   `apparmor_parser` does not load the profile. `terrarium jail` then refuses
   to start a workload.
 - **Linux before 6.17.** The kernel loads the profile but does not check unix
-  sockets, so the profile does not keep a root workload from the sockets of
-  systemd and D-Bus. `terrarium jail` refuses to start a workload on that
-  kernel. Its error names `network_v9/af_unix`, which is the AppArmor feature
-  that the kernel does not have.
+  sockets. So the profile does not keep a root workload from the sockets of
+  systemd, D-Bus, and the Nix daemon. `terrarium jail` refuses to start a
+  workload on that kernel. Its error names `network_v9/af_unix`, which is the
+  AppArmor feature that the kernel does not have.
 
 #### Link-layer sockets
 
