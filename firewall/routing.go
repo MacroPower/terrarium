@@ -27,7 +27,10 @@ import (
 // and the route of IPv6 only when ipv6Disabled is false. The kernel
 // rejects an IPv6 route through a loopback interface on which IPv6 is
 // disabled. A host with IPv6 disabled does not send IPv6 packets, so
-// it does not need that route.
+// it does not need that route. A host can also disable IPv6 on the
+// loopback interface only, with the sysctl
+// net.ipv6.conf.lo.disable_ipv6. Set that sysctl to 0 before a call
+// with ipv6Disabled false, because the function does not write it.
 func SetupPolicyRouting(ctx context.Context, sys *sysctl.Sysctl, ipv6Disabled bool) error {
 	lo, err := netlink.LinkByName("lo")
 	if err != nil {

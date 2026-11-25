@@ -3042,6 +3042,15 @@ disabled. So when the flag is set, policy routing setup installs only the rule
 and the route of `AF_INET`. Envoy binds `[::1]` with `IP_FREEBIND`, so its
 listeners start on a host whose loopback interface does not hold that address.
 
+A host can disable IPv6 on the loopback interface only, with
+`net.ipv6.conf.lo.disable_ipv6`. The loopback interface of such a host does not
+hold `[::1]`, and the kernel rejects the IPv6 policy route, which goes through
+that interface. The policy then cannot apply to the IPv6 traffic of the other
+interfaces. So when IPv6 is available, init sets that sysctl to 0 and logs a
+warning. When init cannot write the sysctl, it stops with an error that names
+`net.ipv6.conf.lo.disable_ipv6`. Each reload of the daemon runs the same
+checks.
+
 ### Lifecycle
 
 1. Capture upstream DNS from `/etc/resolv.conf`

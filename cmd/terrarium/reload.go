@@ -510,10 +510,10 @@ func replaceInfrastructure(
 
 	// Check IPv6 state.
 	sys := sysctl.New()
-	ipv6Disabled := verifyIPv6State(ctx, sys)
 
-	if ipv6Disabled {
-		disableIPv6(ctx, sys)
+	ipv6Disabled, err := prepareIPv6(ctx, sys)
+	if err != nil {
+		return err
 	}
 
 	needsEnvoy := !cfg.IsEgressBlocked()

@@ -38,6 +38,12 @@ var (
 	// ErrIPv6Unsecured is returned when IPv6 rules failed to load but IPv6
 	// is still enabled on the host.
 	ErrIPv6Unsecured = errors.New("IPv6 rules not loaded and IPv6 still enabled")
+
+	// ErrLoopbackIPv6Disabled is returned when the sysctl
+	// net.ipv6.conf.lo.disable_ipv6 disables IPv6 on the loopback
+	// interface of a host that has IPv6 enabled, and init cannot set
+	// the sysctl to 0.
+	ErrLoopbackIPv6Disabled = errors.New("IPv6 is disabled on the loopback interface")
 )
 
 const (
@@ -409,13 +415,12 @@ func setupInfrastructure(ctx context.Context, usr *config.User, uids firewall.UI
 
 	// Check IPv6 state. With nftables inet tables, IPv6 rules are
 	// applied regardless of IPv6 stack availability (they simply
-	// never match if IPv6 is disabled). Keep defense-in-depth:
-	// disable IPv6 via sysctl if it appears unsupported.
+	// never match if IPv6 is disabled).
 	sys := sysctl.New()
-	ipv6Disabled := verifyIPv6State(ctx, sys)
-	if ipv6Disabled {
-		slog.WarnContext(ctx, "IPv6 not available, disabling")
-		disableIPv6(ctx, sys)
+
+	ipv6Disabled, err := prepareIPv6(ctx, sys)
+	if err != nil {
+		return nil, err
 	}
 
 	// Set up policy routing for TPROXY when Envoy is needed.
@@ -1056,6 +1061,67 @@ func installCA(ctx context.Context, caCertPath string) error {
 		slog.WarnContext(ctx, "installing CA to bundle",
 			slog.Any("err", err),
 		)
+	}
+
+	return nil
+}
+
+// prepareIPv6 checks whether IPv6 is available, and it reports true
+// when IPv6 is disabled. See [verifyIPv6State] for the check.
+//
+// When IPv6 is disabled, prepareIPv6 also disables it by sysctl on
+// every interface, as defense in depth. When IPv6 is enabled,
+// prepareIPv6 enables it on the loopback interface too, and it returns
+// the error of [enableLoopbackIPv6].
+func prepareIPv6(ctx context.Context, sys *sysctl.Sysctl) (bool, error) {
+	if verifyIPv6State(ctx, sys) {
+		slog.WarnContext(ctx, "IPv6 not available, disabling")
+		disableIPv6(ctx, sys)
+
+		return true, nil
+	}
+
+	err := enableLoopbackIPv6(ctx, sys)
+	if err != nil {
+		return false, err
+	}
+
+	return false, nil
+}
+
+// enableLoopbackIPv6 sets the sysctl net.ipv6.conf.lo.disable_ipv6 to
+// 0 when the sysctl holds another value.
+//
+// A host can disable IPv6 on the loopback interface and keep it on
+// the other interfaces. The loopback interface of such a host does
+// not hold [::1]. The DNS proxy binds that address, and the firewall
+// redirects the IPv6 connections of the workload to it. The kernel
+// also rejects the IPv6 route of [firewall.SetupPolicyRouting], which
+// goes through the loopback interface. So the policy applies to the
+// IPv6 traffic of the other interfaces only when IPv6 is enabled on
+// the loopback interface.
+//
+// It returns [ErrLoopbackIPv6Disabled] when it cannot write the
+// sysctl.
+func enableLoopbackIPv6(ctx context.Context, sys *sysctl.Sysctl) error {
+	param := []string{"net", "ipv6", "conf", "lo", "disable_ipv6"}
+
+	val, err := sys.Read(param...)
+	if err != nil {
+		return fmt.Errorf("checking IPv6 on the loopback interface: %w", err)
+	}
+
+	if val == "0" {
+		return nil
+	}
+
+	slog.WarnContext(ctx, "IPv6 is disabled on the loopback interface only, enabling it there",
+		slog.String("sysctl", strings.Join(param, ".")),
+	)
+
+	err = sys.Disable(param...)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrLoopbackIPv6Disabled, err)
 	}
 
 	return nil
