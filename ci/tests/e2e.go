@@ -1330,7 +1330,7 @@ egress:
 			statsListCSVHeader(
 				"event-attribution: stats list CSV missing header"),
 			// `stats top --format csv` begins with the
-			// `<groupBy>,count` header (separate CSV code path
+			// `<groupBy>,count,instance` header (separate CSV code path
 			// from list).
 			statsTopCSVHeader(
 				"event-attribution: stats top CSV missing header"),

@@ -1200,17 +1200,20 @@ terrarium stats top --by sni                             # group by TLS SNI
 terrarium stats top --by path                            # group by HTTP path (query string stripped)
 terrarium stats list                                     # raw events; --cursor for pagination
 terrarium stats list --source firewall --since 1h        # firewall-source events only
+terrarium stats instances                                # runs of the database, with the ID that --instance takes
 ```
 
-Every `terrarium stats` command takes `--since`, `--until`,
-`--source dns|envoy|firewall`, `--instance ID`, `--format table|json|csv`, and
-`--db PATH`. `terrarium stats top` and `terrarium stats list` also take
-`--limit`. The summary prints one row for each pair of a source and a decision,
-so it does not take `--limit`. The CLI opens the DB read-only, so it has no
-daemon dependency.
+Every `terrarium stats` command takes `--format table|json|csv` and
+`--db PATH`. The summary, `terrarium stats top`, and `terrarium stats list`
+read events, so they also take `--since`, `--until`,
+`--source dns|envoy|firewall`, and `--instance ID`. `terrarium stats top`,
+`terrarium stats list`, and `terrarium stats instances` also take `--limit`.
+The summary prints one row for each pair of a source and a decision, so it
+does not take `--limit`. The CLI opens the DB read-only, so it has no daemon
+dependency.
 
-Without `--instance`, each command reads the events of the default run, which
-is the first run of this order:
+Without `--instance`, each command that reads events reads the events of the
+default run, which is the first run of this order:
 
 1. Runs that are still running come before runs that stopped.
 2. `terrarium daemon` and `terrarium init` runs come before `terrarium proxy`
@@ -1231,12 +1234,30 @@ stop without a clean exit, and the run then does not record an end. Such a
 run stays a running run for two minutes after its latest heartbeat.
 
 `terrarium status` reports the heartbeat of the first `terrarium daemon` or
-`terrarium init` run of the same order. That run is the default run, except
-when the default run is a proxy.
+`terrarium init` run of the same order, and it prints the ID of that run as
+`instance`. That run is the default run, except when the default run is a
+proxy.
 
 To read another run, pass its ID with `--instance`. For example, pass the ID
 of a proxy that writes to the database of a daemon, or the ID of the earlier
 of two proxies that are both still running.
+
+`terrarium stats instances` prints the ID of each run of the database, with
+the latest start first. `--limit` bounds the number of runs. Each run holds
+these fields:
+
+| Field         | Value                                                                                                 |
+| ------------- | ----------------------------------------------------------------------------------------------------- |
+| `id`          | The ID of the run, which `--instance` takes.                                                          |
+| `mode`        | The command of the run: `init`, `daemon`, or `proxy`.                                                 |
+| `name`        | The name of the run. A proxy records a name that holds its listen address, such as `127.0.0.1-8080`.  |
+| `started_at`  | The start of the run.                                                                                 |
+| `ended_at`    | The end of the run. It is empty for a run that is still running or that stopped without a clean exit. |
+| `default`     | `true` for the default run, and `false` for every other run.                                          |
+| `config_path` | The path of the config file of the run.                                                               |
+
+Each row of the summary, of `terrarium stats top`, and of
+`terrarium stats list` names the run of its events in the `instance` field.
 
 Each event of `terrarium stats list` holds these fields that say where the
 flow went and which rule decided it:

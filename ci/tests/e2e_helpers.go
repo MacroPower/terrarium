@@ -764,7 +764,7 @@ func statsSummaryNonZero(msg string) func(ctx context.Context, variant string, c
 // emits the canonical header row before any data rows. The header
 // must be the lowercase column names from [runStatsList].
 func statsListCSVHeader(msg string) func(ctx context.Context, variant string, ctr *dagger.Container) error {
-	want := "time,source,decision,domain,dst_ip,port,protocol,method,path,status,flags,reason,rule_index"
+	want := "time,source,decision,domain,dst_ip,port,protocol,method,path,status,flags,reason,rule_index,instance"
 
 	return func(ctx context.Context, _ string, ctr *dagger.Container) error {
 		out, err := runTerrarium(ctx, ctr,
@@ -784,10 +784,10 @@ func statsListCSVHeader(msg string) func(ctx context.Context, variant string, ct
 }
 
 // statsTopCSVHeader asserts that `terrarium stats top --format csv`
-// emits the `<groupBy>,count` header. The CSV path is separate from
-// the JSON path in [runStatsTop]; this exercises it.
+// emits the `<groupBy>,count,instance` header. The CSV path is
+// separate from the JSON path in [runStatsTop]; this exercises it.
 func statsTopCSVHeader(msg string) func(ctx context.Context, variant string, ctr *dagger.Container) error {
-	want := "domain,count"
+	want := "domain,count,instance"
 
 	return func(ctx context.Context, _ string, ctr *dagger.Container) error {
 		out, err := runTerrarium(ctx, ctr,

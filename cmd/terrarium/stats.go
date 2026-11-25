@@ -30,6 +30,10 @@ const (
 	formatCSV   outputFormat = "csv"
 )
 
+// instanceHeader is the header of the column that names an instance
+// in the output of the commands that read events.
+const instanceHeader = "instance"
+
 // parseFormat validates s as an [outputFormat]. Empty input maps to
 // the table default.
 func parseFormat(s string) (outputFormat, error) {
@@ -63,7 +67,8 @@ func parseSource(s string) (eventstore.Source, error) {
 }
 
 // statsFlags holds the flags of the `terrarium stats` commands.
-// [statsFlags.register] attaches the flags that every command takes,
+// [statsFlags.register] attaches the flags that every command takes.
+// [statsFlags.registerEvents] attaches the flags that select events,
 // and [statsFlags.registerLimit] attaches --limit.
 type statsFlags struct {
 	since    string
@@ -78,6 +83,16 @@ type statsFlags struct {
 // register attaches to cmd the flags that every `terrarium stats`
 // command takes.
 func (f *statsFlags) register(cmd *cobra.Command) {
+	cmd.Flags().StringVar(&f.format, "format", "table",
+		"output format: table, json, csv")
+	cmd.Flags().StringVar(&f.dbPath, "db", "",
+		"path to stats db (default: $XDG_DATA_HOME/terrarium/stats.db)")
+}
+
+// registerEvents attaches to cmd the flags that select the events of
+// a command. Only the commands that read events take them, so
+// `terrarium stats instances` does not.
+func (f *statsFlags) registerEvents(cmd *cobra.Command) {
 	cmd.Flags().StringVar(&f.since, "since", "24h",
 		"start of the time window (Go duration ago, e.g. 1h, 24h, or RFC3339)")
 	cmd.Flags().StringVar(&f.until, "until", "",
@@ -85,18 +100,16 @@ func (f *statsFlags) register(cmd *cobra.Command) {
 	cmd.Flags().StringVar(&f.source, "source", "",
 		"filter by event source (dns, envoy, firewall)")
 	cmd.Flags().StringVar(&f.instance, "instance", "",
-		"filter by instance id (defaults to a run that is still running, or to the latest run "+
-			"when each run stopped, with daemon and init runs before proxy runs)")
-	cmd.Flags().StringVar(&f.format, "format", "table",
-		"output format: table, json, csv")
-	cmd.Flags().StringVar(&f.dbPath, "db", "",
-		"path to stats db (default: $XDG_DATA_HOME/terrarium/stats.db)")
+		"filter by instance id, which `terrarium stats instances` lists (defaults to a run that "+
+			"is still running, or to the latest run when each run stopped, with daemon and init "+
+			"runs before proxy runs)")
 }
 
 // registerLimit attaches the --limit flag to cmd. Only the commands
 // that print a bounded number of rows take the flag. The summary
 // prints one row for each pair of a source and a decision, so it does
-// not take it.
+// not take it. The commands do not print a row for a limit of zero,
+// and they print every row for a negative limit.
 func (f *statsFlags) registerLimit(cmd *cobra.Command) {
 	cmd.Flags().IntVar(&f.limit, "limit", 20, "maximum rows returned")
 }
@@ -228,8 +241,9 @@ func openStatsReader(ctx context.Context, path string) (*eventstore.Reader, erro
 // [eventstore.Reader.DefaultInstanceID]. That instance is a run that
 // is still running when the store holds one, and the latest run when
 // each run stopped. In both cases, an init or daemon run comes before
-// a proxy run. The MCP tools read the same instance by default. The
-// status report reads the heartbeat of the instance of
+// a proxy run. The MCP tools read the same instance by default, and
+// `terrarium stats instances` marks it. The status report reads the
+// heartbeat of the instance of
 // [eventstore.Reader.DefaultFirewallInstanceID], which is the same
 // instance unless the default is a proxy run.
 func resolveInstance(ctx context.Context, r *eventstore.Reader, explicit string) (string, error) {
@@ -259,9 +273,11 @@ func statsCmd(usr *config.User) *cobra.Command {
 	}
 
 	f.register(cmd)
+	f.registerEvents(cmd)
 
 	cmd.AddCommand(statsTopCmd(usr))
 	cmd.AddCommand(statsListCmd(usr))
+	cmd.AddCommand(statsInstancesCmd(usr))
 
 	return cmd
 }
@@ -295,6 +311,7 @@ func statsTopCmd(usr *config.User) *cobra.Command {
 	}
 
 	f.register(cmd)
+	f.registerEvents(cmd)
 	f.registerLimit(cmd)
 	cmd.Flags().BoolVar(&denied, "denied", false, "show top denied domains (default)")
 	cmd.Flags().BoolVar(&allowed, "allowed", false, "show top allowed domains")
@@ -321,6 +338,7 @@ func statsListCmd(usr *config.User) *cobra.Command {
 	}
 
 	f.register(cmd)
+	f.registerEvents(cmd)
 	f.registerLimit(cmd)
 	cmd.Flags().StringVar(&cursor, "cursor", "",
 		"opaque pagination cursor returned by a previous run")
@@ -328,10 +346,57 @@ func statsListCmd(usr *config.User) *cobra.Command {
 	return cmd
 }
 
+// statsInstancesCmd implements `terrarium stats instances`: the runs
+// of terrarium that the store holds.
+func statsInstancesCmd(usr *config.User) *cobra.Command {
+	var f statsFlags
+
+	cmd := &cobra.Command{
+		Use:   "instances", //nolint:goconst // the other occurrences are test inputs.
+		Short: "List the runs of terrarium, with the ID that --instance takes",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runStatsInstances(cmd.Context(), cmd.OutOrStdout(), usr, &f)
+		},
+	}
+
+	f.register(cmd)
+	f.registerLimit(cmd)
+
+	return cmd
+}
+
+// instanceRow is one run in `terrarium stats instances` output.
+type instanceRow struct {
+	// ID is the value that --instance takes to read the run.
+	ID string `json:"id"`
+	// Mode is the terrarium command of the run: init, daemon, or
+	// proxy.
+	Mode string `json:"mode"`
+	// Name is the name of the run. It is empty for a run that did
+	// not record a name. See [eventstore.Instance.Name].
+	Name string `json:"name"`
+	// StartedAt is the start of the run.
+	StartedAt string `json:"started_at"`
+	// EndedAt is the end of the run. It is empty for a run that did
+	// not record an end. Such a run is still running, or its process
+	// stopped without a clean exit.
+	EndedAt string `json:"ended_at"`
+	// ConfigPath is the path of the config file of the run. It is
+	// empty for a run that did not record a path.
+	ConfigPath string `json:"config_path"`
+	// Default marks the run that the other commands read without
+	// --instance. See [resolveInstance].
+	Default bool `json:"default"`
+}
+
 // topRow is one bucket of `terrarium stats top` output.
 type topRow struct {
 	Bucket string `json:"bucket"`
-	Count  int64  `json:"count"`
+	// Instance is the ID of the instance whose events the command
+	// counted.
+	Instance string `json:"instance"`
+	Count    int64  `json:"count"`
 }
 
 // listRow is one event in `terrarium stats list` output.
@@ -352,13 +417,89 @@ type listRow struct {
 	// the `egress` list of the policy that was in force at the time
 	// of the event. It is nil, and null in JSON, for an event
 	// without a rule index. See [eventstore.Event.RuleIndex].
-	RuleIndex  *int   `json:"rule_index"`
+	RuleIndex *int `json:"rule_index"`
+	// Instance is the ID of the instance that recorded the event.
+	Instance   string `json:"instance"`
 	NextCursor string `json:"next_cursor,omitempty"`
 	Port       int    `json:"port"`
 	HTTPStatus int    `json:"http_status"`
 }
 
-// runStatsTop prints the buckets behind `terrarium stats top`.
+// runStatsInstances prints the runs of terrarium that the store
+// holds, latest start first. It is the handler of `terrarium stats
+// instances`. Each row holds the ID that --instance takes, and the
+// `default` of a row is true for the run that the other commands
+// read without --instance. The start and the end of a row are RFC
+// 3339 times, and the end is empty for a run that did not record an
+// end.
+//
+// The --limit flag bounds the rows. The default run is therefore not
+// among them when at least as many runs as the limit started after
+// it.
+func runStatsInstances(
+	ctx context.Context, out io.Writer, usr *config.User, f *statsFlags,
+) error {
+	format, err := parseFormat(f.format)
+	if err != nil {
+		return err
+	}
+
+	dbPath := dbPathOrDefault(ctx, usr, f.dbPath)
+
+	r, err := openStatsReader(ctx, dbPath)
+	if err != nil {
+		return err
+	}
+
+	defer r.Close() //nolint:errcheck // read-only.
+
+	instances, err := r.Instances(ctx)
+	if err != nil {
+		return err
+	}
+
+	def, _, err := r.DefaultInstanceID(ctx)
+	if err != nil {
+		return err
+	}
+
+	if f.limit >= 0 && f.limit < len(instances) {
+		instances = instances[:f.limit]
+	}
+
+	results := make([]instanceRow, 0, len(instances))
+	csvRows := make([][]string, 0, len(instances))
+
+	for _, in := range instances {
+		row := instanceRow{
+			ID:         in.ID,
+			Mode:       string(in.Mode),
+			Name:       in.Name,
+			StartedAt:  in.StartedAt.UTC().Format(time.RFC3339),
+			ConfigPath: in.ConfigPath,
+			Default:    in.ID == def,
+		}
+
+		if !in.EndedAt.IsZero() {
+			row.EndedAt = in.EndedAt.UTC().Format(time.RFC3339)
+		}
+
+		results = append(results, row)
+		csvRows = append(csvRows, []string{
+			row.ID, row.Mode, row.Name, row.StartedAt, row.EndedAt,
+			strconv.FormatBool(row.Default), row.ConfigPath,
+		})
+	}
+
+	headers := []string{
+		"id", "mode", "name", "started_at", "ended_at", "default", "config_path",
+	}
+
+	return renderRows(out, format, results, headers, csvRows)
+}
+
+// runStatsTop prints the buckets behind `terrarium stats top`. Each
+// row names the instance whose events the command counted.
 func runStatsTop(
 	ctx context.Context, out io.Writer, usr *config.User,
 	f *statsFlags, decision eventstore.Decision, groupBy string,
@@ -408,11 +549,11 @@ func runStatsTop(
 	)
 
 	for _, b := range buckets {
-		results = append(results, topRow{Bucket: b.Bucket, Count: b.Count})
-		csvRows = append(csvRows, []string{b.Bucket, strconv.FormatInt(b.Count, 10)})
+		results = append(results, topRow{Bucket: b.Bucket, Count: b.Count, Instance: instance})
+		csvRows = append(csvRows, []string{b.Bucket, strconv.FormatInt(b.Count, 10), instance})
 	}
 
-	return renderRows(out, rf.format, results, []string{groupBy, "count"}, csvRows)
+	return renderRows(out, rf.format, results, []string{groupBy, "count", instanceHeader}, csvRows)
 }
 
 // parseGroupBy validates the --by flag as an [eventstore.TopBy].
@@ -438,7 +579,8 @@ func parseGroupBy(by string) (eventstore.TopBy, error) {
 // Each row holds the destination address and the rule index of its
 // event. Both are empty in the CSV and in the table for an event
 // without them. In JSON, `dst_ip` is then the empty string and
-// `rule_index` is null.
+// `rule_index` is null. Each row also names the instance that
+// recorded its event.
 func runStatsList(
 	ctx context.Context, out io.Writer, usr *config.User,
 	f *statsFlags, cursor string,
@@ -494,6 +636,7 @@ func runStatsList(
 			HTTPPath:   e.HTTPPath,
 			Flags:      e.Flags,
 			Reason:     string(e.Reason),
+			Instance:   e.InstanceID,
 			Port:       e.Port,
 			HTTPStatus: e.HTTPStatus,
 		}
@@ -517,7 +660,7 @@ func runStatsList(
 			strconv.Itoa(row.Port), row.Protocol,
 			row.HTTPMethod, row.HTTPPath,
 			strconv.Itoa(row.HTTPStatus),
-			row.Flags, row.Reason, ruleIndex,
+			row.Flags, row.Reason, ruleIndex, row.Instance,
 		})
 	}
 
@@ -528,7 +671,7 @@ func runStatsList(
 	headers := []string{
 		"time", "source", "decision", "domain", "dst_ip", "port",
 		"protocol", "method", "path", "status", "flags", "reason",
-		"rule_index",
+		"rule_index", instanceHeader,
 	}
 
 	return renderRows(out, rf.format, results, headers, csvRows)
@@ -538,7 +681,8 @@ func runStatsList(
 // source and a decision. It is the handler of `terrarium stats`
 // without a subcommand. The --since and --until flags bound the
 // events that it counts, and the window covers the last 24 hours by
-// default. The --source flag limits the rows to one source.
+// default. The --source flag limits the rows to one source. Each row
+// names the instance whose events the command counted.
 func runStatsSummary(
 	ctx context.Context, out io.Writer, usr *config.User, f *statsFlags,
 ) error {
@@ -564,6 +708,7 @@ func runStatsSummary(
 	type summary struct {
 		Source   string `json:"source"`
 		Decision string `json:"decision"`
+		Instance string `json:"instance"`
 		Count    int64  `json:"count"`
 	}
 
@@ -586,14 +731,19 @@ func runStatsSummary(
 		s := summary{
 			Source:   string(c.Source),
 			Decision: string(c.Decision),
+			Instance: instance,
 			Count:    c.Count,
 		}
 
 		entries = append(entries, s)
-		csvRows = append(csvRows, []string{s.Source, s.Decision, strconv.FormatInt(s.Count, 10)})
+		csvRows = append(csvRows, []string{
+			s.Source, s.Decision, strconv.FormatInt(s.Count, 10), s.Instance,
+		})
 	}
 
-	return renderRows(out, rf.format, entries, []string{"source", "decision", "count"}, csvRows)
+	headers := []string{"source", "decision", "count", instanceHeader}
+
+	return renderRows(out, rf.format, entries, headers, csvRows)
 }
 
 // renderRows dispatches structured/csvRows to the format-specific

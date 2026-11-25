@@ -82,6 +82,9 @@ func TestCommandUserFlags(t *testing.T) {
 		"terrarium stats list": {
 			want: []string{"config"},
 		},
+		"terrarium stats instances": {
+			want: []string{"config"},
+		},
 		"terrarium mcp": {
 			want: []string{"config"},
 		},
@@ -171,6 +174,7 @@ func TestCommandRejectsUnreadFlags(t *testing.T) {
 		"stats --ready-file=/ready --help":         {err: "unknown flag: --ready-file"},
 		"stats top --envoy-uid=1001 --help":        {err: "unknown flag: --envoy-uid"},
 		"stats list --envoy-log=/envoy.log --help": {err: "unknown flag: --envoy-log"},
+		"stats instances --uid=1000 --help":        {err: "unknown flag: --uid"},
 		"envoy --ca-dir=/ca --help":                {err: "unknown flag: --ca-dir"},
 		"envoy install --ca-dir=/ca --help":        {err: "unknown flag: --ca-dir"},
 		"envoy install --uid=1000 --help":          {err: "unknown flag: --uid"},

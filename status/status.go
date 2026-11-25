@@ -260,6 +260,12 @@ type StatsSection struct {
 	// XDG defaults. Empty when stats is disabled.
 	DBPath string
 
+	// Instance is the ID of the init or daemon instance of the
+	// section, which `terrarium stats` takes as --instance. See
+	// [StatsSection] for that instance. Empty when the store does
+	// not hold an init or daemon instance.
+	Instance string
+
 	// Events24h is the total event count in the last 24 hours.
 	Events24h int64
 

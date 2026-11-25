@@ -90,6 +90,13 @@ func TestCollectStatsHeartbeatAbsent(t *testing.T) {
 	require.NoError(t, got.Err)
 	assert.True(t, got.Enabled)
 	assert.True(t, got.HeartbeatRecordedAt.IsZero())
+
+	// The section names its instance without a heartbeat as well.
+	assert.Equal(t, store.InstanceID(), got.Instance)
+
+	out := renderReportInternal(t, Report{Stats: got})
+	assert.Regexp(t, `(?m)^  instance: +`+store.InstanceID()+`$`, out)
+	assert.Contains(t, out, "(none yet)")
 }
 
 func TestCollectStatsHeartbeatInstance(t *testing.T) {
@@ -161,11 +168,19 @@ func TestCollectStatsHeartbeatInstance(t *testing.T) {
 
 			path := filepath.Join(t.TempDir(), "stats.db")
 
+			// wantID is the ID of the run whose heartbeat the
+			// section holds.
+			var wantID string
+
 			for _, r := range tc.runs {
 				store, err := eventstore.Open(t.Context(), path,
 					eventstore.WithBatchInterval(20*time.Millisecond),
 					eventstore.WithMode(r.mode))
 				require.NoError(t, err)
+
+				if r.drops == tc.want {
+					wantID = store.InstanceID()
+				}
 
 				require.NoError(t, store.RecordHeartbeat(t.Context(), eventstore.Heartbeat{
 					RecordedAt:          time.Now(),
@@ -178,10 +193,13 @@ func TestCollectStatsHeartbeatInstance(t *testing.T) {
 			got := collectStats(t.Context(), statsCfg(path))
 			require.NoError(t, got.Err)
 			assert.Equal(t, tc.want, got.EventStoreDropCount)
+			assert.Equal(t, wantID, got.Instance)
 
 			out := renderReportInternal(t, Report{Stats: got})
 
 			if tc.want == 0 {
+				assert.Empty(t, got.Instance)
+				assert.Regexp(t, `(?m)^  instance: +\(none\)$`, out)
 				assert.True(t, got.HeartbeatRecordedAt.IsZero())
 				assert.Contains(t, out, "(none yet)")
 
@@ -192,6 +210,8 @@ func TestCollectStatsHeartbeatInstance(t *testing.T) {
 				return
 			}
 
+			require.NotEmpty(t, wantID)
+			assert.Regexp(t, `(?m)^  instance: +`+wantID+`$`, out)
 			assert.False(t, got.HeartbeatRecordedAt.IsZero())
 			assert.NotContains(t, out, "(none yet)")
 

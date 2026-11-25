@@ -15,7 +15,8 @@ import (
 // renderer can still produce useful output.
 //
 // The heartbeat of the summary is the heartbeat of the instance of
-// [eventstore.Reader.DefaultFirewallInstanceID]. That instance is an
+// [eventstore.Reader.DefaultFirewallInstanceID], and
+// [StatsSection.Instance] holds the ID of that instance. It is an
 // init or daemon run that is still running, or the latest init or
 // daemon run when each of them stopped. A `terrarium proxy` run can
 // write to the same store, and its heartbeat does not describe the
@@ -64,6 +65,8 @@ func collectStats(ctx context.Context, cfg *config.Config) StatsSection {
 		s.Err = fmt.Errorf("resolving instance: %w", err)
 		return s
 	}
+
+	s.Instance = instanceID
 
 	h, err := r.Health(ctx, instanceID)
 	if err != nil {

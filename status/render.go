@@ -324,11 +324,21 @@ func renderStats(w io.Writer, s StatsSection) error {
 	return renderFirewallEvents1h(w, s)
 }
 
-// writeHeartbeatLines emits the eventstore drops / last-write /
-// heartbeat lines into tw. When the heartbeat row is absent only
-// the "(none yet)" placeholder line is emitted; the caller suppresses
-// the NFLOG / DNS CACHE / FIREWALL EVENTS sub-sections in that case.
+// writeHeartbeatLines emits into tw the instance line, the
+// eventstore drops line, the eventstore last write line, and the
+// heartbeat line. The instance line holds the ID of the instance
+// whose heartbeat the other lines report, or "(none)" when the
+// section does not hold such an instance. When the section does not
+// hold a heartbeat, the function emits only the instance line and
+// the "(none yet)" placeholder line. The caller then suppresses the
+// NFLOG, DNS CACHE, and FIREWALL EVENTS sub-sections.
 func writeHeartbeatLines(ew *errWriter, s StatsSection) {
+	if s.Instance == "" {
+		ew.println("  instance:\t(none)")
+	} else {
+		ew.printf("  instance:\t%s\n", s.Instance)
+	}
+
 	if s.HeartbeatRecordedAt.IsZero() {
 		ew.println("  heartbeat:\t(none yet)")
 
