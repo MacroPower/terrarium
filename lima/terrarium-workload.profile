@@ -4,6 +4,8 @@
 # Linux 6.17 and later enforce. AppArmor 5.0 and later ship the ABI.
 # apparmor_parser does not load this profile without the ABI file, and
 # `terrarium jail` does not start a workload without the profile.
+# `terrarium jail` also does not start a workload on a kernel that does
+# not mediate unix sockets.
 abi <abi/5.0>,
 
 include <tunables/global>
@@ -130,6 +132,7 @@ profile terrarium.workload flags=(attach_disconnected,mediate_deleted) {
   # sockets keep the connect failing with EACCES when another rule
   # grants `w` on the path. On a kernel before Linux 6.17, AppArmor does
   # not check the connect, and a root workload reaches both services.
+  # So `terrarium jail` exits with an error on such a kernel.
   deny /etc/systemd/system/** wl,
   deny /run/systemd/system/** wl,
   deny /run/systemd/private rw,

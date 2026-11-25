@@ -53,6 +53,39 @@ func checkUnconfined(cfg *config) error {
 	return nil
 }
 
+// unixFeature is the path of the kernel feature that mediates unix
+// sockets, relative to the features directory of the AppArmor
+// securityfs tree. Linux 6.17 and later have the feature.
+const unixFeature = "network_v9/af_unix"
+
+// checkUnixMediation returns [ErrUnixNotMediated] when the kernel does
+// not check unix sockets against a profile. The kernel checks them
+// when the file of [unixFeature] reads "yes".
+//
+// The deny rules of the workload profile on the systemd and D-Bus
+// sockets depend on that check. Without it, the kernel loads the
+// profile and lets a root workload connect to both sockets.
+func checkUnixMediation(cfg *config) error {
+	path := filepath.Join(cfg.apparmorRoot, "features", filepath.FromSlash(unixFeature))
+
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: apparmor feature %s not present (Linux 6.17 and later have it)",
+			ErrUnixNotMediated, unixFeature)
+	}
+
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", path, err)
+	}
+
+	value := strings.TrimSpace(string(data))
+	if value != "yes" {
+		return fmt.Errorf("%w: apparmor feature %s reads %q", ErrUnixNotMediated, unixFeature, value)
+	}
+
+	return nil
+}
+
 // currentProfile returns the AppArmor label of the calling thread,
 // stripped of the mode suffix.
 //

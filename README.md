@@ -2283,8 +2283,10 @@ requirements behaves as follows:
   `apparmor_parser` does not load the profile. `terrarium jail` then refuses
   to start a workload.
 - **Linux before 6.17.** The kernel loads the profile but does not check unix
-  sockets. Root workloads can then connect to every socket of the table, such
-  as the sockets of systemd and D-Bus.
+  sockets, so the profile does not keep a root workload from the sockets of
+  systemd and D-Bus. `terrarium jail` refuses to start a workload on that
+  kernel. Its error names `network_v9/af_unix`, which is the AppArmor feature
+  that the kernel does not have.
 
 #### Link-layer sockets
 

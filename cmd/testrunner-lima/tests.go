@@ -245,10 +245,17 @@ func initSubcommandRegistered(desc string) assertion {
 const profilePath = "/etc/terrarium/terrarium-workload.profile"
 
 // profileCheckUnit is the systemd unit of configuration.nix that fails
-// when the kernel does not enforce the terrarium.workload profile. The
-// unit is a oneshot service, so `systemctl start` waits for the check
-// and exits with a non-zero status when the check fails.
+// when the kernel does not enforce the terrarium.workload profile. It
+// also fails when the kernel does not mediate unix sockets. The unit
+// is a oneshot service, so `systemctl start` waits for the check and
+// exits with a non-zero status when the check fails.
 const profileCheckUnit = "terrarium-profile-check.service"
+
+// unmediatedDropInDir is the directory of a runtime drop-in for
+// [profileCheckUnit]. The vm-jail-fail-closed-unmediated-unix case
+// writes a drop-in there that hides the kernel feature of unix
+// mediation from the check.
+const unmediatedDropInDir = "/run/systemd/system/" + profileCheckUnit + ".d"
 
 // jailProbeRecord is the file in the VM that lists the paths for
 // [removeJailProbeTargets] to remove. It lists each path that
@@ -2601,6 +2608,112 @@ wait "$child"`
 			if err == nil {
 				t.Errorf("jail-missing-profile: expected %s to fail without the profile, got success: %s",
 					profileCheckUnit, out)
+			}
+		},
+	},
+	{
+		// A kernel before Linux 6.17 does not have the AppArmor feature
+		// network_v9/af_unix, and it does not check the connect of a
+		// workload to a unix socket. The shell of this case runs in a
+		// mount namespace of its own and mounts an empty tmpfs on the
+		// directory of the feature. So `terrarium jail` finds the
+		// features that such a kernel reports, and the VM keeps its
+		// own. The drop-in of the setup hook gives the profile check
+		// the same empty directory.
+		name:   "vm-jail-fail-closed-unmediated-unix",
+		config: ``,
+		setup: func(ctx context.Context, d *driver) error {
+			_, err := d.shell(ctx, "sudo", "mkdir", "-p", unmediatedDropInDir)
+			if err != nil {
+				return fmt.Errorf("creating the drop-in directory: %w", err)
+			}
+
+			err = d.writeFile(ctx, unmediatedDropInDir+"/unmediated.conf",
+				"[Service]\nTemporaryFileSystem=/sys/kernel/security/apparmor/features/network_v9\n")
+			if err != nil {
+				return fmt.Errorf("writing the drop-in: %w", err)
+			}
+
+			_, err = d.shell(ctx, "sudo", "systemctl", "daemon-reload")
+			if err != nil {
+				return fmt.Errorf("reloading systemd: %w", err)
+			}
+
+			return nil
+		},
+		teardown: func(ctx context.Context, d *driver) error {
+			_, err := d.shell(ctx, "sudo", "rm", "-rf", unmediatedDropInDir)
+			if err != nil {
+				return fmt.Errorf("removing the drop-in: %w", err)
+			}
+
+			_, err = d.shell(ctx, "sudo", "systemctl", "daemon-reload")
+			if err != nil {
+				return fmt.Errorf("reloading systemd: %w", err)
+			}
+
+			// The verify step leaves the profile check in the failed
+			// state. A start that passes proves that the check sees
+			// the features of the kernel again, and it takes the unit
+			// out of that state.
+			_, err = d.shell(ctx, "sudo", "systemctl", "start", profileCheckUnit)
+			if err != nil {
+				return fmt.Errorf("checking the restored features: %w", err)
+			}
+
+			return nil
+		},
+		verify: func(ctx context.Context, t *testing.T, d *driver) {
+			t.Helper()
+
+			out, err := d.shell(ctx, "sudo", "unshare", "-m", "sh", "-c",
+				"mount -t tmpfs tmpfs /sys/kernel/security/apparmor/features/network_v9 && "+
+					"exec terrarium jail -- true")
+
+			switch {
+			case err == nil:
+				t.Errorf("jail-unmediated-unix: expected nonzero exit, got success: %s", out)
+			case !strings.Contains(out, "terrarium jail: kernel does not mediate unix sockets"):
+				t.Errorf(
+					"jail-unmediated-unix: expected 'kernel does not mediate unix sockets' in stderr, got:\n%s",
+					out,
+				)
+			}
+
+			out, err = d.shell(ctx, "sudo", "systemctl", "start", profileCheckUnit)
+			if err == nil {
+				t.Errorf("jail-unmediated-unix: expected %s to fail without the feature, got success: %s",
+					profileCheckUnit, out)
+			}
+
+			// The unit can fail for another reason, such as a missing
+			// profile. The journal of the failed run names the reason.
+			id, err := d.shell(ctx, "systemctl", "show", "--property=InvocationID", "--value",
+				profileCheckUnit)
+			if err != nil || id == "" {
+				t.Errorf("jail-unmediated-unix: reading the invocation of %s: %v: %s",
+					profileCheckUnit, err, id)
+			} else {
+				// The journal daemon reads the output of the unit from a
+				// stream, so the sync makes it write the lines that the
+				// unit wrote before it exited.
+				out, err = d.shell(ctx, "sudo", "journalctl", "--sync")
+				if err != nil {
+					t.Errorf("jail-unmediated-unix: syncing the journal: %v: %s", err, out)
+				}
+
+				out, err = d.shell(ctx, "sudo", "journalctl", "_SYSTEMD_INVOCATION_ID="+id,
+					"--no-pager", "--output=cat")
+
+				switch {
+				case err != nil:
+					t.Errorf("jail-unmediated-unix: reading the journal of %s: %v: %s",
+						profileCheckUnit, err, out)
+
+				case !strings.Contains(out, "the kernel does not mediate unix sockets"):
+					t.Errorf("jail-unmediated-unix: expected %s to report the unmediated kernel, got:\n%s",
+						profileCheckUnit, out)
+				}
 			}
 		},
 	},

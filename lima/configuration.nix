@@ -425,6 +425,12 @@ in
   # profile, and the unit reports the missing profile before a workload
   # needs it.
   #
+  # The unit also fails on a kernel that does not mediate unix sockets,
+  # because `terrarium jail` refuses to start a workload on that kernel
+  # too. Kernels before Linux 6.17 load the profile and do not check
+  # its deny rules on the systemd and D-Bus sockets. The kernel feature
+  # `network_v9/af_unix` reads `yes` when the kernel checks them.
+  #
   # The check is a systemd unit that starts after apparmor.service,
   # because that service loads the profiles. An activation script runs
   # too early. At boot it runs before systemd starts a unit, and during
@@ -460,6 +466,11 @@ in
         profiles=/sys/kernel/security/apparmor/profiles
         if [ ! -e "$profiles" ]; then
           echo "AppArmor is not enabled in the running kernel" >&2
+          exit 1
+        fi
+        feature=/sys/kernel/security/apparmor/features/network_v9/af_unix
+        if ! ${pkgs.gnugrep}/bin/grep -qx yes "$feature" 2>/dev/null; then
+          echo "the kernel does not mediate unix sockets (AppArmor feature network_v9/af_unix)" >&2
           exit 1
         fi
         if ! ${pkgs.gnugrep}/bin/grep -qxE '(:root://)?terrarium\.workload \(enforce\)' "$profiles"; then

@@ -47,6 +47,13 @@ type fixtureOpts struct {
 	// omitProfilesDir skips creating policy/profiles entirely (forces
 	// the flat-list fallback in [profileLoaded]).
 	omitProfilesDir bool
+	// unixFeature is the content of the kernel feature file
+	// features/network_v9/af_unix. Empty means "yes\n", which a kernel
+	// that mediates unix sockets prints.
+	unixFeature string
+	// omitUnixFeature skips creating the kernel feature file, as on a
+	// kernel before Linux 6.17.
+	omitUnixFeature bool
 	// attrWriteFn overrides the write() call on the exec attr. Nil
 	// means a default stub that records the payload and returns full
 	// length.
@@ -61,6 +68,8 @@ type fixture struct {
 	execPayload []byte
 	// procRoot is the fake /proc tree of the fixture.
 	procRoot string
+	// apparmorRoot is the fake AppArmor securityfs tree of the fixture.
+	apparmorRoot string
 	// binPath is an executable file inside the fixture's tempdir
 	// that tests can pass to exec() without relying on the host PATH.
 	binPath string
@@ -123,6 +132,10 @@ func newFixture(t *testing.T, opts fixtureOpts) *fixture {
 	if !opts.omitAppArmorRoot {
 		require.NoError(t, os.MkdirAll(apparmorRoot, 0o755))
 
+		if !opts.omitUnixFeature {
+			writeUnixFeature(t, apparmorRoot, opts.unixFeature)
+		}
+
 		if !opts.omitProfilesDir && len(opts.profileNames) > 0 {
 			profilesDir := filepath.Join(apparmorRoot, "policy", "profiles")
 			require.NoError(t, os.MkdirAll(profilesDir, 0o755))
@@ -174,10 +187,28 @@ func newFixture(t *testing.T, opts fixtureOpts) *fixture {
 	f.cfg = cfg
 	f.binPath = binPath
 	f.procRoot = procRoot
+	f.apparmorRoot = apparmorRoot
 	f.threadAttrDir = threadAttrDir
 	f.leaderAttrDir = leaderAttrDir
 
 	return f
+}
+
+// writeUnixFeature writes content to the kernel feature file
+// features/network_v9/af_unix under apparmorRoot. For an empty content,
+// it writes "yes\n".
+func writeUnixFeature(t *testing.T, apparmorRoot, content string) {
+	t.Helper()
+
+	if content == "" {
+		content = "yes\n"
+	}
+
+	featureDir := filepath.Join(apparmorRoot, "features", "network_v9")
+	require.NoError(t, os.MkdirAll(featureDir, 0o755))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(featureDir, "af_unix"),
+		[]byte(content), 0o644))
 }
 
 // onThreadOtherThanLeader runs fn on an OS thread that is not the
@@ -272,6 +303,101 @@ func TestExecPreflight(t *testing.T) {
 			assert.Equal(t, 1, f.execveCalls)
 		})
 	}
+
+	// A kernel before Linux 6.17 loads the profile and does not check
+	// a connect to a unix socket. The kernel feature file is then
+	// absent. The other cases hold what a kernel can print in the file
+	// when it does not mediate unix sockets.
+	unmediated := map[string]struct {
+		opts fixtureOpts
+		want string
+	}{
+		"feature-absent": {
+			opts: fixtureOpts{omitUnixFeature: true},
+			want: "kernel does not mediate unix sockets: " +
+				"apparmor feature network_v9/af_unix not present (Linux 6.17 and later have it)",
+		},
+		"feature-off": {
+			opts: fixtureOpts{unixFeature: "no\n"},
+			want: `kernel does not mediate unix sockets: apparmor feature network_v9/af_unix reads "no"`,
+		},
+		"feature-empty": {
+			opts: fixtureOpts{unixFeature: "\n"},
+			want: `kernel does not mediate unix sockets: apparmor feature network_v9/af_unix reads ""`,
+		},
+	}
+
+	for name, tc := range unmediated {
+		t.Run("ErrUnixNotMediated/"+name, func(t *testing.T) {
+			t.Parallel()
+
+			tc.opts.currentLabel = "unconfined\n"
+			tc.opts.profileNames = []string{"terrarium.workload"}
+
+			f := newFixture(t, tc.opts)
+
+			err := jail.InternalExec(f.cfg, jail.Options{Profile: "terrarium.workload"}, []string{f.binPath})
+
+			require.ErrorIs(t, err, jail.ErrUnixNotMediated)
+			require.EqualError(t, err, tc.want)
+			assert.Empty(t, f.execPayload, "the transition must not be armed when preflight fails")
+			assert.Equal(t, 0, f.execveCalls, "execve must not run when preflight fails")
+		})
+	}
+
+	t.Run("unix-feature-unreadable", func(t *testing.T) {
+		t.Parallel()
+
+		f := newFixture(t, fixtureOpts{
+			currentLabel:    "unconfined\n",
+			profileNames:    []string{"terrarium.workload"},
+			omitUnixFeature: true,
+		})
+
+		// A directory in the place of the feature file makes the read
+		// fail with another error than ENOENT.
+		feature := filepath.Join(f.apparmorRoot, "features", "network_v9", "af_unix")
+		require.NoError(t, os.MkdirAll(feature, 0o755))
+
+		err := jail.InternalExec(f.cfg, jail.Options{Profile: "terrarium.workload"}, []string{f.binPath})
+
+		require.ErrorContains(t, err, "reading "+feature)
+		require.NotErrorIs(t, err, jail.ErrUnixNotMediated)
+		assert.Equal(t, 0, f.execveCalls, "execve must not run when preflight fails")
+	})
+
+	// The caller of a nested jail is under the profile, and the error
+	// for it must not depend on the kernel feature.
+	t.Run("ErrAlreadyConfined/before-unix-mediation", func(t *testing.T) {
+		t.Parallel()
+
+		f := newFixture(t, fixtureOpts{
+			currentLabel:    "terrarium.workload (enforce)\n",
+			profileNames:    []string{"terrarium.workload"},
+			omitUnixFeature: true,
+		})
+
+		err := jail.InternalExec(f.cfg, jail.Options{Profile: "terrarium.workload"}, []string{f.binPath})
+
+		require.ErrorIs(t, err, jail.ErrAlreadyConfined)
+	})
+
+	// A kernel before Linux 6.17 with AppArmor tools before 5.0 does
+	// not load the profile either. The kernel is the requirement that
+	// takes more work to meet, so its error comes first.
+	t.Run("ErrUnixNotMediated/before-profile-lookup", func(t *testing.T) {
+		t.Parallel()
+
+		f := newFixture(t, fixtureOpts{
+			currentLabel:    "unconfined\n",
+			omitUnixFeature: true,
+		})
+
+		err := jail.InternalExec(f.cfg, jail.Options{Profile: "terrarium.workload"}, []string{f.binPath})
+
+		require.ErrorIs(t, err, jail.ErrUnixNotMediated)
+		require.NotErrorIs(t, err, jail.ErrProfileNotLoaded)
+	})
 
 	t.Run("ErrProfileNotLoaded/profiles-dir-absent", func(t *testing.T) {
 		t.Parallel()
@@ -455,6 +581,14 @@ func TestExecPreflight(t *testing.T) {
 			},
 			empty: true,
 			err:   jail.ErrNoCommand,
+		},
+		"unix-not-mediated": {
+			opts: fixtureOpts{
+				currentLabel:    "unconfined\n",
+				profileNames:    []string{"terrarium.workload"},
+				omitUnixFeature: true,
+			},
+			err: jail.ErrUnixNotMediated,
 		},
 	}
 
@@ -696,6 +830,7 @@ func TestSentinelErrorsDistinct(t *testing.T) {
 		jail.ErrProfileNotLoaded,
 		jail.ErrNoCommand,
 		jail.ErrInheritedDirectory,
+		jail.ErrUnixNotMediated,
 		jail.ErrDevptsOutsideRoot,
 		jail.ErrSharedOutsideRoot,
 	}

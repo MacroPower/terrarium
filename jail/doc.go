@@ -23,6 +23,22 @@
 // write to the attribute files of another thread, such as the files of
 // the thread group leader in /proc/self/attr.
 //
+// # Unix sockets
+//
+// [Exec] returns [ErrUnixNotMediated] on a kernel that does not check
+// unix sockets against a profile. The workload profile denies a connect
+// to the private socket of systemd and to the system D-Bus socket.
+// Through each of those sockets, a root process can stop
+// terrarium.service or start a unit that runs outside the profile.
+// Kernels before Linux 6.17 load the profile and do not check the
+// connect, so the profile does not confine a root workload there.
+//
+// Exec reads the kernel feature network_v9/af_unix in the features
+// directory of the AppArmor securityfs tree, and it continues only when
+// the file reads "yes". The check does not read the profile of
+// [Options]. So Exec also returns the error for a profile that does not
+// hold a rule on a unix socket.
+//
 // # Terminals
 //
 // [Exec] hides the pseudoterminals of other sessions from the workload.

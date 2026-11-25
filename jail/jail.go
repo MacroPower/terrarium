@@ -25,6 +25,13 @@ var (
 	// first jail call.
 	ErrAlreadyConfined = errors.New("process is already confined")
 
+	// ErrUnixNotMediated indicates that the kernel does not check unix
+	// sockets against an AppArmor profile. Kernels before Linux 6.17
+	// do not check them. A root workload can then connect to the
+	// private socket of systemd and start a unit that runs outside
+	// the profile.
+	ErrUnixNotMediated = errors.New("kernel does not mediate unix sockets")
+
 	// ErrProfileNotLoaded indicates the requested profile was not found
 	// in the kernel's loaded policy set.
 	ErrProfileNotLoaded = errors.New("apparmor profile not loaded")
@@ -124,6 +131,11 @@ func exec(cfg *config, opts Options, argv []string) error {
 	}
 
 	err = checkUnconfined(cfg)
+	if err != nil {
+		return err
+	}
+
+	err = checkUnixMediation(cfg)
 	if err != nil {
 		return err
 	}
