@@ -452,7 +452,9 @@ type PortRule struct {
 	// entry does not allow UDP. With toCIDR or toCIDRSet, Envoy
 	// passes only the TLS connections to an address of the CIDRs
 	// whose SNI matches an entry. With toFQDNs, serverNames replaces
-	// the FQDN domains as the Envoy SNI allowlist.
+	// the FQDN domains as the Envoy SNI allowlist. The listener of
+	// [PlainHTTPPort] reads plain HTTP, so the serverNames do not
+	// allow a connection through that listener.
 	//
 	// With toFQDNs, an entry with port 0 or without ports applies
 	// its serverNames on every TCP port. On a port without a

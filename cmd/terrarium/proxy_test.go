@@ -138,6 +138,49 @@ func TestGenerateProxyEnvoyFromConfig(t *testing.T) {
 				"auto_host_rewrite",
 			},
 		},
+		// Envoy reads plain HTTP on port 80, and the serverNames of a
+		// toFQDNs rule allow only TLS. So the proxy does not forward
+		// a plain HTTP request for a listed server name.
+		"fqdn serverNames on port 80": {
+			yaml: "egress:\n" +
+				"  - toFQDNs:\n" +
+				"      - matchName: backend.example.com\n" +
+				"    toPorts:\n" +
+				"      - ports:\n" +
+				"          - port: \"80\"\n" +
+				"            protocol: TCP\n" +
+				"        serverNames:\n" +
+				"          - sni.example.com\n",
+			want: []string{
+				"name: deny",
+			},
+			wantAbsent: []string{
+				"sni.example.com",
+				"backend.example.com",
+				"name: http_internal",
+			},
+		},
+		"fqdn serverNames without ports beside port 80 rules": {
+			yaml: "egress:\n" +
+				"  - toFQDNs:\n" +
+				"      - matchName: backend.example.com\n" +
+				"    toPorts:\n" +
+				"      - serverNames:\n" +
+				"          - sni.example.com\n" +
+				"  - toFQDNs:\n" +
+				"      - matchName: plain.example.com\n" +
+				"    toPorts:\n" +
+				"      - ports:\n" +
+				"          - port: \"80\"\n",
+			want: []string{
+				"plain.example.com:80",
+				"name: http_internal",
+			},
+			wantAbsent: []string{
+				"sni.example.com",
+				"backend.example.com",
+			},
+		},
 		"open port": {
 			caBundlePath: "/etc/ssl/bundle.pem",
 			yaml: "egress:\n" +

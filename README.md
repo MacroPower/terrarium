@@ -1218,9 +1218,9 @@ TLS listener, and the NAT chain does not hold a rule for it.
 
 A `toPorts` entry of a `toFQDNs` rule with `serverNames` allows only the TLS
 connections that name one of its server names. An entry that lists a port other
-than `0` applies its `serverNames` on that port. The listener of the port, on
-ProxyPortBase (15000) + port, forwards each connection that passes to the
-server that the server name resolves to. A port of the entry without a
+than `0` or `80` applies its `serverNames` on that port. The listener of the
+port, on ProxyPortBase (15000) + port, forwards each connection that passes to
+the server that the server name resolves to. A port of the entry without a
 `protocol` stands for TCP, so the entry does not allow UDP to the port. See
 [ServerNames constraints](docs/cnp-compatibility.md#servernames-constraints).
 
@@ -1246,11 +1246,14 @@ address of a domain of its rule, on a port without a listener of its own:
 | UDP, ICMP, or another protocol                         | The firewall drops it, unless another rule allows |
 | Forwarded IPv6 TCP of a container in daemon mode       | The firewall drops it, unless another rule allows |
 
-Another rule can name port 80, which gives the port the HTTP forward listener
-on port 15080. Envoy reads plain HTTP there, so TLS with a listed server name
-does not pass on port 80. The listener matches the server names of the entry
-against the Host header of each request instead. It forwards each request whose
-Host header names a listed server name to the server of that name.
+The `serverNames` of an entry do not allow a connection on port 80 when the
+port has a listener of its own. That listener is the HTTP forward listener on
+port 15080. A rule that names port 80 gives the port that listener, also when
+the rule names the port only in an entry with `serverNames`. Envoy reads plain
+HTTP there, so TLS with a listed server name does not pass on port 80. The
+`serverNames` allow only TLS connections, so they do not allow a plain HTTP
+request either. A request whose Host header names a listed server name passes
+only when another rule allows that domain on port 80.
 
 In [daemon mode](#daemon-mode), the `nat_prerouting` chain sends the forwarded
 IPv4 TCP of a container to the listener the same way. See

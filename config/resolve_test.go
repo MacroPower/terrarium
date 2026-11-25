@@ -893,6 +893,89 @@ func TestResolveRulesForPort(t *testing.T) {
 				{Domain: "queue.example.com"},
 			},
 		},
+		// Envoy reads plain HTTP on port 80, and an entry with
+		// serverNames allows only TLS. So the entry adds neither its
+		// server names nor the domains of its rule on port 80.
+		"toFQDNs with serverNames on port 80 adds no domain": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "backend.example.com"}},
+				ToPorts: []config.PortRule{{
+					Ports:       []config.Port{{Port: "80", Protocol: "TCP"}},
+					ServerNames: []string{"db.example.com"},
+				}},
+			})},
+			port:     80,
+			wantNone: true,
+		},
+		"toFQDNs with serverNames on a port range adds no domain on port 80": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "backend.example.com"}},
+				ToPorts: []config.PortRule{{
+					Ports:       []config.Port{{Port: "79", EndPort: 81, Protocol: "TCP"}},
+					ServerNames: []string{"db.example.com"},
+				}},
+			})},
+			port:     80,
+			wantNone: true,
+		},
+		"toFQDNs with serverNames on a port range adds them beside port 80": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "backend.example.com"}},
+				ToPorts: []config.PortRule{{
+					Ports:       []config.Port{{Port: "79", EndPort: 81, Protocol: "TCP"}},
+					ServerNames: []string{"db.example.com"},
+				}},
+			})},
+			port: 81,
+			want: []config.ResolvedRule{{Domain: "db.example.com"}},
+		},
+		"toFQDNs with serverNames without ports adds no domain on port 80": {
+			cfg: &config.Config{Egress: egressRules(
+				config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "backend.example.com"}},
+					ToPorts: []config.PortRule{{ServerNames: []string{"db.example.com"}}},
+				},
+				config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "plain.example.com"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "80", Protocol: "TCP"}}}},
+				},
+			)},
+			port: 80,
+			want: []config.ResolvedRule{{Domain: "plain.example.com"}},
+		},
+		"toFQDNs with serverNames on port 0 adds no domain on port 80": {
+			cfg: &config.Config{Egress: egressRules(
+				config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "backend.example.com"}},
+					ToPorts: []config.PortRule{{
+						Ports:       []config.Port{{Port: "0", Protocol: "TCP"}},
+						ServerNames: []string{"db.example.com"},
+					}},
+				},
+				config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "plain.example.com"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "80", Protocol: "TCP"}}}},
+				},
+			)},
+			port: 80,
+			want: []config.ResolvedRule{{Domain: "plain.example.com"}},
+		},
+		// The entry without serverNames allows every connection to
+		// port 80 of the domain of the rule.
+		"toFQDNs with serverNames and plain L4 on port 80 adds the domain": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "backend.example.com"}},
+				ToPorts: []config.PortRule{
+					{
+						Ports:       []config.Port{{Port: "80", Protocol: "TCP"}},
+						ServerNames: []string{"db.example.com"},
+					},
+					{Ports: []config.Port{{Port: "80", Protocol: "TCP"}}},
+				},
+			})},
+			port: 80,
+			want: []config.ResolvedRule{{Domain: "backend.example.com"}},
+		},
 		"ICMP rule scoped to an FQDN matches no port": {
 			cfg: &config.Config{Egress: egressRules(config.EgressRule{
 				ToFQDNs: []config.FQDNSelector{{MatchName: "ping.example.com"}},

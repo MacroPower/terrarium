@@ -2883,6 +2883,103 @@ func TestProxyE2EPlainHTTPHost(t *testing.T) {
 	}
 }
 
+// TestProxyE2EPlainHTTPServerNames checks that the serverNames of a
+// toFQDNs rule do not allow a plain HTTP request. An entry with
+// serverNames allows only the TLS connections that name a listed
+// server name, and the proxy reads plain HTTP on port 80. So the proxy
+// must deny a request whose Host header names a listed server name or
+// a domain of the rule. The upstream answers every Host header, so a
+// request that the proxy forwards gets status 200.
+//
+//nolint:paralleltest // e2e tests bind fixed ports and run envoy subprocesses.
+func TestProxyE2EPlainHTTPServerNames(t *testing.T) {
+	requireEnvoy(t)
+	requireUDPLoopback(t)
+
+	// The proxy connects to the HTTP default port of the upstream.
+	// Binding port 80 needs CAP_NET_BIND_SERVICE or a permissive
+	// ip_unprivileged_port_start (macOS allows it unprivileged).
+	lc := net.ListenConfig{}
+
+	probe, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:80")
+	if err != nil {
+		t.Skipf("cannot bind 127.0.0.1:80: %v", err)
+	}
+
+	require.NoError(t, probe.Close())
+
+	startHTTPServer(t, "127.0.0.1:80", headerEchoHandler(t, "Host"))
+
+	dnsAddr := dnstest.StartServer(t, "127.0.0.1")
+
+	// The first rule lists its server name on port 80. The second
+	// rule lists its server name on every port. The third rule gives
+	// the proxy its listener for plain HTTP.
+	policy := "egress:\n" +
+		"  - toFQDNs:\n" +
+		"      - matchName: port.fqdn.example\n" +
+		"    toPorts:\n" +
+		"      - ports:\n" +
+		"          - port: \"80\"\n" +
+		"            protocol: TCP\n" +
+		"        serverNames:\n" +
+		"          - port.sni.example\n" +
+		"  - toFQDNs:\n" +
+		"      - matchName: every.fqdn.example\n" +
+		"    toPorts:\n" +
+		"      - serverNames:\n" +
+		"          - every.sni.example\n" +
+		"  - toFQDNs:\n" +
+		"      - matchName: plain.example\n" +
+		"    toPorts:\n" +
+		"      - ports:\n" +
+		"          - port: \"80\"\n"
+
+	proxyURL, _ := startProxy(t, policy, dnsAddr)
+	client := proxyClient(t, proxyURL, x509.NewCertPool())
+
+	tests := map[string]struct {
+		url  string
+		want int
+	}{
+		"domain of a rule without serverNames": {
+			url:  "http://plain.example/",
+			want: http.StatusOK,
+		},
+		"server name of port 80": {
+			url:  "http://port.sni.example/",
+			want: http.StatusForbidden,
+		},
+		"domain of the rule with a server name of port 80": {
+			url:  "http://port.fqdn.example/",
+			want: http.StatusForbidden,
+		},
+		"server name of every port": {
+			url:  "http://every.sni.example/",
+			want: http.StatusForbidden,
+		},
+		"domain of the rule with a server name of every port": {
+			url:  "http://every.fqdn.example/",
+			want: http.StatusForbidden,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tt.want, getStatus(t, client, tt.url))
+		})
+	}
+
+	// The proxy checks the Host header of a request inside a tunnel
+	// to port 80 on its own, after it checked the CONNECT authority.
+	t.Run("server name of port 80 in a tunnel to an allowed FQDN", func(t *testing.T) {
+		tunnel := connectHTTP10(t, proxyURL, "plain.example:80")
+
+		status, _ := rawRoundTrip(t, tunnel, "GET / HTTP/1.0\r\nHost: port.sni.example\r\n\r\n")
+		assert.Equal(t, http.StatusForbidden, status)
+	})
+}
+
 // TestProxyE2EHTTPRuleControlCharacters checks HTTP rules whose method,
 // path, or host holds a NUL or a tab. The proxy must match each request
 // against the regular expression that the policy holds. A request does

@@ -241,11 +241,12 @@ destination address of the connection. The DNS proxy must have resolved that
 address for a domain of the rule. Such an entry does not allow UDP, ICMP, or
 TCP that is not TLS. See [FQDN server names](../README.md#fqdn-server-names).
 
-When another rule gives port 80 its HTTP listener, Envoy reads plain HTTP on
-port 80. So TLS with a listed server name does not pass on port 80. The
-listener matches the serverNames of such an entry against the Host header of
-each request instead. It forwards each request whose Host header names a listed
-server name. Cilium applies the serverNames to TLS on port 80.
+When a rule gives port 80 its HTTP listener, Envoy reads plain HTTP on port 80.
+The serverNames of a toFQDNs rule then do not allow a connection on port 80,
+whether their entry lists port 80, lists port 0, or has no ports. TLS with a
+listed server name does not pass, and neither does a plain HTTP request whose
+Host header names a listed server name. Cilium applies the serverNames to TLS
+on port 80.
 
 Cilium applies the serverNames of each rule only to the destinations of that
 rule. Terrarium serves every such entry with one Envoy listener, and that

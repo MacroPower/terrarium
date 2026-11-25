@@ -215,6 +215,15 @@ func (c *Config) TCPForwardHosts() []string {
 // allows the domain on the port without HTTP rules, the domain has no
 // HTTP rules in the result.
 //
+// A [PortRule] entry with serverNames allows only the TLS connections
+// that name a listed server name. On a port other than
+// [PlainHTTPPort], a rule with such an entry for the port adds those
+// server names in place of its domains. It adds its domains when
+// another of its entries covers the TCP of the port without
+// serverNames and without HTTP rules. Envoy reads plain HTTP on
+// [PlainHTTPPort], so an entry with serverNames adds nothing to the
+// result for that port.
+//
 // The result leaves out the rules with toCIDR or toCIDRSet. Such a
 // rule selects destination addresses and does not name a domain. See
 // [Config.ResolveCIDRHTTPRegions] for the HTTP rules of those rules
@@ -356,6 +365,11 @@ func fqdnDomains(fqdns []FQDNSelector) []string {
 // plain L4. The collected serverNames are returned separately for the
 // caller to use as SNI allowlist domains.
 //
+// A PortRule with serverNames does not match [PlainHTTPPort]. It
+// allows only TLS connections, and Envoy reads plain HTTP on that
+// port. So the rule does not match that port when each of its entries
+// that cover the TCP of the port has serverNames.
+//
 // Cilium semantics: if ANY matching PortRule for this port has no L7
 // rules and no serverNames (plain L4), it nullifies sibling L7 rules
 // on the same port within this EgressRule.
@@ -384,6 +398,13 @@ func matchRuleForPort(ctx context.Context, rule EgressRule, port int) (bool, boo
 		// that TCP. A UDP entry for the port neither allows TCP nor
 		// cancels the HTTP rules of a TCP entry.
 		if !portRuleHasTCPPort(ctx, pr, port) {
+			continue
+		}
+
+		// An entry with serverNames allows only TLS connections with
+		// a listed server name. Envoy reads plain HTTP on
+		// [PlainHTTPPort], so the entry allows nothing there.
+		if port == PlainHTTPPort && len(pr.ServerNames) > 0 {
 			continue
 		}
 

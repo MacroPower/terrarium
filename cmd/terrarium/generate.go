@@ -753,6 +753,11 @@ func tlsPortRules(
 // The listener does not apply the HTTP rules of a rule with toCIDR or
 // toCIDRSet. See [envoy.BuildCIDRHTTPListener] for those rules.
 //
+// The listener reads plain HTTP, and the serverNames of a rule allow
+// only TLS connections. So the listener does not allow a request for
+// a server name of a rule with toFQDNs, see
+// [config.Config.ResolveRulesForPort].
+//
 // The listener allows every request when a rule opens the TCP of port
 // 80, see [config.Config.OpensTCPPort]. A rule that opens port 80 only
 // for UDP does not open the listener.

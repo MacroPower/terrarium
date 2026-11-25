@@ -3151,7 +3151,10 @@ func TestGenerateEnvoyFromConfigCIDRTLSListener(t *testing.T) {
 // toFQDNs applies on every port. The listener forwards each
 // connection that passes those serverNames to its original
 // destination. The CIDR catch-all listener and the blackhole listener
-// do not check a server name, so neither names one.
+// do not check a server name, so neither names one. The HTTP forward
+// listener and the CIDR HTTP listener read plain HTTP, and the
+// serverNames allow only TLS. So those listeners do not name a server
+// name either.
 func TestGenerateEnvoyFromConfigFQDNTLSListener(t *testing.T) {
 	t.Parallel()
 
@@ -3220,6 +3223,40 @@ func TestGenerateEnvoyFromConfigFQDNTLSListener(t *testing.T) {
 		"serverNames on a port": {
 			egress:        []config.EgressRule{fqdn("example.test", sni("443", "allowed.example.test"))},
 			wantListeners: []string{"tls_passthrough"},
+		},
+		// Envoy reads plain HTTP on port 80. So the HTTP forward
+		// listener does not allow a request for the server name.
+		"serverNames on port 80": {
+			egress: []config.EgressRule{fqdn("example.test", sni("80", "allowed.example.test"))},
+		},
+		"serverNames without ports beside a rule with port 80": {
+			egress: []config.EgressRule{
+				fqdn("api.example.test", config.PortRule{Ports: []config.Port{{Port: "80", Protocol: "TCP"}}}),
+				fqdn("example.test", sni("", "allowed.example.test")),
+			},
+			want: []string{"exact: allowed.example.test", "cluster: original_dst"},
+		},
+		"serverNames on port 0 beside a rule with port 80": {
+			egress: []config.EgressRule{
+				fqdn("api.example.test", config.PortRule{Ports: []config.Port{{Port: "80", Protocol: "TCP"}}}),
+				fqdn("example.test", sni("0", "allowed.example.test")),
+			},
+			want: []string{"exact: allowed.example.test", "cluster: original_dst"},
+		},
+		// The CIDR HTTP listener serves the virtual hosts of the
+		// toFQDNs rules for port 80, so it does not allow a request
+		// for the server name either.
+		"serverNames on port 80 beside a CIDR rule with HTTP rules": {
+			egress: []config.EgressRule{
+				fqdn("example.test", sni("80", "allowed.example.test")),
+				{
+					ToCIDR: []string{"10.0.0.0/8"},
+					ToPorts: []config.PortRule{{
+						Ports: []config.Port{{Port: "80", Protocol: "TCP"}},
+						Rules: &config.L7Rules{HTTP: []config.HTTPRule{{Method: "GET"}}},
+					}},
+				},
+			},
 		},
 		// The entry without serverNames allows every TCP connection
 		// to the domain, so the CIDR catch-all listener forwards

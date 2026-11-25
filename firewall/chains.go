@@ -921,8 +921,9 @@ func addNATRules(
 // every port to an address of the set that the host does not own.
 // The NAT output chain and the NAT prerouting chain hold one rule
 // for each match, after their per-port rules. A port with a listener
-// of its own therefore keeps that listener, which also allows the
-// server names. See [config.Config.ResolveRulesForPort].
+// of its own therefore keeps that listener. On a port other than
+// [config.PlainHTTPPort], that listener also allows the server names.
+// See [config.Config.ResolveRulesForPort].
 //
 // The listener forwards each TLS connection with an allowed server
 // name to its original destination. Envoy connects with its own UID,
