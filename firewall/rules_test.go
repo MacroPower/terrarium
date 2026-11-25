@@ -6516,6 +6516,12 @@ func TestApplyRules_LogRules_GateOnCtStateNew(t *testing.T) {
 	}
 }
 
+// TestApplyRules_LogRules_SyslogVsNFLog checks the destination of the
+// log rules. The rules write to the nfnetlink_log group of
+// [firewall.WithNFLogGroup], and to the kernel log without that
+// option. The stats block of the config does not select the
+// destination, because the caller knows whether a reader of the group
+// runs.
 func TestApplyRules_LogRules_SyslogVsNFLog(t *testing.T) {
 	t.Parallel()
 
@@ -6523,6 +6529,7 @@ func TestApplyRules_LogRules_SyslogVsNFLog(t *testing.T) {
 
 	tests := map[string]struct {
 		cfg          *config.Config
+		opts         []firewall.Option
 		wantUseGroup bool
 		wantGroup    uint16
 	}{
@@ -6530,15 +6537,7 @@ func TestApplyRules_LogRules_SyslogVsNFLog(t *testing.T) {
 			cfg:          &config.Config{Logging: loggingOn},
 			wantUseGroup: false,
 		},
-		"stats + logging -> default group": {
-			cfg: &config.Config{
-				Logging: loggingOn,
-				Stats:   &config.Stats{Enabled: true},
-			},
-			wantUseGroup: true,
-			wantGroup:    config.DefaultStatsFirewallNFLogGroup,
-		},
-		"stats + logging + override -> custom group": {
+		"stats + logging without the option -> syslog": {
 			cfg: &config.Config{
 				Logging: loggingOn,
 				Stats: &config.Stats{
@@ -6546,12 +6545,42 @@ func TestApplyRules_LogRules_SyslogVsNFLog(t *testing.T) {
 					Firewall: &config.StatsFirewall{NFLogGroup: 9999},
 				},
 			},
+			wantUseGroup: false,
+		},
+		"logging with the option -> group of the option": {
+			cfg:          &config.Config{Logging: loggingOn},
+			opts:         []firewall.Option{firewall.WithNFLogGroup(config.DefaultStatsFirewallNFLogGroup)},
 			wantUseGroup: true,
-			wantGroup:    9999,
+			wantGroup:    config.DefaultStatsFirewallNFLogGroup,
+		},
+		"stats disabled + logging with the option -> group of the option": {
+			cfg: &config.Config{
+				Logging: loggingOn,
+				Stats:   &config.Stats{Enabled: false},
+			},
+			opts:         []firewall.Option{firewall.WithNFLogGroup(config.DefaultStatsFirewallNFLogGroup)},
+			wantUseGroup: true,
+			wantGroup:    config.DefaultStatsFirewallNFLogGroup,
+		},
+		"stats + logging with the option -> group of the option, not of the config": {
+			cfg: &config.Config{
+				Logging: loggingOn,
+				Stats: &config.Stats{
+					Enabled:  true,
+					Firewall: &config.StatsFirewall{NFLogGroup: 9999},
+				},
+			},
+			opts:         []firewall.Option{firewall.WithNFLogGroup(1234)},
+			wantUseGroup: true,
+			wantGroup:    1234,
 		},
 		"stats only without firewall logging -> no log rules": {
 			cfg:          &config.Config{Stats: &config.Stats{Enabled: true}},
 			wantUseGroup: false,
+		},
+		"the option without firewall logging -> no log rules": {
+			cfg:  &config.Config{Stats: &config.Stats{Enabled: true}},
+			opts: []firewall.Option{firewall.WithNFLogGroup(config.DefaultStatsFirewallNFLogGroup)},
 		},
 	}
 
@@ -6561,7 +6590,7 @@ func TestApplyRules_LogRules_SyslogVsNFLog(t *testing.T) {
 
 			rec := &ruleRecorder{}
 
-			err := firewall.ApplyRules(t.Context(), rec, tt.cfg, testUIDs)
+			err := firewall.ApplyRules(t.Context(), rec, tt.cfg, testUIDs, tt.opts...)
 			require.NoError(t, err)
 
 			var found bool
@@ -6585,7 +6614,7 @@ func TestApplyRules_LogRules_SyslogVsNFLog(t *testing.T) {
 				}
 			}
 
-			if tt.cfg.Logging != nil && tt.cfg.Logging.Firewall != nil && tt.cfg.Logging.Firewall.Enabled {
+			if tt.cfg.FirewallLoggingEnabled() {
 				assert.True(t, found, "logging-enabled config must emit log rules")
 			} else {
 				assert.False(t, found, "logging-disabled config must not emit log rules")

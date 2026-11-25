@@ -412,9 +412,8 @@ func prepareReload(
 		}
 	}
 
-	// Reject startup-only changes the running process cannot adopt.
-	// Validate before ApplyRules so the firewall is never updated
-	// to emit on a group the running reader is not bound to.
+	// Reject startup-only changes the running process cannot adopt,
+	// before the reload changes a running part.
 	err = validateStartupOnlyStatsChanges(ctx, bound, cfg)
 	if err != nil {
 		return nil, err
@@ -523,9 +522,9 @@ func replaceInfrastructure(
 	// ApplyRules deletes the terrarium tables before it applies the new
 	// rules atomically, so the previous rules are gone when it returns
 	// an error.
-	err = firewall.ApplyRules(ctx, in.conn, cfg, uids)
+	err = inf.applyRules(ctx, in.conn, cfg, uids)
 	if err != nil {
-		return fmt.Errorf("applying firewall rules: %w", err)
+		return err
 	}
 
 	inf.conn = in.conn
@@ -560,6 +559,7 @@ func replaceInfrastructure(
 	}
 
 	warnStartupOnlyStatsChanges(ctx, inf.boundStats, cfg)
+	inf.warnFirewallLogNotRecorded(ctx, cfg)
 
 	// Apply any retention changes from the new config to the
 	// existing store (lock-free swap on the writer goroutine).
@@ -700,13 +700,10 @@ func validateStartupOnlyStatsChanges(_ context.Context, bound boundStats, cfg *c
 // flagged here. The nflog group is enforced fatally by
 // [validateStartupOnlyStatsChanges] before this runs.
 //
-// The Envoy of the reload does not adopt the socket or the enabled
-// state of cfg either. See [prepareReload] for its access loggers.
-// The firewall rules of the reload do follow the enabled state of
-// cfg, because [firewall.ApplyRules] picks the destination of the
-// firewall log from cfg. After a reload that disables stats, the
-// firewall writes its log to the kernel log, and the store does not
-// receive firewall events until a restart.
+// The Envoy and the firewall rules of the reload do not adopt the
+// socket or the enabled state of cfg either. See [prepareReload] for
+// the access loggers of Envoy, and [infra.applyRules] for the
+// destination of the firewall log.
 func warnStartupOnlyStatsChanges(ctx context.Context, bound boundStats, cfg *config.Config) {
 	newEnabled := cfg.StatsEnabled()
 	if bound.enabled != newEnabled {
@@ -730,6 +727,28 @@ func warnStartupOnlyStatsChanges(ctx context.Context, bound boundStats, cfg *con
 			"reload: stats.socket change ignored (restart required)",
 			slog.String("bound", bound.socket),
 			slog.String("requested", newSocket))
+	}
+}
+
+// warnFirewallLogNotRecorded logs a warning when cfg enables stats and
+// the firewall log, and the daemon records events without an nflog
+// reader. The daemon starts the reader only when the config of its
+// start enables both, and a reload does not start one. The rules of
+// the reload then write the firewall log to the kernel log, as
+// [infra.applyRules] describes. The store does not receive firewall
+// events until a restart.
+//
+// When stats was disabled at the start, [warnStartupOnlyStatsChanges]
+// logs the warning for a cfg that enables it.
+func (inf *infra) warnFirewallLogNotRecorded(ctx context.Context, cfg *config.Config) {
+	if inf.nflogReader != nil || !inf.boundStats.enabled {
+		return
+	}
+
+	if cfg.StatsEnabled() && cfg.FirewallLoggingEnabled() {
+		slog.WarnContext(ctx,
+			"reload: firewall log written to the kernel log and not recorded, "+
+				"because the daemon started without an nflog reader (restart required)")
 	}
 }
 

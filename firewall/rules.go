@@ -21,12 +21,36 @@ import (
 // syslog via `log prefix "..."`, or nfnetlink_log group N via
 // `log group N prefix "..."` (consumed by [nflog.Reader] in userspace).
 //
-// Built once at [ApplyRules] entry from the parsed [*config.Config]
-// and threaded through the per-mode rule helpers.
+// [ApplyRules] builds it one time from the parsed [*config.Config]
+// and from its [Option] values, and passes it to the rule helpers of
+// each mode.
 type logEmitter struct {
 	enabled  bool
 	useGroup bool
 	group    uint16
+}
+
+// Option configures [ApplyRules].
+//
+// The following options are available:
+//
+//   - [WithNFLogGroup]
+type Option func(*logEmitter)
+
+// WithNFLogGroup sends the firewall log to the nfnetlink_log group
+// with the number group, as `log group N prefix "..."` rules do.
+// Without this option, the log rules of [ApplyRules] write to the
+// kernel log.
+//
+// The kernel does not write the entries of a group to the kernel log.
+// It drops each entry of a group that no process reads. Pass the
+// option only while a reader of the group runs, such as an
+// [nflog.Reader]. An [Option].
+func WithNFLogGroup(group uint16) Option {
+	return func(le *logEmitter) {
+		le.useGroup = true
+		le.group = group
+	}
 }
 
 // expr returns the nftables log expressions for prefix. Callers gate
@@ -139,7 +163,13 @@ func CheckBootTables(ctx context.Context, conn *nftables.Conn) {
 // bridges. That chain needs a kernel of version 6.4 or later. It
 // leaves the frames of each port in [config.Config.BridgeUplinks] with
 // the bridge.
-func ApplyRules(ctx context.Context, conn Conn, cfg *config.Config, uids UIDs) error {
+//
+// The ruleset holds log rules only when cfg enables the firewall log
+// with [config.Config.FirewallLoggingEnabled]. The log rules write to
+// the kernel log, or to the group of [WithNFLogGroup]. The stats block
+// of cfg does not select the destination, because only the caller
+// knows whether a reader of the group runs.
+func ApplyRules(ctx context.Context, conn Conn, cfg *config.Config, uids UIDs, opts ...Option) error {
 	deleteTables(ctx, conn)
 
 	table := conn.AddTable(&nftables.Table{
@@ -147,10 +177,9 @@ func ApplyRules(ctx context.Context, conn Conn, cfg *config.Config, uids UIDs) e
 		Family: nftables.TableFamilyINet,
 	})
 
-	emitter := logEmitter{
-		enabled:  cfg.FirewallLoggingEnabled(),
-		useGroup: cfg.StatsEnabled() && cfg.FirewallLoggingEnabled(),
-		group:    cfg.StatsFirewallNFLogGroup(),
+	emitter := logEmitter{enabled: cfg.FirewallLoggingEnabled()}
+	for _, opt := range opts {
+		opt(&emitter)
 	}
 
 	switch {

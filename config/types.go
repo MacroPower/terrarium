@@ -1317,11 +1317,9 @@ type Stats struct {
 	// Enabled gates DNS emission, the access loggers of the Envoy
 	// bootstrap, and the nflog group of the firewall log. When it is
 	// false at the start of a process, the process does not record
-	// access events. A reload of the daemon keeps the event store and
-	// the access log server of its start. A change to Enabled therefore
-	// takes effect at the next restart. The firewall rules of a reload are
-	// the exception, because they pick the destination of the firewall
-	// log from the reloaded value.
+	// access events. A reload of the daemon keeps the event store, the
+	// access log server, and the nflog reader of its start. A change to
+	// Enabled therefore takes effect at the next restart.
 	Enabled bool `yaml:"enabled"`
 }
 

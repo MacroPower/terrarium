@@ -15,9 +15,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/nftables"
+	"github.com/google/nftables/expr"
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"go.jacobcolvin.com/terrarium/accesslog"
 	"go.jacobcolvin.com/terrarium/certs"
@@ -26,6 +29,7 @@ import (
 	"go.jacobcolvin.com/terrarium/dnstest"
 	"go.jacobcolvin.com/terrarium/eventstore"
 	"go.jacobcolvin.com/terrarium/firewall"
+	"go.jacobcolvin.com/terrarium/nflog"
 )
 
 func TestWritePIDFile(t *testing.T) {
@@ -183,6 +187,218 @@ func TestValidateStartupOnlyStatsChanges(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
+		})
+	}
+}
+
+// logRecorder is a [firewall.Conn] that records the log expression of
+// each log rule that a caller adds. It does not send a message to the
+// kernel.
+type logRecorder struct {
+	logs []*expr.Log
+}
+
+func (c *logRecorder) AddTable(t *nftables.Table) *nftables.Table { return t }
+
+func (c *logRecorder) AddChain(ch *nftables.Chain) *nftables.Chain { return ch }
+
+func (c *logRecorder) AddRule(r *nftables.Rule) *nftables.Rule {
+	for _, e := range r.Exprs {
+		if l, ok := e.(*expr.Log); ok {
+			c.logs = append(c.logs, l)
+		}
+	}
+
+	return r
+}
+
+func (c *logRecorder) AddSet(*nftables.Set, []nftables.SetElement) error { return nil }
+
+func (c *logRecorder) DelTable(*nftables.Table) {}
+
+func (c *logRecorder) Flush() error { return nil }
+
+// reloadStatsConfig returns the config of a reload with the given
+// stats.enabled and logging.firewall.enabled values.
+func reloadStatsConfig(statsEnabled, firewallLog bool) *config.Config {
+	return &config.Config{
+		Stats: &config.Stats{Enabled: statsEnabled},
+		Logging: &config.LoggingConfig{
+			Firewall: &config.FirewallLogging{Enabled: firewallLog},
+		},
+	}
+}
+
+// TestInfraApplyRulesFirewallLog checks the destination of the
+// firewall log in the rules of a reload. The daemon starts its nflog
+// reader only at its start. The log rules of a reload must therefore
+// name the group of that reader when it runs. They must write to the
+// kernel log when it does not. The stats.enabled value of the new
+// config must not select the destination, because the kernel drops
+// the entries of a group that no process reads.
+func TestInfraApplyRulesFirewallLog(t *testing.T) {
+	t.Parallel()
+
+	const boundGroup = config.DefaultStatsFirewallNFLogGroup + 1
+
+	tests := map[string]struct {
+		// reader is true for a daemon whose nflog reader runs.
+		reader bool
+		// boundEnabled is the stats.enabled value of the start.
+		boundEnabled bool
+		cfg          *config.Config
+		// wantLog is true when the rules must hold log rules.
+		wantLog bool
+		// wantGroup is true when the log rules must name boundGroup.
+		// They must write to the kernel log otherwise.
+		wantGroup bool
+	}{
+		"reader runs and the reload keeps stats": {
+			reader:       true,
+			boundEnabled: true,
+			cfg:          reloadStatsConfig(true, true),
+			wantLog:      true,
+			wantGroup:    true,
+		},
+		"reader runs and the reload disables stats": {
+			reader:       true,
+			boundEnabled: true,
+			cfg:          reloadStatsConfig(false, true),
+			wantLog:      true,
+			wantGroup:    true,
+		},
+		"reader runs and the reload has no stats block": {
+			reader:       true,
+			boundEnabled: true,
+			cfg: &config.Config{
+				Logging: &config.LoggingConfig{Firewall: &config.FirewallLogging{Enabled: true}},
+			},
+			wantLog:   true,
+			wantGroup: true,
+		},
+		"reader runs and the reload disables the firewall log": {
+			reader:       true,
+			boundEnabled: true,
+			cfg:          reloadStatsConfig(true, false),
+		},
+		"stats was disabled and the reload enables it": {
+			cfg:     reloadStatsConfig(true, true),
+			wantLog: true,
+		},
+		"stats was disabled and the reload keeps it disabled": {
+			cfg:     reloadStatsConfig(false, true),
+			wantLog: true,
+		},
+		"firewall log was disabled and the reload enables it": {
+			boundEnabled: true,
+			cfg:          reloadStatsConfig(true, true),
+			wantLog:      true,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			inf := &infra{
+				boundStats: boundStats{enabled: tt.boundEnabled, nflogGroup: boundGroup},
+			}
+
+			if tt.reader {
+				// The rules depend only on whether a reader runs, so
+				// the test does not bind a netlink socket.
+				inf.nflogReader = &nflog.Reader{}
+			}
+
+			rec := &logRecorder{}
+
+			require.NoError(t, inf.applyRules(t.Context(), rec, tt.cfg, firewall.UIDs{VMMode: true}))
+
+			if !tt.wantLog {
+				assert.Empty(t, rec.logs)
+
+				return
+			}
+
+			require.NotEmpty(t, rec.logs)
+
+			for _, l := range rec.logs {
+				if tt.wantGroup {
+					assert.NotZero(t, l.Key&(1<<unix.NFTA_LOG_GROUP), "the log rule must name a group")
+					assert.Equal(t, boundGroup, l.Group)
+				} else {
+					assert.Zero(t, l.Key&(1<<unix.NFTA_LOG_GROUP), "the log rule must write to the kernel log")
+					assert.Zero(t, l.Group)
+				}
+			}
+		})
+	}
+}
+
+// TestWarnFirewallLogNotRecorded replaces the default logger, which is
+// incompatible with t.Parallel().
+//
+// A reload does not start the nflog reader. The daemon must therefore
+// log a warning when the new config asks for firewall events in the
+// store and the rules of the reload write the firewall log to the
+// kernel log.
+//
+//nolint:paralleltest // see comment above.
+func TestWarnFirewallLogNotRecorded(t *testing.T) {
+	const warning = "firewall log written to the kernel log and not recorded"
+
+	tests := map[string]struct {
+		reader       bool
+		boundEnabled bool
+		cfg          *config.Config
+		want         bool
+	}{
+		"firewall log was disabled and the reload enables it": {
+			boundEnabled: true,
+			cfg:          reloadStatsConfig(true, true),
+			want:         true,
+		},
+		"firewall log stays disabled": {
+			boundEnabled: true,
+			cfg:          reloadStatsConfig(true, false),
+		},
+		"reload disables stats and enables the firewall log": {
+			boundEnabled: true,
+			cfg:          reloadStatsConfig(false, true),
+		},
+		"reader runs": {
+			reader:       true,
+			boundEnabled: true,
+			cfg:          reloadStatsConfig(true, true),
+		},
+		// The warning about stats.enabled covers this reload.
+		"stats was disabled and the reload enables it": {
+			cfg: reloadStatsConfig(true, true),
+		},
+	}
+
+	for name, tt := range tests {
+		//nolint:paralleltest // the subtests share the default logger.
+		t.Run(name, func(t *testing.T) {
+			logs := captureLogs(t)
+
+			inf := &infra{boundStats: boundStats{enabled: tt.boundEnabled}}
+			if tt.reader {
+				inf.nflogReader = &nflog.Reader{}
+			}
+
+			inf.warnFirewallLogNotRecorded(t.Context(), tt.cfg)
+
+			if !tt.want {
+				assert.NotContains(t, logs.String(), warning)
+
+				return
+			}
+
+			out := logs.String()
+			assert.Contains(t, out, "level=WARN")
+			assert.Contains(t, out, warning)
+			assert.Contains(t, out, "restart required")
 		})
 	}
 }

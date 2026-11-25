@@ -1457,23 +1457,32 @@ A reload of the daemon does not open the database or bind the socket. To
 record the events again, remove the cause of the warning and restart the
 daemon or the proxy.
 
-Each reload also keeps the database and the socket of the start when the new
-config changes `enabled`, `path`, or `socket`. The daemon logs a warning that
-names the changed field, and a restart of the daemon applies the change. The
-Envoy of the reload sends its events to the socket of the start, even when the
-new config sets `enabled: false`. It takes `bufferBytes` and `flushIntervalMs`
-from the new config. The firewall rules of the reload follow `enabled` of the
-new config, so the firewall log changes its destination.
+Each reload also keeps the database, the socket, and the nflog reader of the
+start when the new config changes `enabled`, `path`, or `socket`. The daemon
+logs a warning that names the changed field, and a restart of the daemon
+applies the change. The Envoy of the reload sends its events to the socket of
+the start, even when the new config sets `enabled: false`. It takes
+`bufferBytes` and `flushIntervalMs` from the new config. The firewall rules of
+the reload send the firewall log to the nflog group only when the nflog reader
+runs. Without the reader, they write the firewall log to the kernel log.
 
 The table gives the events that the daemon records after each such reload,
 until it restarts. The firewall column applies when `logging.firewall.enabled`
-is true.
+is true in the config of the start and in the new config.
 
-| Change of the reload                    | DNS and Envoy events                   | Firewall log                                                 |
-| --------------------------------------- | -------------------------------------- | ------------------------------------------------------------ |
-| `path` or `socket` with `enabled: true` | Recorded in the database of the start  | Recorded in the database of the start                        |
-| `enabled` from `true` to `false`        | Recorded in the database of the start  | Written to the kernel log and not recorded                   |
-| `enabled` from `false` to `true`        | Not recorded, because no database runs | Sent to the nflog group, which no reader of the daemon reads |
+| Change of the reload                    | DNS and Envoy events                   | Firewall log                               |
+| --------------------------------------- | -------------------------------------- | ------------------------------------------ |
+| `path` or `socket` with `enabled: true` | Recorded in the database of the start  | Recorded in the database of the start      |
+| `enabled` from `true` to `false`        | Recorded in the database of the start  | Recorded in the database of the start      |
+| `enabled` from `false` to `true`        | Not recorded, because no database runs | Written to the kernel log and not recorded |
+
+The daemon starts the nflog reader only when the config of its start sets both
+`enabled: true` and `logging.firewall.enabled: true`. Reloads do not start the
+reader. So a reload can set `logging.firewall.enabled: true` for a daemon
+without the reader. The firewall rules then write the firewall log to the
+kernel log, and the daemon does not record firewall events. The daemon logs a
+warning when the new config also sets `enabled: true`. To record the firewall
+events, restart the daemon.
 
 Envoy sends its events one time in each `flushIntervalMs`, and it does not
 send the events that it still holds when it stops. Terrarium therefore keeps

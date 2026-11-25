@@ -180,7 +180,8 @@ func (inf *infra) flushAndStopEnvoy(ctx context.Context) {
 // [config.Config.StatsFirewallNFLogGroup] at bind time. A running
 // reader cannot rebind the netlink socket
 // without dropping events, so reload rejects the new config when this
-// changes.
+// changes. The log rules of each reload name this group when the
+// reader runs, see [infra.applyRules].
 type boundStats struct {
 	path       string
 	socket     string
@@ -208,6 +209,41 @@ func (b boundStats) alsConfig(_ context.Context, cfg *config.Config) alsConfig {
 		bufBytes: cfg.StatsBufferBytes(),
 		flushMs:  cfg.StatsFlushIntervalMs(),
 	}
+}
+
+// firewallLogOptions returns the options of [firewall.ApplyRules] that
+// select the destination of the firewall log. The reader argument is
+// the nflog reader of the process, and nil means that no reader runs.
+//
+// With a reader, the log rules send their entries to group, which
+// must be the group that the reader binds. Without a reader, the
+// function does not return an option, so the log rules write to the
+// kernel log. The kernel drops the entries of a group that no process
+// reads, so the stats block of a config alone never selects the group.
+func firewallLogOptions(reader *nflog.Reader, group uint16) []firewall.Option {
+	if reader == nil {
+		return nil
+	}
+
+	return []firewall.Option{firewall.WithNFLogGroup(group)}
+}
+
+// applyRules applies the nftables rules of cfg through conn with
+// [firewall.ApplyRules]. Each reload of inf applies its rules with it.
+//
+// The firewall log keeps the destination that the start of inf gave
+// it, see [firewallLogOptions]. A reload does not start or stop the
+// nflog reader, so the stats.enabled value of cfg does not select the
+// destination. The log rules exist only when cfg enables the firewall
+// log.
+func (inf *infra) applyRules(ctx context.Context, conn firewall.Conn, cfg *config.Config, uids firewall.UIDs) error {
+	err := firewall.ApplyRules(ctx, conn, cfg, uids,
+		firewallLogOptions(inf.nflogReader, inf.boundStats.nflogGroup)...)
+	if err != nil {
+		return fmt.Errorf("applying firewall rules: %w", err)
+	}
+
+	return nil
 }
 
 // setupInfrastructure performs the shared initialization sequence:
@@ -317,7 +353,8 @@ func setupInfrastructure(ctx context.Context, usr *config.User, uids firewall.UI
 	// netlink listener as soon as the new `log group N prefix`
 	// rules go live. Without it, early packets are silently
 	// dropped. Bind failure is fatal in daemon mode (vmMode=true)
-	// and tolerated in init mode.
+	// and tolerated in init mode. Without a reader, the log rules
+	// write to the kernel log.
 	nflogReader, nflogCancel, err := openNflog(ctx, cfg, store, dnsCache, uids.VMMode)
 	if err != nil {
 		return nil, fmt.Errorf("opening nflog reader: %w", err)
@@ -344,7 +381,8 @@ func setupInfrastructure(ctx context.Context, usr *config.User, uids firewall.UI
 
 	slog.InfoContext(ctx, "applying nftables firewall rules")
 
-	err = firewall.ApplyRules(ctx, conn, cfg, uids)
+	err = firewall.ApplyRules(ctx, conn, cfg, uids,
+		firewallLogOptions(nflogReader, cfg.StatsFirewallNFLogGroup())...)
 	if err != nil {
 		return nil, fmt.Errorf("applying firewall rules: %w", err)
 	}
@@ -569,10 +607,10 @@ func (inf *infra) heartbeatCounters(h *eventstore.Heartbeat) {
 // logs and returns (nil, nil, nil) so the per-container workload
 // still starts when CAP_NET_ADMIN is flaky.
 //
-// The asymmetry has a side effect worth knowing about: the firewall's
-// `log group N` directive does not consult the bind status, so an
-// init-mode bind failure with stats enabled drops firewall events on
-// the floor. The result is a startup warning and no event rows.
+// The firewall rules of the caller follow the reader, see
+// [firewallLogOptions]. After a bind failure in init mode, the log
+// rules therefore write to the kernel log, and the store does not
+// receive firewall events.
 //
 // The returned [context.CancelFunc] stops the goroutine running
 // [Reader.Run].
