@@ -1124,10 +1124,11 @@ type ResolvedPortProto struct {
 // the listener on [CIDRHTTPPort] applies the HTTP rules, see
 // [Config.ResolveCIDRHTTPRegions]. HTTP rules apply only to TCP, so
 // the firewall accepts the UDP of a port in L7Ports when Ports holds
-// the port for UDP. L7Ports leaves out a port that another toPorts
-// entry of the rule lists for TCP without HTTP rules and without
-// serverNames, because that entry allows every connection to the
-// port.
+// the port for UDP. L7Ports leaves out a port when another toPorts
+// entry of the rule allows every connection to the port. Such an
+// entry has no HTTP rules and no serverNames. It has no ports, or it
+// covers the port for TCP, for ANY, or without a protocol, as a single
+// port, inside a range, or as port 0.
 type ResolvedCIDR struct {
 	L7Ports   map[int]bool
 	CIDR      string

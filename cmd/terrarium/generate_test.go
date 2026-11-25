@@ -2137,6 +2137,36 @@ func TestGenerateEnvoyFromConfig(t *testing.T) {
 			)},
 			err: config.ErrCIDRL7RequiresHTTPPort,
 		},
+		"cidr http rules beside toPorts entry with port 0": {
+			cfg: &config.Config{Egress: egressRules(
+				config.EgressRule{
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: config.ProtoTCP}}}},
+				},
+				config.EgressRule{
+					ToCIDR: []string{"10.0.0.0/8"},
+					ToPorts: []config.PortRule{{
+						Ports: []config.Port{{Port: "443"}},
+						Rules: &config.L7Rules{HTTP: []config.HTTPRule{{Method: "GET"}}},
+					}},
+				},
+			)},
+			err: config.ErrCIDRL7RequiresHTTPPort,
+		},
+		"cidr http rules beside toPorts entry with port 0 for UDP": {
+			cfg: &config.Config{Egress: egressRules(
+				config.EgressRule{
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: config.ProtoUDP}}}},
+				},
+				config.EgressRule{
+					ToCIDR: []string{"10.0.0.0/8"},
+					ToPorts: []config.PortRule{{
+						Ports: []config.Port{{Port: "443"}},
+						Rules: &config.L7Rules{HTTP: []config.HTTPRule{{Method: "GET"}}},
+					}},
+				},
+			)},
+			err: config.ErrCIDRL7RequiresHTTPPort,
+		},
 	}
 
 	for name, tt := range tests {
@@ -2752,6 +2782,43 @@ func TestGenerateEnvoyFromConfigCIDRHTTPListener(t *testing.T) {
 			},
 			wantForward: []string{"allowed"},
 		},
+		"matchPattern star without toPorts": {
+			egress: []config.EgressRule{
+				{ToFQDNs: []config.FQDNSelector{{MatchPattern: "*"}}},
+				{ToCIDR: []string{"10.1.0.0/24"}, ToPorts: []config.PortRule{http("GET")}},
+			},
+			wantForward: []string{"allowed"},
+		},
+		"matchPattern star with an entry without ports": {
+			egress: []config.EgressRule{
+				{
+					ToFQDNs: []config.FQDNSelector{{MatchPattern: "*"}},
+					ToPorts: []config.PortRule{{}},
+				},
+				{ToCIDR: []string{"10.1.0.0/24"}, ToPorts: []config.PortRule{http("GET")}},
+			},
+			wantForward: []string{"allowed"},
+		},
+		"matchPattern star on port 0": {
+			egress: []config.EgressRule{
+				{
+					ToFQDNs: []config.FQDNSelector{{MatchPattern: "*"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0"}}}},
+				},
+				{ToCIDR: []string{"10.1.0.0/24"}, ToPorts: []config.PortRule{http("GET")}},
+			},
+			wantForward: []string{"allowed"},
+		},
+		"matchPattern star on a range that holds port 80": {
+			egress: []config.EgressRule{
+				{
+					ToFQDNs: []config.FQDNSelector{{MatchPattern: "*"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "70", EndPort: 90}}}},
+				},
+				{ToCIDR: []string{"10.1.0.0/24"}, ToPorts: []config.PortRule{http("GET")}},
+			},
+			wantForward: []string{"allowed"},
+		},
 		// A rule that lists port 80 only for UDP does not allow the
 		// TCP of the port. So it does not open the HTTP forward
 		// listener, and the HTTP rules of the CIDR rule apply.
@@ -2789,6 +2856,27 @@ func TestGenerateEnvoyFromConfigCIDRHTTPListener(t *testing.T) {
 			egress: []config.EgressRule{{
 				ToCIDR:  []string{"10.1.0.0/24"},
 				ToPorts: []config.PortRule{http("GET"), {Ports: tcp("80")}},
+			}},
+			wantForward: []string{},
+		},
+		"entry without ports in the same rule": {
+			egress: []config.EgressRule{{
+				ToCIDR:  []string{"10.1.0.0/24"},
+				ToPorts: []config.PortRule{http("GET"), {}},
+			}},
+			wantForward: []string{},
+		},
+		"entry for port 0 in the same rule": {
+			egress: []config.EgressRule{{
+				ToCIDR:  []string{"10.1.0.0/24"},
+				ToPorts: []config.PortRule{http("GET"), {Ports: []config.Port{{Port: "0"}}}},
+			}},
+			wantForward: []string{},
+		},
+		"entry for a range that holds port 80 in the same rule": {
+			egress: []config.EgressRule{{
+				ToCIDR:  []string{"10.1.0.0/24"},
+				ToPorts: []config.PortRule{http("GET"), {Ports: []config.Port{{Port: "70", EndPort: 90}}}},
 			}},
 			wantForward: []string{},
 		},

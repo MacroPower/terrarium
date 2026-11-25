@@ -343,24 +343,38 @@ Cilium allows them on every TCP port. Terrarium reads plain HTTP only on port 80
 and handles every other port of such a rule with a TLS listener. That listener
 terminates TLS only for a server name of a toFQDNs rule, so it cannot apply the
 HTTP rules of a CIDR rule. Two kinds of rules allow every connection to a port
-in both modes. Each lists the port for TCP, for ANY, or without a protocol:
+in both modes:
 
 - A rule with toPorts and no L3 selector that lists the port as `port`, without
-  `endPort`.
-- A toFQDNs rule with `matchPattern: "*"` that has no HTTP rules on the port.
+  `endPort`, for TCP, for ANY, or without a protocol.
+- A toFQDNs rule with `matchPattern: "*"` or `matchPattern: "**"` that allows
+  every domain on the port.
 
-Such a rule overrides the HTTP rules of the CIDR rule on its ports. Terrarium
-then accepts the policy and does not apply those HTTP rules. An entry that lists
-the port only for UDP does not open the port in either mode.
+A toFQDNs rule with `matchPattern: "*"` or `matchPattern: "**"` allows every
+domain on a port when it
+has no toPorts and no icmps. It also allows every domain on the port when one of
+its toPorts entries has no serverNames and has one of these forms:
+
+- The entry has no ports.
+- The entry covers the port for TCP, for ANY, or without a protocol. It lists
+  the port as a single port, inside a range, or as port 0.
+
+A rule of either kind overrides the HTTP rules of the CIDR rule on the port.
+Terrarium then accepts the policy and does not apply those HTTP rules. Entries
+of either kind that cover the port only for UDP do not override them in either
+mode. A rule with toPorts and no L3 selector that lists port 0 only for UDP is
+the exception. In proxy mode, that rule opens every port and overrides the HTTP
+rules, as the table of the toPorts-only entries shows.
 
 The modes differ for the other toPorts entries of a rule without an L3 selector.
 This table lists the ports that each entry opens for the HTTP rules of a CIDR
 rule:
 
-| Entry of the toPorts-only rule | Container mode | Proxy mode |
-| ------------------------------ | -------------- | ---------- |
-| A port with `endPort`          | The first port | None       |
-| No ports                       | None           | Every port |
+| Entry of the toPorts-only rule        | Container mode | Proxy mode |
+| ------------------------------------- | -------------- | ---------- |
+| A port with `endPort`                 | The first port | None       |
+| No ports                              | None           | Every port |
+| Port 0 for any protocol, UDP included | None           | Every port |
 
 When no rule opens the port in the mode that runs the policy, `terrarium proxy`
 and `terrarium generate` reject the policy.
@@ -383,12 +397,18 @@ Terrarium differs from Cilium for these requests on port 80:
 `terrarium proxy` does not see the destination address that a client intends,
 so it skips each rule with toCIDR or toCIDRSet and the HTTP rules of that rule.
 
-Another toPorts entry of the same rule can list the port for TCP, for ANY, or
-without a protocol. When that entry has no HTTP rules and no `serverNames`, it
-allows every connection to the port of the CIDRs, as in Cilium. Terrarium then
-does not apply the HTTP rules of the rule on that port. An entry that lists the
-port only for UDP allows UDP to the port. The HTTP rules then still apply to the
-TCP of the port.
+Another toPorts entry of the same CIDR rule can turn off the HTTP rules of the
+rule on a port. Such an entry has no HTTP rules and no serverNames, and it has
+one of these forms:
+
+- The entry has no ports.
+- The entry covers the port for TCP, for ANY, or without a protocol. It lists
+  the port as a single port, inside a range, or as port 0.
+
+That entry allows every connection to the port of the CIDRs, as in Cilium.
+Terrarium then does not apply the HTTP rules of the rule on that port. An entry
+that covers the port only for UDP allows UDP to the port. The HTTP rules then
+still apply to the TCP of the port.
 
 matchPattern selectors with wildcards in non-leading positions (e.g.,
 `api.*.example.com`, `*.ci*.io`, bare `*`) are rejected when L7 HTTP rules
@@ -813,14 +833,18 @@ the VM filters that TCP.
 
 ### egressDeny constraints
 
-Deny rules are enforced in nftables before traffic reaches Envoy, so they
-require explicit port matches and cannot use features that depend on L7
-inspection.
+The firewall enforces the egressDeny rules in nftables before traffic reaches
+Envoy, so a deny rule cannot use a feature that depends on L7 inspection.
+Terrarium rejects L7 rules and serverNames in a toPorts entry of an egressDeny
+rule. It also rejects toFQDNs in an egressDeny rule. The EgressDenyRule of
+Cilium does not have that field.
 
-serverNames on egressDeny toPorts entries is rejected. SNI is a TLS-layer
-concept not visible at the nftables stage; serverNames on deny rules would be
-silently ignored. Cilium's EgressDenyRule does not structurally have
-serverNames, so the scenario does not arise there.
+Deny rules do not need toPorts. Each egressDeny rule with CIDRs and without
+toPorts and icmps denies every protocol to its CIDRs.
+
+The nftables stage does not see SNI, which belongs to the TLS layer, so the
+firewall cannot match the serverNames of a deny rule. The EgressDenyRule of
+Cilium does not have serverNames, so the case does not arise there.
 
 ### Addresses of the host
 

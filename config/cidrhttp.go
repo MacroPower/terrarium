@@ -63,10 +63,11 @@ func (r *CIDRHTTPRegion) VirtualHostRule() ResolvedRule {
 //
 // A rule with toCIDR or toCIDRSet that allows the TCP of port 80
 // without HTTP rules also selects addresses. Such a rule has no
-// toPorts, or a toPorts entry for TCP port 80 without HTTP rules and
-// without serverNames, see [matchRuleForPort]. The region of an
-// address that such a rule selects has AllowAll set, so every request
-// to the address passes. Such a rule alone does not make a region.
+// toPorts, or a toPorts entry without HTTP rules and without
+// serverNames that covers the TCP of port 80, see [cidrAllowsPort].
+// The region of an address that such a rule selects has AllowAll set,
+// so every request to the address passes. Such a rule alone does not
+// make a region.
 //
 // The result is nil when the policy does not hold a rule with toCIDR
 // or toCIDRSet that applies HTTP rules on port 80, see [cidrHTTPRules].
@@ -74,12 +75,12 @@ func (r *CIDRHTTPRegion) VirtualHostRule() ResolvedRule {
 // on port 80, because the HTTP rules then do not deny a request. Two
 // kinds of rules allow every such request:
 //
-//   - A rule with toPorts and no L3 selector that lists port 80 for
-//     TCP, see [Config.OpensTCPPort].
-//   - A toFQDNs rule with matchPattern "*" that lists port 80 for TCP
-//     without HTTP rules.
+//   - A rule with toPorts and no L3 selector that opens the TCP of
+//     port 80, see [Config.OpensTCPPort].
+//   - A toFQDNs rule with matchPattern "*" or "**" that allows every
+//     domain on the TCP of port 80, see [Config.allowsEveryDomain].
 //
-// A rule that lists port 80 only for UDP does not allow a request.
+// A rule that covers port 80 only for UDP does not allow a request.
 func (c *Config) ResolveCIDRHTTPRegions(ctx context.Context) []CIDRHTTPRegion {
 	if c.OpensTCPPort(ctx, PlainHTTPPort) {
 		return nil
@@ -175,8 +176,9 @@ func (c *Config) cidrHTTPRegions(ctx context.Context) []CIDRHTTPRegion {
 // every connection to the port. The open argument holds the ports that
 // the rules with toPorts and no L3 selector open in the mode of the
 // caller. Terrarium drops the HTTP rules on those ports. A toFQDNs
-// rule with matchPattern "*" and without HTTP rules on the port also
-// allows every connection.
+// rule with matchPattern "*" or "**" that allows every domain on the
+// TCP of the port also allows every connection, see
+// [Config.allowsEveryDomain].
 func (c *Config) CheckCIDRL7Ports(ctx context.Context, open map[int]bool) error {
 	keeps := make(map[int]bool)
 
@@ -224,8 +226,14 @@ func (c *Config) CheckCIDRL7Ports(ctx context.Context, open map[int]bool) error 
 
 // allowsEveryDomain reports whether a toFQDNs rule allows every TCP
 // connection to port, whatever its server name or its Host header.
-// Such a rule has matchPattern "*" and lists the port for TCP without
-// HTTP rules, see [Config.ResolveRulesForPort].
+// Such a rule has matchPattern "*" or "**" and no icmps. It also has
+// no toPorts, or a toPorts entry without HTTP rules and without
+// serverNames that covers the TCP of port. An entry without ports
+// covers the TCP of every port. An entry with ports covers the TCP of
+// port when it lists port itself, a range that holds port, or port 0,
+// for TCP, for ANY, or without a protocol. An entry that lists one of
+// them only for UDP does not allow a TCP connection. See
+// [Config.ResolveRulesForPort].
 func (c *Config) allowsEveryDomain(ctx context.Context, port int) bool {
 	return slices.ContainsFunc(c.ResolveRulesForPort(ctx, port), func(r ResolvedRule) bool {
 		return r.Domain == "*" && !r.IsRestricted()
@@ -236,10 +244,12 @@ func (c *Config) allowsEveryDomain(ctx context.Context, port int) bool {
 // of port. The result is nil unless rule has toCIDR or toCIDRSet and a
 // toPorts entry with HTTP rules for the port.
 //
-// The result is also nil when another toPorts entry of rule lists the
-// port for TCP without HTTP rules and without serverNames. In Cilium
-// such an entry allows every connection to the port, so the HTTP rules
-// of the other entries do not deny a request. See [matchRuleForPort].
+// The result is also nil when another toPorts entry of rule has no
+// HTTP rules and no serverNames. That entry has no ports, or it covers
+// the port for TCP, for ANY, or without a protocol, as a single port,
+// inside a range, or as port 0. In Cilium such an entry allows every
+// connection to the port, so the HTTP rules of the other entries do
+// not deny a request. See [matchRuleForPort].
 func cidrHTTPRules(ctx context.Context, rule EgressRule, port int) []ResolvedHTTPRule {
 	if len(rule.ToFQDNs) > 0 || (len(rule.ToCIDR) == 0 && len(rule.ToCIDRSet) == 0) {
 		return nil

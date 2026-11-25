@@ -381,6 +381,50 @@ func TestGenerateProxyEnvoyFromConfig(t *testing.T) {
 				"mitm_*",
 			},
 		},
+		"cidr http rules beside toPorts entry with port 0": {
+			yaml: "egress:\n" +
+				"  - toPorts:\n" +
+				"      - ports:\n" +
+				"          - port: \"0\"\n" +
+				"            protocol: TCP\n" +
+				"  - toCIDR:\n" +
+				"      - 10.0.0.0/8\n" +
+				"    toPorts:\n" +
+				"      - ports:\n" +
+				"          - port: \"443\"\n" +
+				"        rules:\n" +
+				"          http:\n" +
+				"            - method: GET\n",
+			want: []string{
+				"name: open",
+			},
+			wantAbsent: []string{
+				"tls_internal_443",
+				"mitm_*",
+			},
+		},
+		"cidr http rules beside toPorts entry with port 0 for UDP": {
+			yaml: "egress:\n" +
+				"  - toPorts:\n" +
+				"      - ports:\n" +
+				"          - port: \"0\"\n" +
+				"            protocol: UDP\n" +
+				"  - toCIDR:\n" +
+				"      - 10.0.0.0/8\n" +
+				"    toPorts:\n" +
+				"      - ports:\n" +
+				"          - port: \"443\"\n" +
+				"        rules:\n" +
+				"          http:\n" +
+				"            - method: GET\n",
+			want: []string{
+				"name: open",
+			},
+			wantAbsent: []string{
+				"tls_internal_443",
+				"mitm_*",
+			},
+		},
 	}
 
 	for name, tt := range tests {

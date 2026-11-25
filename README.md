@@ -1114,16 +1114,21 @@ local service.
 
 Envoy does not apply the HTTP rules of a CIDR rule in these cases:
 
-- Another rule allows every HTTP request on port 80. Rules that
-  [open port 80](#open-tcp-ports), such as a rule that opens every TCP port,
-  allow every request. So does each `toFQDNs` rule with `matchPattern: "*"`
-  that lists port 80 for TCP, for ANY, or without a protocol, and has no HTTP
-  rules on the port. A rule that lists port 80 only for UDP does not allow a
-  request.
-- Another `toPorts` entry of the same rule lists port 80 for TCP, for ANY, or
-  without a protocol, and has no HTTP rules and no `serverNames`. That entry
-  allows every connection to port 80 of the CIDRs, as in Cilium. The CIDR
-  catch-all listener then forwards that TCP. An entry that lists port 80 only
+- A rule [opens port 80](#open-tcp-ports), such as a rule that opens every TCP
+  port. Envoy then allows every HTTP request on port 80. A rule that lists
+  port 80 only for UDP does not open the port.
+- A `toFQDNs` rule with `matchPattern: "*"` or `matchPattern: "**"` allows
+  every domain on port 80. Envoy then allows every HTTP request on port 80.
+  Such a rule has no `toPorts`
+  and no `icmps`, or it has a `toPorts` entry without `serverNames`. That entry
+  has no `ports`, or it covers port 80 as `port`, inside a port range, or as
+  port `0`, for TCP, for ANY, or without a protocol. A rule that covers port 80
+  only for UDP does not allow a request.
+- Another `toPorts` entry of the same rule has no HTTP rules and no
+  `serverNames`. That entry has no `ports`, or it covers port 80 as `port`,
+  inside a port range, or as port `0`, for TCP, for ANY, or without a protocol.
+  It allows every connection to port 80 of the CIDRs, as in Cilium. The CIDR
+  catch-all listener then forwards that TCP. An entry that covers port 80 only
   for UDP allows UDP to port 80 of the CIDRs. The HTTP rules then still apply
   to the TCP of port 80.
 

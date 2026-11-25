@@ -199,15 +199,21 @@ func (c *Config) TCPForwardHosts() []string {
 }
 
 // ResolveRulesForPort returns the resolved rules of the toFQDNs rules
-// for the TCP of a specific port. Only rules whose toPorts list the
-// given port for TCP or ANY (or that have no toPorts, meaning all
-// ports) are included. A rule that lists the port only for UDP does
-// not allow the TCP of the port, so the result leaves it out. Rules
-// with icmps allow only ICMP, so they match no port. L7 rules are
-// extracted only from matching [PortRule] entries. When the same
-// domain appears in multiple matching rules, L7 constraints are merged
-// using OR semantics; if any occurrence has no L7 rules, the merged
-// result has none (unrestricted wins).
+// for the TCP of a specific port. A rule adds its domains only when it
+// has no toPorts, or when one of its toPorts entries covers the TCP of
+// the port. An entry without ports covers the TCP of every
+// port. An entry with ports covers the TCP of the port when it lists
+// the port itself, a range that holds the port, or port 0, for TCP,
+// for ANY, or without a protocol. A rule that lists the port only for
+// UDP does not allow the TCP of the port, so the result leaves it out.
+// Rules with icmps allow only ICMP, so they do not match a port.
+//
+// The HTTP rules of the result come only from the [PortRule] entries
+// that cover the TCP of the port. When several rules name the same
+// domain, the domain gets the HTTP rules of each of them. So a request
+// passes when one of those rules allows it. When one of those rules
+// allows the domain on the port without HTTP rules, the domain has no
+// HTTP rules in the result.
 //
 // The result leaves out the rules with toCIDR or toCIDRSet. Such a
 // rule selects destination addresses and does not name a domain. See
@@ -336,10 +342,10 @@ func fqdnDomains(fqdns []FQDNSelector) []string {
 
 // matchRuleForPort determines whether an egress rule applies to the
 // TCP of the given port and collects L7 rules and serverNames from
-// matching toPorts entries. A toPorts entry matches when it lists the
-// port with protocol TCP or ANY, see [portRuleHasTCPPort]. The
-// callers build the TCP listeners of Envoy, so an entry that lists the
-// port only for UDP does not match.
+// matching toPorts entries. A toPorts entry matches when it covers the
+// TCP of the port, see [portRuleHasTCPPort]. The callers build the TCP
+// listeners of Envoy, so an entry that lists the port only for UDP
+// does not match.
 //
 // Two-way distinction for PortRule.Rules:
 //   - Rules == nil, Rules.HTTP == nil, or len(HTTP) == 0: plain L4, no L7
@@ -374,9 +380,9 @@ func matchRuleForPort(ctx context.Context, rule EgressRule, port int) (bool, boo
 	)
 
 	for _, pr := range rule.ToPorts {
-		// Only an entry that lists the port for TCP or ANY applies
-		// to the TCP of the port. A UDP entry for the port neither
-		// allows TCP nor cancels the HTTP rules of a TCP entry.
+		// Only an entry that covers the TCP of the port applies to
+		// that TCP. A UDP entry for the port neither allows TCP nor
+		// cancels the HTTP rules of a TCP entry.
 		if !portRuleHasTCPPort(ctx, pr, port) {
 			continue
 		}
@@ -452,16 +458,19 @@ func splitHeadersEntry(entry string) (string, string, bool) {
 	return name, value, hasValue
 }
 
-// portRuleHasTCPPort reports whether a [PortRule] contains a
-// TCP-compatible port entry matching the given port number. An entry is
-// TCP-compatible when its protocol is TCP, ANY, or empty (the default).
-// This prevents non-TCP entries (UDP) from nullifying TCP L7
-// rules during intra-rule L7 resolution, matching Cilium's per-(port,
-// protocol) L4Filter semantics.
+// portRuleHasTCPPort reports whether pr covers the TCP of port. A
+// [PortRule] without ports covers the TCP of every port. A [PortRule]
+// with ports covers the TCP of port when it lists port 0, port itself,
+// or a range that holds port. The protocol of that entry of Ports must
+// be TCP, ANY, or empty, and an empty protocol stands for ANY.
+//
+// A port that pr lists only for UDP does not count. So a UDP entry
+// does not cancel the HTTP rules that another [PortRule] of the same
+// rule applies to the TCP of the port. Cilium keeps one L4Filter for
+// each pair of a port and a protocol, with the same result.
 func portRuleHasTCPPort(ctx context.Context, pr PortRule, port int) bool {
 	if len(pr.Ports) == 0 {
-		// No ports list means L7-only toPorts entry, which is
-		// implicitly TCP (HTTP inspection requires TCP).
+		// An entry without ports allows every port.
 		return true
 	}
 
@@ -796,10 +805,11 @@ func (c *Config) ResolveOpenPortRules(ctx context.Context) []ResolvedOpenPort {
 }
 
 // ResolveOpenTCPPorts returns the ports of the TCP entries of
-// [Config.ResolveOpenPortRules]. An entry with protocol ANY is also a
-// TCP entry. For a range, the result holds only its first port. A rule
-// that lists a port only for UDP does not add the port. The result is
-// in port order and holds each port one time.
+// [Config.ResolveOpenPortRules]. A port with protocol ANY or without
+// a protocol also gives a TCP entry. For a range, the result holds
+// only its first port. A rule that lists a port only for UDP does not
+// add the port. The result is in port order and holds each port one
+// time.
 //
 // The TCP listeners of Envoy treat each port of the result as open.
 // See [Config.CheckCIDRL7Ports] for the HTTP rules of a rule with
@@ -821,12 +831,13 @@ func (c *Config) ResolveOpenTCPPorts(ctx context.Context) []int {
 }
 
 // OpensTCPPort reports whether a rule with toPorts and no L3 selector
-// allows every TCP connection to port. Such a rule lists the port with
-// protocol TCP or ANY, as a single port or inside a range, or it opens
-// every TCP port. A rule opens every TCP port when one of its toPorts
-// entries has an empty Ports list, or lists port 0 or a port that does
-// not resolve with protocol TCP or ANY. A rule that lists the port, or
-// port 0, only for UDP does not allow its TCP.
+// allows every TCP connection to port. Such a rule lists the port for
+// TCP, for ANY, or without a protocol, as a single port or inside a
+// range, or it opens every TCP port. A rule opens every TCP port when
+// one of its toPorts entries has an empty Ports list. So does a rule
+// that lists port 0 or a port that does not resolve for TCP, for ANY,
+// or without a protocol. A rule that lists the port, or port 0, only
+// for UDP does not allow its TCP.
 func (c *Config) OpensTCPPort(ctx context.Context, port int) bool {
 	if c.opensEveryTCPPort(ctx) {
 		return true
@@ -871,12 +882,12 @@ func (c *Config) opensEveryTCPPort(ctx context.Context) bool {
 // ResolveOpenPortListeners returns the TCP ports whose per-port
 // listener of Envoy forwards every connection to its original
 // destination. A rule with toPorts and no L3 selector opens such a
-// port when it lists the port as a single port, with protocol TCP or
-// ANY and without endPort. The rule allows every TCP connection to
-// the port, to each address that the host does not own. So the
-// listener forwards a connection whether or not it is TLS, and it
-// does not match a server name. The result is in port order and holds
-// each port one time.
+// port when it lists the port as a single port without endPort, for
+// TCP, for ANY, or without a protocol. The rule allows every TCP
+// connection to the port, to each address that the host does not own.
+// So the listener forwards a connection whether or not it is TLS, and
+// it does not match a server name. The result is in port order and
+// holds each port one time.
 //
 // The firewall sends the TCP of the port to the listener only when
 // the destination is an address that the host does not own. The

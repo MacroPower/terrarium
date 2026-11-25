@@ -136,9 +136,10 @@ func partitionCIDRs(selectors []cidrSelector) []cidrPart {
 
 // cidrAllowsPort reports whether rule has toCIDR or toCIDRSet and
 // allows the TCP of port without HTTP rules and without serverNames.
-// Such a rule has no toPorts, or a toPorts entry that lists the port
-// for TCP without HTTP rules and without serverNames. See
-// [matchRuleForPort].
+// Such a rule has no toPorts and no icmps, or a toPorts entry without
+// HTTP rules and without serverNames. That entry has no ports, or it
+// covers the port for TCP, for ANY, or without a protocol, as a single
+// port, inside a range, or as port 0. See [matchRuleForPort].
 func cidrAllowsPort(ctx context.Context, rule EgressRule, port int) bool {
 	if len(rule.ToFQDNs) > 0 || (len(rule.ToCIDR) == 0 && len(rule.ToCIDRSet) == 0) {
 		return false
