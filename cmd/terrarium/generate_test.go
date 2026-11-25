@@ -2358,15 +2358,17 @@ func TestGenerateEnvoyFromConfigOpenPortListener(t *testing.T) {
 // TestGenerateEnvoyFromConfigUnrestrictedListeners checks the
 // listeners of ports 443 and 80 in the bootstrap of an unrestricted
 // policy. Such a policy allows every TCP connection. So each of the
-// two listeners forwards a connection that it does not read as TLS or
-// as HTTP to its original destination.
+// two listeners forwards every connection to its original
+// destination.
 //
 // The listener of port 443 is the listener of an open port. The
 // listener of port 80 has a chain with an HTTP connection manager and
 // a default chain. The first chain takes the connections that the
-// http_inspector listener filter reads as HTTP, and the default chain
-// takes every other connection. Both listeners stop the wait of their
-// listener filters, so that a server can send first.
+// http_inspector listener filter reads as HTTP/1.1 or as HTTP/2, and
+// the default chain takes every other connection. The routes of the
+// connection manager forward to the original destination, so the Host
+// header of a request does not select the server. Both listeners stop
+// the wait of their listener filters, so that a server can send first.
 func TestGenerateEnvoyFromConfigUnrestrictedListeners(t *testing.T) {
 	t.Parallel()
 
@@ -2413,9 +2415,9 @@ func TestGenerateEnvoyFromConfigUnrestrictedListeners(t *testing.T) {
 					"envoy.filters.listener.original_dst",
 					"envoy.filters.listener.http_inspector",
 					"application_protocols:\n",
-					"- http/1.0\n",
 					"- http/1.1\n",
 					"- h2c\n",
+					"name: open\n",
 				},
 			} {
 				for _, part := range append(want,
@@ -2425,6 +2427,15 @@ func TestGenerateEnvoyFromConfigUnrestrictedListeners(t *testing.T) {
 					assert.Contains(t, text[name], part, "listener %s", name)
 				}
 			}
+
+			// The connection manager answers an HTTP/1.0 request
+			// without a Host header with status 400, so its chain
+			// does not take HTTP/1.0. No route of the listener
+			// resolves the Host header of a request.
+			assert.NotContains(t, text["http_forward"], "http/1.0")
+			assert.NotContains(t, text["http_forward"], "dynamic_forward_proxy_cluster")
+			assert.Equal(t, 3, strings.Count(text["http_forward"], "cluster: original_dst\n"),
+				"the two routes of the connection manager and the TCP proxy")
 		})
 	}
 }

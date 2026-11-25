@@ -873,7 +873,9 @@ func (m *Tests) TestEgressMultipleRules(ctx context.Context) error {
 // TestEgressUnrestricted verifies that when no egress rules are present, all
 // traffic is unrestricted. The policy allows every TCP connection, so plain
 // HTTP passes on port 443 and TLS passes on port 80. Envoy forwards those
-// connections to their original destination.
+// connections to their original destination. Envoy also forwards the HTTP of
+// port 80 to the original destination of its connection. So a request passes
+// when its Host header names a host that DNS does not resolve.
 //
 //	dagger call -m ci/tests test-egress-unrestricted
 func (m *Tests) TestEgressUnrestricted(ctx context.Context) error {
@@ -889,6 +891,8 @@ func (m *Tests) TestEgressUnrestricted(ctx context.Context) error {
 			httpAllowed("https://target-deny:443/", "unrestricted: HTTPS to target-deny"),
 			httpAllowed("http://target-swapped:443/", "unrestricted: plain HTTP to port 443"),
 			httpAllowed("https://target-swapped:80/", "unrestricted: TLS to port 80"),
+			l7BodyWithHeader("http://target-allow:80/", "GET", "Host: unresolved.invalid", "OK",
+				"unrestricted: HTTP with a Host header that DNS does not resolve reaches target-allow"),
 		),
 	).run(ctx)
 }

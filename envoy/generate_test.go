@@ -2,6 +2,7 @@ package envoy_test
 
 import (
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -480,9 +481,10 @@ func TestBuildOpenPortListener(t *testing.T) {
 
 // TestBuildUnrestrictedHTTPListener checks the listener for the TCP
 // of port 80 under an unrestricted policy. Such a policy allows every
-// TCP connection. So the listener serves HTTP with a connection
-// manager, and it forwards every other connection to its original
-// destination.
+// TCP connection. So both chains of the listener forward to the
+// original destination of a connection. The connection manager serves
+// HTTP/1.1 and HTTP/2 without TLS, and the TCP proxy forwards every
+// other connection.
 func TestBuildUnrestrictedHTTPListener(t *testing.T) {
 	t.Parallel()
 
@@ -511,25 +513,35 @@ func TestBuildUnrestrictedHTTPListener(t *testing.T) {
 	assert.True(t, l.ContinueOnListenerFiltersTimeout)
 
 	// The chain of the connection manager takes only the connections
-	// that start with an HTTP request.
+	// that start with an HTTP/1.1 request or with the preface of
+	// HTTP/2. The connection manager answers an HTTP/1.0 request
+	// without a Host header with status 400. So a connection that
+	// starts with an HTTP/1.0 request uses the default chain.
 	assert.Nil(t, l.FilterChainMatcher)
 	require.Len(t, l.FilterChains, 1)
 
 	httpChain := l.FilterChains[0]
 
 	require.NotNil(t, httpChain.FilterChainMatch)
-	assert.Equal(t, []string{"http/1.0", "http/1.1", "h2c"}, httpChain.FilterChainMatch.ApplicationProtocols)
+	assert.Equal(t, []string{"http/1.1", "h2c"}, httpChain.FilterChainMatch.ApplicationProtocols)
 	assert.Empty(t, httpChain.FilterChainMatch.PrefixRanges)
 
 	httpYAML := marshalYAML(t, httpChain)
 
 	assert.Contains(t, httpYAML, "envoy.filters.network.http_connection_manager\n")
 	assert.Contains(t, httpYAML, "stat_prefix: http_forward\n")
-	assert.Contains(t, httpYAML, "cluster: dynamic_forward_proxy_cluster\n")
 	assert.Contains(t, httpYAML, "log_name: http_forward\n")
 	assert.NotContains(t, httpYAML, "prefix_ranges")
-	assert.NotContains(t, httpYAML, "original_dst")
 	assert.NotContains(t, httpYAML, "status: 403")
+
+	// The virtual host forwards each request to the original
+	// destination of its connection. A route to the dynamic forward
+	// proxy cluster sends the request to the server that the Host
+	// header names.
+	assert.Contains(t, httpYAML, "name: open\n")
+	assert.Equal(t, 2, strings.Count(httpYAML, "cluster: original_dst\n"),
+		"the gRPC route and the route of every other request")
+	assert.NotContains(t, httpYAML, "dynamic_forward_proxy_cluster")
 
 	// The default chain takes every other connection, and its TCP
 	// proxy forwards through the original_dst cluster.

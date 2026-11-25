@@ -887,13 +887,14 @@ catch-all TCP proxy does with a connection:
 | Unrestricted | Forwards the connection to its original destination |
 
 Unrestricted policies allow every TCP connection, so their listeners of ports
-443 and 80 do not reject the TCP that is not TLS or not HTTP. This table lists
-how Envoy handles the TCP of those ports under an unrestricted policy:
+443 and 80 forward each connection to its original destination. That
+destination is the address that the client connected to. This table lists how
+Envoy handles the TCP of those ports under an unrestricted policy:
 
-| Port | Envoy listener                                  | Envoy forwards                                                                                           |
-| ---- | ----------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| 443  | The listener of an open TCP port, on port 15443 | Each connection, to its original destination                                                             |
-| 80   | HTTP forward, on port 15080                     | Each HTTP request, to the server of its Host header. Every other connection, to its original destination |
+| Port | Envoy listener                                  | Envoy reads for the access log                     |
+| ---- | ----------------------------------------------- | -------------------------------------------------- |
+| 443  | The listener of an open TCP port, on port 15443 | The server name of a TLS connection                |
+| 80   | HTTP forward, on port 15080                     | Each request of HTTP/1.1 and of HTTP/2 without TLS |
 
 The listener of port 443 is the listener of an [open TCP port](#open-tcp-ports).
 The firewall sends the TCP of both ports to those listeners for every
@@ -903,8 +904,16 @@ read the first bytes that the client sends:
 - The listener of port 443 reads the server name of a TLS connection for the
   access log. It does not resolve that name.
 - The listener of port 80 reads a connection as HTTP when its first bytes start
-  an HTTP/1.0 request, an HTTP/1.1 request, or an HTTP/2 connection without
-  TLS.
+  an HTTP/1.1 request or an HTTP/2 connection without TLS. Envoy then records
+  one HTTP event for each request of the connection. It sends each request to
+  the original destination of the connection and does not resolve the Host
+  header. So a request passes when its Host header names a host that DNS does
+  not resolve, such as a name from `/etc/hosts`. Envoy answers a request
+  without a Host header on such a connection with status 400.
+- The listener of port 80 forwards the bytes of every other connection and
+  records one TCP event for it. Those connections include each connection whose
+  first bytes start an HTTP/1.0 request. So an HTTP/1.0 request without a Host
+  header reaches the server.
 - Each of the two listeners waits at most one second for those bytes. So in a
   protocol where the server sends first, such as SMTP, Envoy connects to the
   server one second after the client connects to Envoy.

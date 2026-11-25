@@ -297,12 +297,14 @@ func (a alsConfig) tcpListenerLog(logName string) []envoy.AccessLog {
 // does not hold a listener that reads only TLS or only HTTP. The
 // listener of port 443 is the listener of an open port, which forwards
 // every connection to its original destination. The listener of port
-// 80 is the listener of [envoy.BuildUnrestrictedHTTPListener]. It
-// forwards each HTTP request to the server that its Host header names,
-// and every other connection to its original destination. The
-// firewall sends the TCP of both ports to those listeners for every
-// destination address. It rejects the TCP of Envoy to their ports on
-// each address of the host.
+// 80 is the listener of [envoy.BuildUnrestrictedHTTPListener], which
+// also forwards every connection to its original destination. Its
+// HTTP connection manager serves HTTP/1.1 and HTTP/2 without TLS, so
+// each of those requests has an HTTP access log entry. The Host
+// header of a request does not select the server there. The firewall
+// sends the TCP of both ports to those listeners for every destination
+// address. It rejects the TCP of Envoy to their ports on each address
+// of the host.
 //
 // When a rule with toCIDR or toCIDRSet applies HTTP rules on port 80,
 // the bootstrap holds the listener of [envoy.BuildCIDRHTTPListener] on

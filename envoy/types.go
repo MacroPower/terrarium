@@ -195,9 +195,9 @@ type filterChain struct {
 // to the listener.
 //
 // A chain with ApplicationProtocols takes only a connection for which
-// a listener filter detected one of those protocols. The
-// http_inspector listener filter detects the protocols of
-// [httpApplicationProtocols].
+// a listener filter detected one of those protocols. The listener
+// filter of [httpInspectorListenerFilter] detects the protocols of
+// plain HTTP.
 type filterChainMatch struct {
 	PrefixRanges         []cidrRange `yaml:"prefix_ranges,omitempty"`
 	ApplicationProtocols []string    `yaml:"application_protocols,omitempty"`

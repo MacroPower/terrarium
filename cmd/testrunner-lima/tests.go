@@ -1236,7 +1236,10 @@ egress:
 	// HTTP passes on port 443 and TLS passes on port 80. Envoy forwards
 	// those connections to their original destination. The nginx of
 	// the VM holds ports 80 and 443 of the VM, so the service with the
-	// swapped ports runs on the remote host.
+	// swapped ports runs on the remote host. Envoy also forwards the
+	// HTTP of port 80 to the original destination of its connection.
+	// So a request passes when its Host header names a host that DNS
+	// does not resolve.
 	{
 		name:   "vm-unrestricted",
 		config: ``,
@@ -1252,6 +1255,8 @@ egress:
 			httpAllowed("https://target-deny:443/", "unrestricted: HTTPS to target-deny"),
 			httpAllowed("http://target-swapped:443/", "unrestricted: plain HTTP to port 443"),
 			httpAllowed("https://target-swapped:80/", "unrestricted: TLS to port 80"),
+			l7BodyWithHeader("http://target-allow:80/", "GET", "Host: unresolved.invalid", "OK",
+				"unrestricted: HTTP with a Host header that DNS does not resolve reaches target-allow"),
 		},
 	},
 	{
