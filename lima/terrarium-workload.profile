@@ -16,6 +16,7 @@ profile terrarium.workload flags=(attach_disconnected,mediate_deleted) {
   # bpf, checkpoint_restore, linux_immutable, sys_time, audit_control,
   # wake_alarm, block_suspend, ipc_owner, mknod, audit_read, sys_pacct.
   # AppArmor's implicit-deny handles them once any capability rule exists.
+  # A deny rule below covers dac_read_search.
   #
   # Granted caps that deserve a closer look -- each is backstopped by a
   # stricter in-profile rule so the workload cannot escalate beyond its
@@ -50,7 +51,6 @@ profile terrarium.workload flags=(attach_disconnected,mediate_deleted) {
   #   leaks).
   capability chown,
   capability dac_override,
-  capability dac_read_search,
   capability fowner,
   capability fsetid,
   capability kill,
@@ -69,6 +69,19 @@ profile terrarium.workload flags=(attach_disconnected,mediate_deleted) {
   capability lease,
   capability syslog,
   capability audit_write,
+
+  # dac_read_search lets open_by_handle_at(2) decode a file handle on
+  # the mount of any descriptor, such as the /dev/null that a workload
+  # inherits as its standard input. That mount belongs to the mount
+  # namespace of the caller of `terrarium jail`, so the decoded
+  # directory leads to the /dev/pts of the caller and to the terminals
+  # of other sessions. Without dac_read_search, the kernel decodes a
+  # handle only for a holder of sys_admin, which this profile omits.
+  # dac_override still lets root read and search every path that the
+  # file rules allow. The kernel asks for dac_read_search before it asks
+  # for dac_override, and the deny rule keeps AppArmor from logging a
+  # denial for each of those reads.
+  deny capability dac_read_search,
 
   # --- File baseline: broad read, same-profile exec. Reads are gated by
   # the targeted denies below (AppArmor's deny precedence ensures
@@ -149,6 +162,11 @@ profile terrarium.workload flags=(attach_disconnected,mediate_deleted) {
 
   # --- Mount / kernel-path writes (cap deny is handled by the allow-list
   # omission; these are the path-side complements).
+  #
+  # `terrarium jail` mounts a devpts instance on each devpts mount before
+  # it enters this profile. The instance hides the pseudoterminals of
+  # other sessions, which `/** r` lets a root workload read. The mount
+  # denies and the omission of sys_admin keep the instance in place.
   deny mount,
   deny remount,
   deny umount,

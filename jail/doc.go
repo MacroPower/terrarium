@@ -23,6 +23,72 @@
 // write to the attribute files of another thread, such as the files of
 // the thread group leader in /proc/self/attr.
 //
+// # Terminals
+//
+// [Exec] hides the pseudoterminals of other sessions from the workload.
+// The workload profile lets a root process read every file, and a read
+// of another session's pseudoterminal takes the input that a user types
+// there. A rule of the profile names a path, and it cannot tell the
+// pseudoterminal of another session from one that the workload
+// allocates. So Exec uses a mount namespace instead of a rule.
+//
+// Before Exec arms the transition, it moves the locked thread into a
+// mount namespace of its own. It makes each mount of that namespace
+// private and mounts a devpts instance on each devpts mount, such as
+// /dev/pts. The workload keeps the terminal that it inherits as an
+// open descriptor, and /dev/ptmx allocates its pseudoterminals in the
+// instance of the workload. Some container runtimes, such as LXC, bind
+// the multiplexer node /dev/pts/ptmx of an instance to /dev/ptmx. Exec
+// binds the multiplexer node of the new instance over each such mount.
+// The profile denies mount and umount, so the workload cannot uncover
+// the instance of the caller.
+//
+// The profile also denies CAP_DAC_READ_SEARCH. Each descriptor that
+// the workload inherits, such as /dev/null on its standard input,
+// stays on a mount of the mount namespace of the caller. With
+// CAP_DAC_READ_SEARCH, open_by_handle_at(2) opens a directory of that
+// mount, and a path from that directory leads to the terminals of the
+// caller. CAP_DAC_OVERRIDE still lets a root workload read each file
+// that the file rules of the profile allow.
+//
+// The mount namespace has these consequences:
+//
+//   - The caller needs CAP_SYS_ADMIN, and its root directory must be a
+//     mount point.
+//   - Exec returns [ErrInheritedDirectory] when a directory descriptor
+//     stays open across execve. It returns the same error when the
+//     working directory is on a devpts mount, is outside the root
+//     directory, or no longer exists. It also returns the error when
+//     another mount covers the working directory. A path relative to
+//     such a directory can lead to the terminals of the caller.
+//   - Each devpts instance takes the owner and the group of the mount
+//     that it covers. It leaves out an owner or a group that the user
+//     namespace of the caller does not map. Each pseudoterminal that
+//     the workload allocates then takes the owner or the group of the
+//     process that allocates it. Exec returns an error when the
+//     instance shows another owner or group than the mount that it
+//     covers. That error can occur only in a user namespace whose
+//     parent is not the initial user namespace.
+//   - The inherited terminal does not have a path in the /dev/pts of
+//     the workload, so ttyname(3) fails for it.
+//   - The workload does not see a mount or an unmount that another
+//     mount namespace performs after Exec.
+//   - Exec covers only the devpts mounts under the root directory of
+//     the caller. When the caller runs in a chroot, a devpts mount
+//     outside the chroot stays uncovered. The profile grants
+//     CAP_SYS_CHROOT, so a root workload can leave the chroot and open
+//     the pseudoterminals there.
+//   - Exec covers the devpts mounts of a whole instance and of its
+//     multiplexer node only. A mount of one pseudoterminal keeps its
+//     path, such as the pseudoterminal that a container runtime binds
+//     to /dev/console. So a root workload can read that terminal.
+//   - Exec hides pseudoterminals only. The device nodes of other
+//     terminals, such as the serial console /dev/ttyS0 and the virtual
+//     console /dev/tty1, are not on a devpts mount.
+//   - The namespace does not separate one workload from another. The
+//     profile lets workloads trace each other, so a workload can open
+//     the terminal of another workload through /proc/<pid>/fd.
+//
 // Composition constraints:
 //
 //   - Call [Exec] before any privilege drop. Once terrarium init has

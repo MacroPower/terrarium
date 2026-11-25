@@ -15,7 +15,8 @@ import (
 // jailChangeProfile is the hidden "jail" subcommand entrypoint.
 // It is dispatched from [main] before cobra setup so the
 // per-thread AppArmor transition is not migrated across OS
-// threads by the Go runtime.
+// threads by the Go runtime. The mount namespace that [jail.Exec]
+// creates also belongs to that one thread.
 //
 // This function does not return on success (it calls execve).
 func jailChangeProfile(args []string) {

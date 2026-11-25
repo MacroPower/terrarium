@@ -3,8 +3,10 @@
 package jail_test
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -57,6 +59,8 @@ type fixtureOpts struct {
 type fixture struct {
 	cfg         *jail.Config
 	execPayload []byte
+	// procRoot is the fake /proc tree of the fixture.
+	procRoot string
 	// binPath is an executable file inside the fixture's tempdir
 	// that tests can pass to exec() without relying on the host PATH.
 	binPath string
@@ -169,6 +173,7 @@ func newFixture(t *testing.T, opts fixtureOpts) *fixture {
 
 	f.cfg = cfg
 	f.binPath = binPath
+	f.procRoot = procRoot
 	f.threadAttrDir = threadAttrDir
 	f.leaderAttrDir = leaderAttrDir
 
@@ -371,6 +376,114 @@ func TestExecPreflight(t *testing.T) {
 			"arming payload must use the 'exec' verb for deferred transitions")
 	})
 
+	t.Run("isolates-terminals-before-arming", func(t *testing.T) {
+		t.Parallel()
+
+		var calls []string
+
+		f := newFixture(t, fixtureOpts{
+			currentLabel: "unconfined\n",
+			profileNames: []string{"terrarium.workload"},
+			attrWriteFn: func(_ int, p []byte) (int, error) {
+				calls = append(calls, "arm")
+
+				return len(p), nil
+			},
+			execveFn: func(_ string, _, _ []string) error {
+				calls = append(calls, "execve")
+
+				return unix.ENOEXEC
+			},
+		})
+
+		f.cfg.SetIsolate(func(procRoot string) error {
+			calls = append(calls, "isolate "+procRoot)
+
+			return nil
+		})
+
+		err := jail.InternalExec(f.cfg, jail.Options{Profile: "terrarium.workload"}, []string{f.binPath})
+		require.ErrorIs(t, err, unix.ENOEXEC)
+
+		// The workload must not run before the mount namespace hides
+		// the terminals, and the profile denies the mount afterward.
+		assert.Equal(t, []string{"isolate " + f.procRoot, "arm", "execve"}, calls)
+	})
+
+	t.Run("isolation-error-stops-before-arming", func(t *testing.T) {
+		t.Parallel()
+
+		f := newFixture(t, fixtureOpts{
+			currentLabel: "unconfined\n",
+			profileNames: []string{"terrarium.workload"},
+		})
+
+		errIsolate := errors.New("isolate")
+
+		f.cfg.SetIsolate(func(string) error { return errIsolate })
+
+		err := jail.InternalExec(f.cfg, jail.Options{Profile: "terrarium.workload"}, []string{f.binPath})
+
+		require.ErrorIs(t, err, errIsolate)
+		require.ErrorContains(t, err, "isolating terminals")
+		assert.Empty(t, f.execPayload, "the transition must not be armed without the isolation")
+		assert.Equal(t, 0, f.execveCalls, "execve must not run without the isolation")
+	})
+
+	// A preflight error leaves the calling thread in its mount
+	// namespace.
+	preflightErrors := map[string]struct {
+		err   error
+		opts  fixtureOpts
+		empty bool
+	}{
+		"profile-not-loaded": {
+			opts: fixtureOpts{currentLabel: "unconfined\n", omitProfilesDir: true},
+			err:  jail.ErrProfileNotLoaded,
+		},
+		"already-confined": {
+			opts: fixtureOpts{
+				currentLabel: "terrarium.workload (enforce)\n",
+				profileNames: []string{"terrarium.workload"},
+			},
+			err: jail.ErrAlreadyConfined,
+		},
+		"no-command": {
+			opts: fixtureOpts{
+				currentLabel: "unconfined\n",
+				profileNames: []string{"terrarium.workload"},
+			},
+			empty: true,
+			err:   jail.ErrNoCommand,
+		},
+	}
+
+	for name, tc := range preflightErrors {
+		t.Run("no-isolation-after-preflight-error/"+name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newFixture(t, tc.opts)
+
+			isolated := false
+
+			f.cfg.SetIsolate(func(string) error {
+				isolated = true
+
+				return nil
+			})
+
+			argv := []string{f.binPath}
+			if tc.empty {
+				argv = nil
+			}
+
+			err := jail.InternalExec(f.cfg, jail.Options{Profile: "terrarium.workload"}, argv)
+
+			require.ErrorIs(t, err, tc.err)
+			assert.False(t, isolated)
+		})
+	}
+
 	t.Run("ErrNoCommand-single-empty-arg", func(t *testing.T) {
 		t.Parallel()
 
@@ -561,6 +674,17 @@ func TestProfileLoaded(t *testing.T) {
 	}
 }
 
+// TestDefaultConfigIsolatesTerminals verifies that [jail.Exec] calls
+// [jail.IsolateTerminals], which the fixtures of the other tests
+// replace.
+func TestDefaultConfigIsolatesTerminals(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t,
+		reflect.ValueOf(jail.IsolateTerminals).Pointer(),
+		reflect.ValueOf(jail.DefaultIsolate()).Pointer())
+}
+
 // TestSentinelErrorsDistinct verifies each exported sentinel is a
 // distinct error value so callers can discriminate with [errors.Is].
 func TestSentinelErrorsDistinct(t *testing.T) {
@@ -571,6 +695,7 @@ func TestSentinelErrorsDistinct(t *testing.T) {
 		jail.ErrAlreadyConfined,
 		jail.ErrProfileNotLoaded,
 		jail.ErrNoCommand,
+		jail.ErrInheritedDirectory,
 	}
 
 	for i, a := range sentinels {

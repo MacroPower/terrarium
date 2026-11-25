@@ -31,6 +31,15 @@ var (
 
 	// ErrNoCommand indicates [Exec] was called with an empty argv.
 	ErrNoCommand = errors.New("no command specified")
+
+	// ErrInheritedDirectory indicates that the caller holds a
+	// directory through which the workload can open the terminals of
+	// the caller's mount namespace. The directory is an open
+	// descriptor that stays open across execve, or it is the working
+	// directory. The working directory gets the error when it is on a
+	// devpts mount or outside the root directory, when another mount
+	// covers it, or when it no longer exists.
+	ErrInheritedDirectory = errors.New("inherited directory reaches the terminals of the caller")
 )
 
 // Options controls the AppArmor transition performed by [Exec].
@@ -53,6 +62,12 @@ type config struct {
 	// uses [unix.Exec].
 	execve func(path string, argv, envv []string) error
 
+	// Called before the arming write to hide the terminals of other
+	// sessions from the workload. It takes procRoot. Tests override
+	// it, because production moves the calling thread into a new
+	// mount namespace.
+	isolate func(procRoot string) error
+
 	procRoot     string
 	apparmorRoot string
 }
@@ -63,16 +78,26 @@ func defaultConfig() *config {
 		apparmorRoot: "/sys/kernel/security/apparmor",
 		write:        unix.Write,
 		execve:       unix.Exec,
+		isolate:      isolateTerminals,
 	}
 }
 
-// Exec performs the AppArmor preflight checks, arms a deferred
-// profile transition on the current thread, and then calls execve
-// to replace the process with argv[0]. The caller must hold
-// [runtime.LockOSThread] before calling Exec.
+// Exec replaces the process with argv[0] under the profile of opts. It
+// runs these steps in order:
+//
+//  1. It performs the AppArmor preflight checks.
+//  2. It moves the current thread into a mount namespace that hides the
+//     pseudoterminals of other sessions.
+//  3. It arms a deferred profile transition on the thread.
+//  4. It calls execve.
+//
+// The caller must hold [runtime.LockOSThread] before calling Exec, and
+// it needs CAP_SYS_ADMIN to create the mount namespace.
 //
 // On success Exec does not return. On failure it returns a wrapped
-// sentinel error from this package or a syscall error.
+// sentinel error from this package or a syscall error. The current
+// thread might then be in the new mount namespace. So the caller must
+// exit the process or end the goroutine without unlocking the thread.
 func Exec(opts Options, argv []string) error {
 	return exec(defaultConfig(), opts, argv)
 }
@@ -104,6 +129,11 @@ func exec(cfg *config, opts Options, argv []string) error {
 	bin, err := lookpath.Find(argv[0])
 	if err != nil {
 		return fmt.Errorf("resolving %s: %w", argv[0], err)
+	}
+
+	err = cfg.isolate(cfg.procRoot)
+	if err != nil {
+		return fmt.Errorf("isolating terminals: %w", err)
 	}
 
 	err = changeOnExec(cfg, opts.Profile)

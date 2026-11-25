@@ -1811,11 +1811,13 @@ absent, so AppArmor's implicit-deny handles them (nftables mutation, for
 example, requires `CAP_NET_ADMIN` and is blocked by that omission).
 
 Granted caps include `net_bind_service`, `net_raw`, `sys_resource`,
-`sys_ptrace`, `syslog`, and `perfmon` (plus the usual DAC/kill/setuid
-set) so same-profile debugging, kernel-log observability, and userspace
-profiling keep working; cross-profile ptrace and writes to the sysctls
-that widen ptrace/dmesg/perf access for unconfined neighbors remain
-denied. See `lima/terrarium-workload.profile` for the authoritative list.
+`sys_ptrace`, `syslog`, and `perfmon`, plus `dac_override`, `kill`, `setuid`,
+and the rest of the usual root set. So same-profile debugging, kernel-log
+observability, and userspace profiling keep working. Cross-profile ptrace and
+writes to the sysctls that widen ptrace, dmesg, or perf access for unconfined
+neighbors remain denied. The profile denies `dac_read_search`, and
+[Terminals](#terminals) gives the reason. See
+`lima/terrarium-workload.profile` for the authoritative list.
 
 The profile also denies the `packet`, `xdp`, `llc`, and `pppox` socket
 families, because no policy evaluates the frames of
@@ -1834,10 +1836,21 @@ D-Bus socket. So they cannot stop `terrarium.service` or start a unit that
 runs outside the profile. [Unix sockets](#unix-sockets) describes the rules
 for every other unix socket.
 
-Requirements: Linux 6.17 or later with AppArmor enabled, the AppArmor tools
-at version 5.0 or later, and the `terrarium.workload` profile loaded. The
-kernel command line must also hold `lockdown=integrity`, because lockdown
-backstops the `/dev/mem` and module-load denies. On NixOS:
+Workloads also cannot open the pseudoterminal of another session, because
+`terrarium jail` starts each workload in a mount namespace of its own.
+[Terminals](#terminals) describes what the workload finds there.
+
+`terrarium jail` has these requirements:
+
+- Linux 6.17 or later with AppArmor enabled.
+- The AppArmor tools at version 5.0 or later.
+- The `terrarium.workload` profile, loaded into the kernel.
+- A caller that is root or holds `CAP_SYS_ADMIN`, because `terrarium jail`
+  creates a mount namespace.
+- `lockdown=integrity` on the kernel command line, because lockdown backstops
+  the `/dev/mem` and module-load denies.
+
+On NixOS:
 
 ```nix
 security.apparmor = {
@@ -1851,6 +1864,82 @@ An example profile ships at `lima/terrarium-workload.profile`. Because
 `lockdown=integrity` is a boot parameter, activating it requires a fresh
 boot with the new kernel command line -- `nixos-rebuild switch` alone
 does not reload it.
+
+#### Terminals
+
+A workload cannot open the pseudoterminal of another session, such as the
+terminal of an SSH login. The profile lets a root workload read every file, and
+a read of another session's terminal takes the lines that the user types there.
+So `terrarium jail` starts the workload in a mount namespace of its own and
+mounts a devpts instance on each devpts mount, such as `/dev/pts`. The
+following table lists what the workload finds for each terminal.
+
+| Terminal                                                                           | Workload                                                        |
+| ---------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| The terminal that the workload inherits                                            | Stays open, and stays the controlling terminal                  |
+| Pseudoterminals of other sessions in `/dev/pts`                                    | Do not have a path, so an open fails with `ENOENT`              |
+| Pseudoterminals that the workload allocates                                        | Have a path only in the `/dev/pts` of that workload             |
+| A pseudoterminal on a mount of its own node, such as `/dev/console` in a container | Keeps its path, so a root workload can still read it            |
+| Other terminals, such as `/dev/ttyS0` and `/dev/tty1`                              | Keep their device nodes, so a root workload can still read them |
+
+`terrarium jail` covers the devpts mounts of a whole instance and of its
+multiplexer node only. Container runtimes mount one node of an instance when
+they bind a pseudoterminal to `/dev/console`. LXC also binds pseudoterminals to
+`/dev/tty1` and the other console devices of a container. LXC binds the
+multiplexer node `/dev/pts/ptmx` to `/dev/ptmx` as well. `terrarium jail` binds
+the multiplexer node of the new instance over that mount, so the workload
+allocates its pseudoterminals in its own instance.
+
+The workload cannot remove the devpts instance, because the profile denies
+`mount` and `umount` and does not grant `sys_admin`. To allocate a
+pseudoterminal, the workload needs profile rules that grant `rw` on
+`/dev/ptmx` and on the paths in `/dev/pts`.
+
+The profile denies `dac_read_search`, so the workload cannot reach the
+terminals of the caller through a file handle. Each descriptor that the
+workload inherits, such as `/dev/null` on its standard input, stays on a mount
+of the mount namespace of the caller. With `dac_read_search`,
+`open_by_handle_at(2)` opens a directory of that mount, and a path from that
+directory leads to the `/dev/pts` of the caller. Without it, the call fails with
+`EPERM`. `dac_override` still lets a root workload read every file that the
+file rules of the profile allow.
+
+The mount namespace does not separate one workload from another. The profile
+lets workloads trace each other, so a root workload can open the terminal that
+another workload inherited through the `/proc/<pid>/fd` directory of that
+workload.
+
+The mount namespace changes what `terrarium jail` needs and what the workload
+sees:
+
+- **Privileges.** `terrarium jail` exits with an error before it starts the
+  workload when it does not hold `CAP_SYS_ADMIN`, or when its root directory
+  is not a mount point.
+- **Inherited directories.** `terrarium jail` exits with an error when the
+  workload inherits an open directory from it. It does the same when its
+  working directory is on a devpts mount, is outside its root directory, or no
+  longer exists. It also exits with an error when another mount covers the
+  working directory. A path relative to such a directory can lead to the
+  terminals of the caller.
+- **Chroot.** `terrarium jail` covers only the devpts mounts under its root
+  directory. When you run it in a chroot, a devpts mount outside the chroot
+  stays uncovered. The profile grants `sys_chroot`, so a root workload can
+  leave the chroot and open the pseudoterminals there.
+- **Owner and group.** Each devpts instance takes the `uid` and `gid` options
+  of the mount that it covers. A user namespace might not map that owner or
+  group, such as the user namespace that `unshare -r` creates. The instance
+  then leaves the option out. So each pseudoterminal that the workload
+  allocates takes the owner or the group of the process that allocates it.
+  `terrarium jail` exits with an error when the instance shows another owner or
+  group than the mount that it covers. That error can occur only in a user
+  namespace whose parent is not the initial user namespace.
+- **Terminal names.** The inherited terminal does not have a path in the
+  `/dev/pts` of the workload. So ttyname(3) fails for it. GNU `tty` reports
+  `ttyname error: No such device`, and a program that needs the name of its
+  terminal fails. `test -t 0` still succeeds.
+- **Later mounts.** The workload does not see a file system that the host
+  mounts after `terrarium jail` starts. A file system that the host unmounts
+  stays mounted for the workload until the workload exits.
 
 #### Unix sockets
 

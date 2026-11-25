@@ -2476,6 +2476,35 @@ wait "$child"`
 		},
 	},
 	{
+		// A jailed root process must not find the pseudoterminals of
+		// the VM. A read of one takes the lines that a user types in
+		// another session. The script command of util-linux starts
+		// the jail on a pseudoterminal of the VM. The workload keeps
+		// that terminal as its standard input, but the path of the
+		// terminal does not exist for the workload.
+		name:   "vm-jail-terminals",
+		config: ``,
+		verify: func(ctx context.Context, t *testing.T, d *driver) {
+			t.Helper()
+
+			// The jailed shell gets the path of its terminal as $1.
+			// It prints the entries of /dev/pts only when its
+			// standard input is a terminal and that path does not
+			// exist.
+			script := `pts=$(tty) && terrarium jail -- ` +
+				`sh -c 'test -t 0 && test ! -e "$1" && echo /dev/pts/*' sh "$pts"`
+
+			out, err := d.shell(ctx, "sudo", "script", "-qec", script, "/dev/null")
+			require.NoError(t, err, "jail-terminals: jailed shell on a pseudoterminal: %s", out)
+
+			// The devpts instance of the workload holds only the
+			// ptmx node. An entry such as /dev/pts/0 is a terminal of
+			// the VM.
+			require.Equal(t, []string{"/dev/pts/ptmx"}, strings.Fields(out),
+				"jail-terminals: entries of /dev/pts under the jail")
+		},
+	},
+	{
 		name:   "vm-jail-fail-closed",
 		config: ``,
 		rootAssertions: []assertion{
