@@ -2276,6 +2276,10 @@ read rules name the directories of the daemon in the Lima VM,
 When your daemon keeps the keys in other directories, change the two rules to
 the directories of `--ca-dir` and `--certs-dir`.
 
+Workloads cannot read the same keys from a disk, because the profile allows
+reads in `/dev` only from an allow-list. [Devices](#devices) lists the reads
+that the profile allows there.
+
 The profile also denies the `packet`, `xdp`, `llc`, and `pppox` socket
 families, because no policy evaluates the frames of
 [link-layer sockets](#link-layer-sockets).
@@ -2327,29 +2331,66 @@ An example profile ships at `lima/terrarium-workload.profile`. Because
 boot with the new kernel command line -- `nixos-rebuild switch` alone
 does not reload it.
 
+#### Devices
+
+Workloads cannot read a disk. In `/dev`, they read only the paths of an
+allow-list. Disks hold the bytes of every file. So a root process that reads a
+block device, such as `/dev/vda`, reads the CA key and the password hashes
+despite the deny rules on their paths. The names of the disks differ between
+hosts, so deny rules cannot name each of them. The profile therefore allows a
+read of every path outside `/dev`, and it allows only the reads of the
+following table in `/dev`.
+
+| Path in `/dev`                              | Reason for the read                                                                 |
+| ------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Each directory                              | A read returns only the names of the entries                                        |
+| `null`, `zero`, `full`, `random`, `urandom` | `abstractions/base` allows these devices                                            |
+| `tty`                                       | Opens the controlling terminal of the workload                                      |
+| `ptmx` and the paths in `pts`               | Name only the pseudoterminals of the workload, as [Terminals](#terminals) describes |
+| The files in `shm` and `mqueue`             | Hold POSIX shared memory and POSIX message queues, not devices                      |
+| `kmsg`                                      | Holds the kernel log, which the `syslog` capability lets the workload read          |
+
+An open of each other path in `/dev` for a read fails with `EACCES`. Those
+paths include the disks, the volumes in `/dev/mapper`, the serial console, and
+the virtual consoles. To let the workload read another device, add a file rule
+for the path of that device to the profile.
+
+The workload keeps the terminal that it inherits from `terrarium jail`, of each
+kind. When that terminal is a pseudoterminal, its path is in `/dev/pts`, so the
+workload can open it again by path, such as through `/dev/stdin`. When the
+workload inherits the serial console or another terminal outside `/dev/pts`,
+the open of that terminal by path fails with `EACCES`.
+
+The rules name paths. So they do not cover a device node that the host keeps
+outside `/dev`, such as a node in the root directory of a chroot. The workload
+cannot create such a node or mount a devtmpfs instance, because the profile
+does not grant `mknod` and denies `mount`.
+
 #### Terminals
 
 A workload cannot open the pseudoterminal of another session, such as the
-terminal of an SSH login. The profile lets a root workload read every file, and
-a read of another session's terminal takes the lines that the user types there.
-So `terrarium jail` starts the workload in a mount namespace of its own and
-mounts a devpts instance on each mount of a whole devpts instance, such as
-`/dev/pts`. The following table lists what the workload finds for each
-terminal.
+terminal of an SSH login. The profile lets a root workload read each path in
+`/dev/pts`, and a read of another session's terminal takes the lines that the
+user types there. So `terrarium jail` starts the workload in a mount namespace
+of its own and mounts a devpts instance on each mount of a whole devpts
+instance, such as `/dev/pts`. The following table lists what the workload finds
+for each terminal.
 
-| Terminal                                                                                               | Workload                                                        |
-| ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------- |
-| The terminal that the workload inherits                                                                | Stays open, and stays the controlling terminal                  |
-| Pseudoterminals of other sessions in `/dev/pts`                                                        | Do not have a path, so an open fails with `ENOENT`              |
-| Pseudoterminals that the workload allocates                                                            | Have a path only in the `/dev/pts` of that workload             |
-| A pseudoterminal on a mount of its own node, such as `/dev/console` in a container                     | Opens the null device, so a read does not return input          |
-| Other terminals of a host, such as the serial console `/dev/ttyS0` and the virtual console `/dev/tty1` | Keep their device nodes, so a root workload can still read them |
+| Terminal                                                                                               | Workload                                                       |
+| ------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------- |
+| The terminal that the workload inherits                                                                | Stays open, and stays the controlling terminal                 |
+| Pseudoterminals of other sessions in `/dev/pts`                                                        | Do not have a path, so an open fails with `ENOENT`             |
+| Pseudoterminals that the workload allocates                                                            | Have a path only in the `/dev/pts` of that workload            |
+| A pseudoterminal on a mount of its own node, such as `/dev/console` in a container                     | Leads to the null device, so a read does not return input      |
+| Other terminals of a host, such as the serial console `/dev/ttyS0` and the virtual console `/dev/tty1` | Keep their device nodes, but the profile does not allow a read |
 
 Container runtimes mount one node of an instance when they bind a
 pseudoterminal to `/dev/console`. LXC also binds pseudoterminals to `/dev/tty1`
 and the other console devices of a container. `terrarium jail` binds
-`/dev/null` over each such mount, so the path opens the null device for the
-workload.
+`/dev/null` over each such mount, so the path leads to the null device for the
+workload. The profile does not allow a read of `/dev/console` or of
+`/dev/tty1`, as [Devices](#devices) describes. So an open of such a path fails
+with `EACCES` unless you add a rule for the path.
 
 LXC binds the multiplexer node `/dev/pts/ptmx` to `/dev/ptmx` as well.
 `terrarium jail` binds the multiplexer node of the new instance over that
@@ -2386,8 +2427,10 @@ sees:
   longer exists. It also exits with an error when another mount covers the
   working directory. A path relative to such a directory can lead to the
   terminals of the caller.
-- **Console.** In a container, `/dev/console` opens the null device for the
-  workload, and the null device discards each write. `terrarium jail` exits
+- **Console.** In a container, `/dev/console` leads to the null device for the
+  workload. The profile does not allow an open of `/dev/console`, so the open
+  fails with `EACCES`. After you add a rule that allows the open, the path
+  opens the null device, which discards each write. `terrarium jail` exits
   with an error when it finds a mount of one pseudoterminal and its `/dev/null`
   is not the null device.
 - **Chroot.** `terrarium jail` exits with an error when its mount namespace

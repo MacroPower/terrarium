@@ -86,12 +86,73 @@ profile terrarium.workload flags=(attach_disconnected,mediate_deleted) {
   # denial for each of those reads.
   deny capability dac_read_search,
 
-  # --- File baseline: broad read, same-profile exec. Reads are gated by
-  # the targeted denies below (AppArmor's deny precedence ensures
-  # /var/lib/terrarium/terrarium/ca/** stays unreadable even with /** r).
+  # --- File baseline: broad read outside /dev, same-profile exec. Reads
+  # are gated by the targeted denies below (AppArmor's deny precedence
+  # ensures /var/lib/terrarium/terrarium/ca/** stays unreadable even
+  # with the read rules here).
+  #
+  # The read rules together match every path outside /dev. Each rule
+  # with a character class matches the paths that first differ from
+  # /dev/ at the position of the class. A negated class also matches a
+  # slash, so `/d[^e]**` matches /d/file. The rule on /d and /de
+  # matches the files with those names, which no class matches.
+  #
+  # The Devices rules hold the allow-list for the reads in /dev. A
+  # `/** r` rule with a deny rule on /dev cannot replace the read rules
+  # here, because a deny rule wins over each rule of the allow-list.
   / r,
-  /** r,
+  /[^d]** r,
+  /d[^e]** r,
+  /de[^v]** r,
+  /dev[^/]** r,
+  /{d,de} r,
   /** ix,
+
+  # --- Devices: reads from an allow-list. A disk holds the bytes of
+  # every file. So a root workload that reads a block device, such as
+  # /dev/vda, reads the CA key and the password hashes despite the deny
+  # rules on their paths. Other devices return the input of other
+  # users, such as the serial console /dev/ttyS0 and the virtual
+  # console /dev/tty1. The names of the disks and of the other devices
+  # differ between hosts, so deny rules cannot name each of them. The
+  # profile therefore allows only the reads in /dev that a rule names.
+  #
+  # abstractions/base allows a read of /dev/null, /dev/zero, /dev/full,
+  # /dev/random, and /dev/urandom. The rules here add these paths:
+  #
+  #   - Each directory. A read of a directory returns the names of its
+  #     entries.
+  #   - /dev/tty, which opens the controlling terminal of the workload.
+  #   - /dev/ptmx and the paths in /dev/pts. `terrarium jail` mounts a
+  #     devpts instance on /dev/pts, so the paths there name only the
+  #     pseudoterminals that the workload allocates. An inherited
+  #     pseudoterminal also has a path in /dev/pts when the workload
+  #     opens it again, for example through /dev/stdin. An inherited
+  #     terminal of another kind, such as the serial console, stays
+  #     open, but an open of it by path, such as through /dev/stdin,
+  #     fails with EACCES.
+  #   - The files in /dev/shm and /dev/mqueue. Both are file systems
+  #     for POSIX shared memory and POSIX message queues, and they do
+  #     not hold devices.
+  #   - /dev/kmsg, the kernel log, which the syslog capability lets the
+  #     workload read.
+  #
+  # The rules name paths, so they do not cover a device node that the
+  # host keeps outside /dev, such as a node in the root directory of a
+  # chroot. The workload cannot create such a node or mount a devtmpfs
+  # instance, because the capability allow-list omits mknod and the
+  # mount rules deny each mount.
+  #
+  # To let the workload read another device, add a rule for the path of
+  # that device.
+  /dev/ r,
+  /dev/**/ r,
+  /dev/tty r,
+  /dev/ptmx r,
+  /dev/pts/* r,
+  /dev/shm/** r,
+  /dev/mqueue/* r,
+  /dev/kmsg r,
 
   # --- Terrarium assets: deny writes; deny reads of secret material.
   #
@@ -174,7 +235,8 @@ profile terrarium.workload flags=(attach_disconnected,mediate_deleted) {
   deny /etc/ld.so.preload wl,
   deny /etc/ld.so.cache wl,
 
-  # --- Password-hash surfaces. Not DAC-enforced once /** r is granted.
+  # --- Password-hash surfaces. Not DAC-enforced once the baseline
+  # grants a read of every path outside /dev.
   deny /etc/shadow* r,
   deny /etc/gshadow* r,
   deny /etc/security/opasswd* r,
@@ -196,8 +258,8 @@ profile terrarium.workload flags=(attach_disconnected,mediate_deleted) {
   # devpts instance before it enters this profile. It binds /dev/null
   # over each mount of one pseudoterminal, such as /dev/console in a
   # container. These mounts hide the pseudoterminals of other sessions,
-  # which `/** r` lets a root workload read. The mount denies and the
-  # omission of sys_admin keep these mounts in place.
+  # which the rule on /dev/pts lets a root workload read. The mount
+  # denies and the omission of sys_admin keep these mounts in place.
   deny mount,
   deny remount,
   deny umount,

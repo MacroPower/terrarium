@@ -257,6 +257,30 @@ const profileCheckUnit = "terrarium-profile-check.service"
 // mediation from the check.
 const unmediatedDropInDir = "/run/systemd/system/" + profileCheckUnit + ".d"
 
+// jailRootDiskDenied is the line that [jailRootDiskScript] prints when
+// the open of the root disk fails with a permission error.
+const jailRootDiskDenied = "root disk: Permission denied"
+
+// jailRootDiskScript opens the block device that holds the root file
+// system for a read. It prints [jailRootDiskDenied] and exits with
+// status 1 when the shell reports a permission error for the open.
+//
+// The name of the device differs between VMs, so the script reads the
+// name from findmnt and prints a line that does not hold it. The script
+// exits with status 2 when the root file system is not on a block
+// device, and with status 0 when the open succeeds.
+const jailRootDiskScript = `dev=$(findmnt -no SOURCE /) || exit 2
+test -b "$dev" || { echo "not a block device: $dev"; exit 2; }
+if err=$( { : < "$dev"; } 2>&1 ); then
+  echo "opened $dev"
+  exit 0
+fi
+case "$err" in
+*"$dev: Permission denied") echo "` + jailRootDiskDenied + `" ;;
+*) echo "$err" ;;
+esac
+exit 1`
+
 // vmCAKey is the CA key that the daemon of the VM writes for a config
 // that holds an HTTP rule on a TLS port. The terrarium unit sets
 // XDG_DATA_HOME to /var/lib/terrarium, so the daemon keeps the CA in
@@ -362,12 +386,12 @@ IFS= read -r terminal
 echo "device=$(stat -c %t:%T /dev/console) opened=$opened console=[$console] terminal=[$terminal]"`
 
 // consoleResult is the last line of [consoleWorkload] when
-// /dev/console opens the null device, which has the device number 1:3.
-// The open for the read succeeds, and the read of the null device
-// returns the end of the file. So the line from /dev/console is empty,
-// and [consoleInput] stays on the terminal for the read of the
-// standard input.
-const consoleResult = "device=1:3 opened=yes console=[] terminal=[" + consoleInput + "]"
+// /dev/console is the null device, which has the device number 1:3.
+// The profile allows reads in /dev only from an allow-list, which does
+// not hold /dev/console. So the open for the read fails with EACCES.
+// The line from /dev/console is empty, and [consoleInput] stays on the
+// terminal for the read of the standard input.
+const consoleResult = "device=1:3 opened=no console=[] terminal=[" + consoleInput + "]"
 
 // consoleSession is the shell script that the vm-jail-console case
 // runs on a pseudoterminal. In a mount namespace of its own, the
@@ -2470,8 +2494,10 @@ egressDeny:
 				"jail-confinement: read /proc/self/environ denied"),
 			jailPathDenied("/proc/self/mem", "read",
 				"jail-confinement: read /proc/self/mem denied"),
-			// Password-hash files. AppArmor /** r bypasses file-mode
-			// protection, so an explicit deny is the only backstop.
+			// Password-hash files. The baseline read rules of the
+			// profile allow a read of every path outside /dev, and
+			// they bypass file-mode protection. So an explicit deny is
+			// the only backstop.
 			jailPathDenied("/etc/shadow", "read",
 				"jail-confinement: read /etc/shadow denied"),
 			jailPathDenied("/etc/gshadow", "read",
@@ -2532,6 +2558,18 @@ egressDeny:
 			// with "Operation not permitted".
 			jailPathDenied("/dev/mem", "read",
 				"jail-confinement: read /dev/mem denied"),
+			// A disk holds the bytes of every file, so a read of the
+			// disk returns the CA key and the password hashes despite
+			// the deny rules on their paths. The profile allows reads
+			// in /dev only from an allow-list, which does not hold a
+			// block device.
+			jailExecDenied(jailRootDiskScript, jailRootDiskDenied,
+				"jail-confinement: read of the root disk denied"),
+			// A read of the system console takes the input of the user
+			// who types there. The allow-list does not hold the
+			// console.
+			jailPathDenied("/dev/console", "read",
+				"jail-confinement: read /dev/console denied"),
 			// A root process reaches the system manager through
 			// /run/systemd/private, and the profile denies the connect.
 			// Both commands report the refused connect with this error.
@@ -2622,6 +2660,12 @@ case "$state" in S|R|D|t) exit 0 ;; *) exit 1 ;; esac`,
 			// guarantee /bin/true).
 			jailExecAllowed("perf stat -e cycles -- true >/dev/null 2>&1",
 				"jail-confinement: perf stat -e cycles allowed (perfmon)"),
+			// Positive guard for the allow-list of the reads in /dev.
+			// The command lists directories of /dev and opens
+			// /dev/urandom and the kernel log, which the allow-list
+			// holds.
+			jailExecAllowed("ls /dev /dev/pts /dev/shm >/dev/null && head -c 1 /dev/urandom >/dev/null && : </dev/kmsg",
+				"jail-confinement: reads of the /dev allow-list allowed"),
 			// Positive guards for the mediation of unix sockets, which
 			// denies each socket that no rule allows.
 			//
@@ -2750,6 +2794,14 @@ wait "$child"`
 				"sh", consoleInput, consoleSession)
 			require.NoError(t, err, "jail-console: jailed shell with a pseudoterminal on /dev/console: %s", out)
 
+			// The profile does not allow a read of /dev/console, so
+			// the case does not show a read of the null device. The
+			// device number in [consoleResult] shows that the null
+			// device covers the terminal. The result fails when a
+			// later profile allows the read and /dev/console still
+			// opens the terminal, because the read then takes
+			// [consoleInput].
+			//
 			// The terminal ends each line of the output with a
 			// carriage return and a line feed.
 			lines := strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n")

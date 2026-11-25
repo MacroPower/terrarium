@@ -44,10 +44,10 @@
 // # Terminals
 //
 // [Exec] hides the pseudoterminals of other sessions from the workload.
-// The workload profile lets a root process read every file, and a read
-// of another session's pseudoterminal takes the input that a user types
-// there. A rule of the profile names a path, and it cannot tell the
-// pseudoterminal of another session from one that the workload
+// The workload profile lets a root process read each path in /dev/pts,
+// and a read of another session's pseudoterminal takes the input that a
+// user types there. A rule of the profile names a path, and it cannot
+// tell the pseudoterminal of another session from one that the workload
 // allocates. So Exec uses a mount namespace instead of a rule.
 //
 // Before Exec arms the transition, it moves the locked thread into a
@@ -62,7 +62,7 @@
 //
 // A container runtime also mounts one pseudoterminal of an instance
 // when it binds the console of a container to /dev/console. Exec binds
-// /dev/null over each such mount, so the path opens the null device
+// /dev/null over each such mount, so the path leads to the null device
 // for the workload.
 //
 // The profile denies mount and umount, so the workload cannot uncover
@@ -111,12 +111,14 @@
 //     receives the mounts of another mount namespace, so a devpts
 //     instance can appear outside the root directory after Exec.
 //   - The path of a mount of one pseudoterminal, such as /dev/console
-//     in a container, opens the null device for the workload. Exec
+//     in a container, leads to the null device for the workload. Exec
 //     returns an error when the caller has such a mount and its
 //     /dev/null is not the null device.
 //   - Exec hides pseudoterminals only. The device nodes of other
 //     terminals, such as the serial console /dev/ttyS0 and the virtual
-//     console /dev/tty1, are not on a devpts mount.
+//     console /dev/tty1, are not on a devpts mount. The workload profile
+//     does not allow a read of them, because it allows reads in /dev
+//     only from an allow-list.
 //   - The namespace does not separate one workload from another. The
 //     profile lets workloads trace each other, so a workload can open
 //     the terminal of another workload through /proc/<pid>/fd.
