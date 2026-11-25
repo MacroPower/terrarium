@@ -277,6 +277,54 @@ func TestGenerateProxyEnvoyFromConfig(t *testing.T) {
 				"original_dst",
 			},
 		},
+		// A forward proxy connects to the server that a request
+		// names, so it cannot limit a connection to the CIDRs of a
+		// rule. It skips the serverNames of the rule with the rule.
+		"cidr serverNames": {
+			yaml: "egress:\n" +
+				"  - toCIDR:\n" +
+				"      - 10.0.0.0/8\n" +
+				"    toPorts:\n" +
+				"      - ports:\n" +
+				"          - port: \"443\"\n" +
+				"            protocol: TCP\n" +
+				"        serverNames:\n" +
+				"          - db.example.com\n",
+			want: []string{
+				"name: deny",
+			},
+			wantAbsent: []string{
+				"db.example.com",
+				"name: connect_tls_443",
+				"name: passthrough",
+				"original_dst",
+			},
+		},
+		"cidr serverNames beside an fqdn rule": {
+			yaml: "egress:\n" +
+				"  - toFQDNs:\n" +
+				"      - matchName: example.com\n" +
+				"    toPorts:\n" +
+				"      - ports:\n" +
+				"          - port: \"443\"\n" +
+				"  - toEntities:\n" +
+				"      - world\n" +
+				"    toPorts:\n" +
+				"      - ports:\n" +
+				"          - port: \"443\"\n" +
+				"            protocol: TCP\n" +
+				"        serverNames:\n" +
+				"          - db.example.com\n",
+			want: []string{
+				"name: connect_tls_443",
+				"- example.com:443",
+				"exact: example.com",
+			},
+			wantAbsent: []string{
+				"db.example.com",
+				"original_dst",
+			},
+		},
 		"cidr http rules on port opened by tcp rule": {
 			yaml: "egress:\n" +
 				"  - toPorts:\n" +

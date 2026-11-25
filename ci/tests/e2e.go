@@ -90,6 +90,7 @@ var e2eTestFuncs = []struct {
 	{"l7-l4-nullification", (*Tests).TestEgressL7L4Nullification},
 	{"cidr-multi-except", (*Tests).TestEgressCidrMultiExcept},
 	{"cidr-http-rules", (*Tests).TestEgressCidrHttpRules},
+	{"cidr-server-names", (*Tests).TestEgressCidrServerNames},
 	{"fqdn-multiple", (*Tests).TestEgressFqdnMultiple},
 	{"port-range", (*Tests).TestEgressPortRange},
 	{"dns-proxy-filtering", (*Tests).TestEgressDnsProxyFiltering},
@@ -978,6 +979,47 @@ func (m *Tests) TestEgressCidrHttpRules(ctx context.Context) error {
 			l7DeniedWithHeader("http://target-deny:80/", "GET", "Host: target-allow",
 				"cidr-http-rules: GET to target-deny with the Host header of target-allow denied"),
 			networkDenied("http://127.0.0.1:80/", "cidr-http-rules: GET to loopback denied"),
+		),
+	).run(ctx)
+}
+
+// TestEgressCidrServerNames verifies that the serverNames of a toCIDRSet rule
+// allow only the TLS connections to an address of its CIDR. The rule allows
+// the server names of target-allow and of target-deny on port 443, to every
+// address except the address of target-deny. Envoy forwards each connection
+// that passes to the destination address of the connection, and it does not
+// resolve the server name. So the connection to target-deny fails although the
+// rule lists its server name. The connection to target-other fails because
+// the rule does not list its server name. The placeholder is resolved inside
+// the terrarium container where the service binding is active, so the IP
+// always matches.
+//
+//	dagger call -m ci/tests test-egress-cidr-server-names
+func (m *Tests) TestEgressCidrServerNames(ctx context.Context) error {
+	return newTestCase("cidr-server-names", `egress:
+  - toCIDRSet:
+      - cidr: "0.0.0.0/0"
+        except:
+          - "__TARGET_DENY_IP__/32"
+    toPorts:
+      - ports:
+          - port: "443"
+            protocol: TCP
+        serverNames:
+          - "target-allow"
+          - "target-deny"
+`,
+		targetService("target-allow", defaultNginxConf),
+		targetService("target-deny", defaultNginxConf),
+		targetService("target-other", defaultNginxConf),
+		withConfigReplacements(map[string]string{
+			"__TARGET_DENY_IP__": "target-deny",
+		}),
+		withAssertions(
+			httpsPassthrough("https://target-allow:443/", "OK", "cidr-server-names: HTTPS to target-allow"),
+			networkDenied("https://target-deny:443/", "cidr-server-names: HTTPS to target-deny (carved out by except)"),
+			networkDenied("https://target-other:443/", "cidr-server-names: HTTPS with a server name that the rule does not list denied"),
+			networkDenied("http://target-allow:80/", "cidr-server-names: HTTP to target-allow denied"),
 		),
 	).run(ctx)
 }

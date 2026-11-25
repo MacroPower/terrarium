@@ -205,6 +205,18 @@ func TestTCPListenerAddresses(t *testing.T) {
 				return envoy.BuildOpenPortListener("open_port_9090", 24090, nil, transparent)
 			},
 		},
+		"cidr tls": {
+			port: 15005,
+			build: func(transparent bool) envoy.Listener {
+				return envoy.BuildCIDRTLSListener(15005, []envoy.CIDRTLSPort{{
+					Port: 443,
+					Regions: []config.CIDRServerNameRegion{{
+						CIDRs:       []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")},
+						ServerNames: []string{"db.example.com"},
+					}},
+				}}, nil, nil, "", transparent)
+			},
+		},
 		"cidr http": {
 			port: 15004,
 			build: func(transparent bool) envoy.Listener {

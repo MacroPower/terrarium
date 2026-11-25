@@ -111,7 +111,8 @@ egress:
           - port: "443"
             protocol: TCP
 
-  # CIDR rule with serverNames (SNI filtering).
+  # CIDR rule with serverNames (SNI filtering). The rule allows only the TLS
+  # connections to an address of the CIDR whose SNI matches an entry.
   - toCIDR:
       - "10.0.0.0/8"
     toPorts:
@@ -222,6 +223,33 @@ Cilium's treatment of serverNames as a restriction: resolve these FQDNs for
 IPs, but only allow TLS connections matching the specified SNIs. If another
 PortRule on the same port has no restrictions (plain L4), serverNames is
 skipped and the FQDN domains are used as unrestricted entries.
+
+A rule with toCIDR, toCIDRSet, or toEntities that has serverNames allows only
+TLS connections. Each connection that it allows goes to an address of the
+rule's CIDRs, and its SNI matches an entry of serverNames. Envoy forwards each such connection to
+the destination address of the connection, as the proxy of Cilium does. It
+does not resolve the SNI to find the server. See
+[CIDR server names](../README.md#cidr-server-names). Terrarium differs from
+Cilium for these connections of such a rule:
+
+| Connection                                                                | Terrarium                          | Cilium                            |
+| ------------------------------------------------------------------------- | ---------------------------------- | --------------------------------- |
+| On port 80                                                                | Denied, unless another rule allows | The serverNames of the rule apply |
+| On a port that the rule lists inside a range, as port 0, or without ports | Denied, unless another rule allows | The serverNames of the rule apply |
+| To an address of the host, under the `all` entity                         | Denied                             | The serverNames of the rule apply |
+| Through `terrarium proxy`                                                 | Denied, unless another rule allows | The serverNames of the rule apply |
+
+A port that the rule lists inside a range, as port 0, or without ports gets the
+serverNames of the rule when another toPorts entry gives the port a listener of
+its own. An entry of a toFQDNs rule that lists the port as a single port does
+so, for example. `terrarium proxy` does not see the destination address that a
+client intends, so it skips each rule with toCIDR or toCIDRSet and the
+serverNames of that rule.
+
+Another toPorts entry of the same rule can list the port without serverNames
+and without HTTP rules. That entry allows every connection to the port of the
+CIDRs, as in Cilium, so Terrarium does not apply the serverNames of the rule on
+that port.
 
 Terrarium requires a CIDR or FQDN selector when serverNames is present.
 Cilium allows serverNames without any L3 selector (the SNI filter applies to
@@ -679,7 +707,7 @@ rules and the port ranges of rules without an L3 selector do not get such a
 listener. So this limit does not apply to them. Cilium does not have this
 constraint, because its proxy port allocation works differently.
 
-Terrarium also rejects destination ports 1, 3, and 4 when they require an
+Terrarium also rejects destination ports 1, 3, 4, and 5 when they require an
 Envoy proxy listener. ProxyPortBase plus each of these ports is the port of a
 built-in TCP listener:
 
@@ -688,6 +716,7 @@ built-in TCP listener:
 | 1                | Catch-all TCP listener (15001)  |
 | 3                | CIDR catch-all listener (15003) |
 | 4                | CIDR HTTP listener (15004)      |
+| 5                | CIDR TLS listener (15005)       |
 
 Envoy does not load a bootstrap that holds two listeners on one address. Cilium
 does not have this constraint.
@@ -765,10 +794,18 @@ an address that the host does not own. TCP of port 80 to an address of the host
 goes to the HTTP forward listener, which applies only the toFQDNs rules of that
 port. See [CIDR HTTP rules](../README.md#cidr-http-rules).
 
+The `serverNames` of such a rule do not allow a connection to an address of the
+host either. The CIDR TLS listener of Envoy forwards each connection that
+passes those `serverNames` to the destination address of the connection. The
+firewall sends the TCP of the port to that listener only when the destination
+is an address that the host does not own. TCP of the port to an address of the
+host goes to the listener of the port, which applies only the toFQDNs rules of
+that port. See [CIDR server names](../README.md#cidr-server-names).
+
 In Cilium, `toCIDR`, `toCIDRSet`, and the `world` entities do not select the
 host on any port. The `all` entity of Cilium also selects the host. Terrarium
-expands `all` to the CIDRs of `world`. So on a port without `serverNames`,
-`all` does not allow TCP to an address of the host.
+expands `all` to the CIDRs of `world`. So `all` does not allow TCP to an
+address of the host.
 
 ### ICMP address families
 

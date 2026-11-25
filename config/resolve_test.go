@@ -2700,46 +2700,68 @@ func TestCompileFQDNPatterns(t *testing.T) {
 	}
 }
 
+// TestResolveCIDRRulesWithServerNames checks that the ports of a
+// resolved CIDR come only from the toPorts entries without
+// serverNames.
 func TestResolveCIDRRulesWithServerNames(t *testing.T) {
 	t.Parallel()
 
-	cfg := &config.Config{
-		Egress: egressRules(config.EgressRule{
-			ToCIDR: []string{"10.0.0.0/8"},
-			ToPorts: []config.PortRule{{
-				Ports:       []config.Port{{Port: "443", Protocol: "TCP"}},
-				ServerNames: []string{"api.internal.example.com"},
-			}},
-		}),
+	// The subtests run in parallel, and the validation normalizes a
+	// policy in place, so each case gets an entry of its own.
+	sni := func() config.PortRule {
+		return config.PortRule{
+			Ports:       []config.Port{{Port: "443", Protocol: "TCP"}},
+			ServerNames: []string{"api.internal.example.com"},
+		}
 	}
 
-	v4, _ := cfg.ResolveCIDRRules(t.Context())
-	require.Len(t, v4, 1)
-	assert.Equal(t, []string{"api.internal.example.com"}, v4[0].ServerNames)
-}
-
-func TestResolveServerNameRulesForPort(t *testing.T) {
-	t.Parallel()
-
-	cfg := &config.Config{
-		Egress: egressRules(config.EgressRule{
-			ToCIDR: []string{"10.0.0.0/8"},
-			ToPorts: []config.PortRule{{
-				Ports:       []config.Port{{Port: "443", Protocol: "TCP"}},
-				ServerNames: []string{"api.internal.example.com", "db.internal.example.com"},
+	tests := map[string]struct {
+		toPorts []config.PortRule
+		want    []config.ResolvedCIDR
+	}{
+		"entry with serverNames alone": {
+			toPorts: []config.PortRule{sni()},
+		},
+		"entry with serverNames and without ports": {
+			toPorts: []config.PortRule{{ServerNames: []string{"api.internal.example.com"}}},
+		},
+		"entry for another port": {
+			toPorts: []config.PortRule{sni(), {Ports: []config.Port{{Port: "22", Protocol: "TCP"}}}},
+			want: []config.ResolvedCIDR{{
+				CIDR:  "10.0.0.0/8",
+				Ports: []config.ResolvedPortProto{{Port: 22, Protocol: "TCP"}},
 			}},
-		}),
+		},
+		"entry without serverNames for the same port": {
+			toPorts: []config.PortRule{sni(), {Ports: []config.Port{{Port: "443", Protocol: "TCP"}}}},
+			want: []config.ResolvedCIDR{{
+				CIDR:  "10.0.0.0/8",
+				Ports: []config.ResolvedPortProto{{Port: 443, Protocol: "TCP"}},
+			}},
+		},
+		"entry without serverNames and without ports": {
+			toPorts: []config.PortRule{sni(), {}},
+			want:    []config.ResolvedCIDR{{CIDR: "10.0.0.0/8"}},
+		},
 	}
 
-	rules := cfg.ResolveServerNameRulesForPort(t.Context(), 443)
-	require.Len(t, rules, 2)
-	assert.Equal(t, "api.internal.example.com", rules[0].Domain)
-	assert.Equal(t, "db.internal.example.com", rules[1].Domain)
-	assert.False(t, rules[0].IsRestricted())
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	// Port 80 should not match.
-	rules80 := cfg.ResolveServerNameRulesForPort(t.Context(), 80)
-	assert.Empty(t, rules80)
+			cfg := &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToCIDR:  []string{"10.0.0.0/8"},
+					ToPorts: tt.toPorts,
+				}),
+			}
+			require.NoError(t, cfg.Validate(t.Context()))
+
+			v4, v6 := cfg.ResolveCIDRRules(t.Context())
+			assert.Equal(t, tt.want, v4)
+			assert.Empty(t, v6)
+		})
+	}
 }
 
 func TestResolveDenyCIDRRules(t *testing.T) {

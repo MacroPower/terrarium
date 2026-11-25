@@ -196,7 +196,8 @@ type filterChainMatch struct {
 }
 
 // cidrRange models Envoy's CidrRange message, which holds one IPv4 or
-// IPv6 prefix.
+// IPv6 prefix. The CidrRange message of the xDS API, which an
+// [ipRangeMatcher] holds, has the same fields.
 type cidrRange struct {
 	AddressPrefix string `yaml:"address_prefix"`
 	PrefixLen     int    `yaml:"prefix_len"`
@@ -298,12 +299,38 @@ type xdsSafeRegex struct {
 	Regex     string   `yaml:"regex"`
 }
 
-// matcherTree models the MatcherTree message of [matcher]. The result
-// is the entry of ExactMatchMap whose key equals the value that Input
-// reads from a connection.
+// matcherTree models the MatcherTree message of [matcher]. It sets
+// ExactMatchMap or CustomMatch. With ExactMatchMap, the result is the
+// entry whose key equals the value that Input reads from a connection.
+// With CustomMatch, the matcher extension that it names computes the
+// result from that value, see [ipMatcherConfig].
 type matcherTree struct {
-	ExactMatchMap matchMap             `yaml:"exact_match_map"`
-	Input         typedExtensionConfig `yaml:"input"`
+	ExactMatchMap *matchMap             `yaml:"exact_match_map,omitempty"`
+	CustomMatch   *typedExtensionConfig `yaml:"custom_match,omitempty"`
+	Input         typedExtensionConfig  `yaml:"input"`
+}
+
+// ipMatcherConfig models the xds.type.matcher.v3.IPMatcher message,
+// which is the config of the IP range matcher extension. The matcher
+// reads an IP address from its input. The result is the OnMatch of the
+// entry of RangeMatchers that holds the longest prefix that covers the
+// address.
+type ipMatcherConfig struct {
+	AtType        string           `yaml:"@type"`
+	RangeMatchers []ipRangeMatcher `yaml:"range_matchers"`
+}
+
+// ipRangeMatcher models one entry of an [ipMatcherConfig].
+//
+// The OnMatch of an entry can hold a nested matcher that gives the
+// connection no result. Envoy then tries the entry with the next
+// shorter prefix that covers the address. It skips each such entry
+// that sets Exclusive. So when every entry sets Exclusive, only the
+// entry with the longest prefix gives a result.
+type ipRangeMatcher struct {
+	OnMatch   onMatch     `yaml:"on_match"`
+	Ranges    []cidrRange `yaml:"ranges"`
+	Exclusive bool        `yaml:"exclusive,omitempty"`
 }
 
 // matchMap models the MatchMap message of a [matcherTree].

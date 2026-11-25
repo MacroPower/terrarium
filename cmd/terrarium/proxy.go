@@ -581,11 +581,10 @@ func writeFileAtomic(path string, data []byte) error {
 // those kinds are skipped with a warning (fail-closed), and deny
 // rules are rejected with [ErrDenyRulesUnsupported].
 //
-// The proxy also skips the HTTP rules of each rule with toCIDR or
-// toCIDRSet. Those HTTP rules allow only the requests to an address of
-// the CIDRs of the rule, and a forward proxy connects to the server
-// that the request names. The serverNames of such a rule still apply,
-// to every address.
+// The proxy also skips the HTTP rules and the serverNames of each rule
+// with toCIDR or toCIDRSet. They allow only the traffic to an address
+// of the CIDRs of the rule, and a forward proxy connects to the server
+// that the request names.
 //
 // When stats is enabled, the access loggers send to the socket that
 // [proxyStatsSocket] returns for bindAddress and httpPort. Each
@@ -728,8 +727,10 @@ func assembleFilteredProxy(
 	openTCP map[int]bool,
 	params *envoy.ProxyListenerParams,
 ) ([]envoy.Listener, []config.ResolvedRule, []int) {
-	// TLS ports: every non-80 port with FQDN/serverName rules or an
-	// open toPorts rule.
+	// TLS ports: every non-80 port with FQDN rules or an open toPorts
+	// rule. A port that only a rule with toCIDR or toCIDRSet names
+	// gets a listener without rules. The front listener does not
+	// tunnel a request to that listener.
 	tlsPortSet := make(map[int]bool)
 
 	if slices.Contains(cfg.ResolvePorts(ctx), 443) || openTCP[443] {
@@ -756,7 +757,6 @@ func assembleFilteredProxy(
 
 	for _, p := range tlsPorts {
 		rules := cfg.ResolveRulesForPort(ctx, p)
-		rules = append(rules, cfg.ResolveServerNameRulesForPort(ctx, p)...)
 		open := openTCP[p]
 
 		if open {
@@ -827,7 +827,7 @@ func checkProxyPolicy(ctx context.Context, cfg *config.Config, openPortRules []c
 	if cfg.HasCIDRRules() {
 		slog.WarnContext(ctx,
 			"proxy: toCIDR/toCIDRSet rules are not enforced by the forward proxy; "+
-				"only their serverNames apply")
+				"their HTTP rules and their serverNames do not apply")
 	}
 
 	if len(cfg.ResolveICMPRules()) > 0 {

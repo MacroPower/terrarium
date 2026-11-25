@@ -234,8 +234,9 @@ var (
 	// needs an Envoy proxy listener maps to the port of a built-in
 	// TCP listener. [ProxyPortBase] plus port 1 is
 	// [CatchAllProxyPort], [ProxyPortBase] plus port 3 is
-	// [CIDRCatchAllPort], and [ProxyPortBase] plus port 4 is
-	// [CIDRHTTPPort]. Envoy rejects a bootstrap that holds two
+	// [CIDRCatchAllPort], [ProxyPortBase] plus port 4 is
+	// [CIDRHTTPPort], and [ProxyPortBase] plus port 5 is
+	// [CIDRTLSPort]. Envoy rejects a bootstrap that holds two
 	// listeners on one address.
 	ErrPortCollidesWithProxyListener = errors.New("port maps to the proxy port of a built-in listener")
 

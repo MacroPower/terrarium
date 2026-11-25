@@ -60,6 +60,8 @@ func containerOnlyExtensionTypes() []string {
 		"type.googleapis.com/envoy.extensions.filters.listener.original_dst.v3.OriginalDst",
 		"type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.v3.Route",
 		"type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.v3.UdpProxyConfig",
+		"type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.DestinationIPInput",
+		"type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.DestinationPortInput",
 	}
 }
 

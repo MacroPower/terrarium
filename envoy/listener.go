@@ -3,6 +3,7 @@ package envoy
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"time"
 
 	"go.jacobcolvin.com/terrarium/config"
@@ -149,28 +150,15 @@ const (
 // buildTLSFilterChains builds the filter chains shared by the
 // container-mode TLS listener ([BuildTLSListener]) and the proxy-mode
 // internal TLS listener ([BuildInternalTLSListener]). It returns the
-// named chains, the default chain, and the filter chain matcher. The
-// matcher selects a named chain for each connection by its SNI, see
-// [buildTLSFilterChainMatcher].
+// named chains of [buildTLSChainSet], the default chain, and the
+// filter chain matcher. The matcher selects a named chain for each
+// connection by its SNI, see [buildTLSFilterChainMatcher].
 //
-// The named chains are these:
-//
-//   - One passthrough chain with the name [passthroughChainName] for
-//     the domains of the rules without L7 restrictions. The rules
-//     with L7 restrictions also use it when certsDir is empty.
-//   - One MITM chain for each rule with L7 restrictions, with the name
-//     that [mitmFilterChainName] returns.
-//   - One passthrough chain with the name [openPassthroughChainName]
-//     when open is true, or when a rule without L7 restrictions has
-//     the domain "*". The matcher selects it for each TLS connection
-//     that no domain matches.
-//
-// The passthrough chains and the MITM chains connect to upstreamPort
-// of their upstream host. The default chain is the chain of
-// [buildDefaultRejectFilterChain]. It handles each connection that the
-// matcher gives no named chain. Such a connection is not TLS, has no
-// SNI, or has an SNI that the policy does not allow. The matcher is
-// nil when there is no named chain.
+// The default chain is the chain of [buildDefaultRejectFilterChain].
+// It handles each connection that the matcher gives no named chain.
+// Such a connection is not TLS, has no SNI, or has an SNI that the
+// policy does not allow. The matcher is nil when there is no named
+// chain.
 func buildTLSFilterChains(
 	upstreamPort int,
 	statPrefix string,
@@ -180,8 +168,65 @@ func buildTLSFilterChains(
 	certsDir string,
 	dnsCache dnsCacheConfig,
 ) ([]filterChain, filterChain, *matcher) {
+	set := buildTLSChainSet("", upstreamPort, statPrefix, rules, open, tcpAL, httpAL, certsDir, dnsCache)
+
+	// Without the default filter chain, Envoy drops each connection
+	// that the matcher gives no chain and writes no log entry, so the
+	// cause is hard to find (ISSUE-34). The stderr access log of the
+	// default chain always writes a line, whatever the logging flag,
+	// because these connections show a fault in the policy or in the
+	// client. The tcpAL loggers record the connection as a TCP deny.
+	return set.chains, buildDefaultRejectFilterChain(statPrefix, tcpAL),
+		buildTLSFilterChainMatcher(set.routes, set.openChain)
+}
+
+// tlsChainSet holds the filter chains that apply the toFQDNs rules of
+// one port to TLS connections, and the routes that select them.
+// [buildTLSChainSet] builds it.
+type tlsChainSet struct {
+	// The openChain field is the name of the chain for each TLS
+	// connection that no route matches. It is empty when the policy
+	// does not allow such a connection.
+	openChain string
+
+	// The chains field holds the named filter chains.
+	chains []filterChain
+
+	// The routes field holds one route for each domain of the rules,
+	// to the chain that handles the connections with that SNI.
+	routes []serverNameRoute
+}
+
+// buildTLSChainSet builds the filter chains that apply rules to the
+// TLS connections of one port, and the route of each domain of rules.
+// The name of each chain starts with namePrefix, so the chains of
+// several ports can share one listener.
+//
+// The chains are these, each with namePrefix before its name:
+//
+//   - One passthrough chain with the name [passthroughChainName] for
+//     the domains of the rules without L7 restrictions. The rules
+//     with L7 restrictions also use it when certsDir is empty.
+//   - One MITM chain for each rule with L7 restrictions, with the name
+//     that [mitmFilterChainName] returns.
+//   - One passthrough chain with the name [openPassthroughChainName]
+//     when open is true, or when a rule without L7 restrictions has
+//     the domain "*". The openChain field of the result names it.
+//
+// The passthrough chains and the MITM chains connect to upstreamPort
+// of their upstream host.
+func buildTLSChainSet(
+	namePrefix string,
+	upstreamPort int,
+	statPrefix string,
+	rules []config.ResolvedRule,
+	open bool,
+	tcpAL, httpAL []AccessLog,
+	certsDir string,
+	dnsCache dnsCacheConfig,
+) tlsChainSet {
 	var (
-		routes      []serverNameRoute
+		set         tlsChainSet
 		mitmRules   []config.ResolvedRule
 		passthrough bool
 	)
@@ -190,9 +235,9 @@ func buildTLSFilterChains(
 		switch {
 		case r.IsRestricted() && certsDir != "":
 			mitmRules = append(mitmRules, r)
-			routes = append(routes, serverNameRoute{
+			set.routes = append(set.routes, serverNameRoute{
 				domain: r.Domain,
-				chain:  mitmFilterChainName(WildcardServerName(r.Domain)),
+				chain:  namePrefix + mitmFilterChainName(WildcardServerName(r.Domain)),
 				mitm:   true,
 			})
 
@@ -204,15 +249,16 @@ func buildTLSFilterChains(
 		default:
 			passthrough = true
 
-			routes = append(routes, serverNameRoute{domain: r.Domain, chain: passthroughChainName})
+			set.routes = append(set.routes, serverNameRoute{
+				domain: r.Domain,
+				chain:  namePrefix + passthroughChainName,
+			})
 		}
 	}
 
-	var chains []filterChain
-
 	if passthrough {
-		chains = append(chains, buildPassthroughFilterChain(
-			passthroughChainName, upstreamPort, statPrefix, tcpAL, dnsCache))
+		set.chains = append(set.chains, buildPassthroughFilterChain(
+			namePrefix+passthroughChainName, upstreamPort, statPrefix, tcpAL, dnsCache))
 	}
 
 	for _, r := range mitmRules {
@@ -223,24 +269,19 @@ func buildTLSFilterChains(
 			httpRBAC = &f
 		}
 
-		chains = append(chains, buildMITMFilterChain(r, upstreamPort, httpAL, certsDir, httpRBAC, dnsCache))
-	}
+		chain := buildMITMFilterChain(r, upstreamPort, httpAL, certsDir, httpRBAC, dnsCache)
+		chain.Name = namePrefix + chain.Name
 
-	openChain := ""
+		set.chains = append(set.chains, chain)
+	}
 
 	if open {
-		openChain = openPassthroughChainName
-		chains = append(chains, buildPassthroughFilterChain(
-			openPassthroughChainName, upstreamPort, statPrefix+"_open", tcpAL, dnsCache))
+		set.openChain = namePrefix + openPassthroughChainName
+		set.chains = append(set.chains, buildPassthroughFilterChain(
+			set.openChain, upstreamPort, statPrefix+"_open", tcpAL, dnsCache))
 	}
 
-	// Without the default filter chain, Envoy drops each connection
-	// that the matcher gives no chain and writes no log entry, so the
-	// cause is hard to find (ISSUE-34). The stderr access log of the
-	// default chain always writes a line, whatever the logging flag,
-	// because these connections show a fault in the policy or in the
-	// client. The tcpAL loggers record the connection as a TCP deny.
-	return chains, buildDefaultRejectFilterChain(statPrefix, tcpAL), buildTLSFilterChainMatcher(routes, openChain)
+	return set
 }
 
 // tlsInspectorListenerFilter returns the tls_inspector listener
@@ -365,6 +406,163 @@ func BuildCIDRHTTPListener(
 		Freebind:            listenFreebind(transparent),
 		ListenerFilters:     []NamedTyped{originalDstListenerFilter()},
 		FilterChains:        chains,
+	}
+}
+
+// CIDRTLSPort holds the policy that the listener of
+// [BuildCIDRTLSListener] applies to the connections of one
+// destination port.
+type CIDRTLSPort struct {
+	// Rules are the resolved rules of the toFQDNs rules for the
+	// port, as [BuildTLSListener] takes them.
+	Rules []config.ResolvedRule
+
+	// Regions are the result of
+	// [config.Config.ResolveCIDRServerNameRegions] for the port.
+	Regions []config.CIDRServerNameRegion
+
+	// Port is the destination port.
+	Port int
+
+	// Open reports whether the policy allows every TLS connection to
+	// the port, as the open argument of [BuildTLSListener] does.
+	Open bool
+}
+
+const (
+	// The name of the listener of [BuildCIDRTLSListener], and the
+	// start of the stat prefix of its filters.
+	cidrTLSName = "cidr_tls"
+
+	// The name of the filter chain that forwards each connection of
+	// one port of the listener of [BuildCIDRTLSListener] to its
+	// original destination. The name of the port comes before it.
+	originalDstChainName = "original_dst"
+
+	// The name of the filter chain of the listener of
+	// [BuildCIDRTLSListener] that closes each connection.
+	rejectChainName = "reject"
+)
+
+// BuildCIDRTLSListener creates the listener that applies the
+// serverNames of the rules with toCIDR or toCIDRSet. The firewall
+// sends to it the TCP of each port of ports, so one listener serves
+// the connections of several destination ports. The name of the
+// listener is "cidr_tls".
+//
+// The filter chain matcher of the listener selects the chain of a
+// connection by its original destination port and address, which the
+// original_dst listener filter restores, and by its SNI. See
+// [buildCIDRTLSFilterChainMatcher]. Each entry of ports gives the
+// connections of its port these results:
+//
+//   - A TLS connection to an address of a region of the entry passes
+//     when its SNI matches a server name of the region. The listener
+//     forwards it to the original destination of the connection, via
+//     the original_dst cluster. It does not resolve the SNI, so the
+//     connection reaches only an address of the region.
+//   - Every connection to an address of a region with the AllowAll
+//     field passes the same way, whether or not it is TLS.
+//   - Every other TLS connection passes or fails by the Rules of the
+//     entry, as on the listener of [BuildTLSListener] for the port.
+//     The chains of [buildTLSChainSet] handle it, and they connect to
+//     the port of the entry on the host of the SNI.
+//   - Every other connection uses the default filter chain, which
+//     closes it. See [buildDefaultRejectFilterChain].
+//
+// The name of each chain of an entry starts with the port of the
+// entry. The stat prefix of the TCP proxies of an entry is "cidr_tls"
+// with the port.
+//
+// The listener forwards to the original destination of a connection
+// without a check of that address against the addresses of the host.
+// The firewall must therefore send TCP to the listener only when its
+// destination is an address that the host does not own.
+//
+// The TLS inspector waits for the first bytes from the client. So a
+// connection in a protocol where the server sends first does not
+// pass, even to an address of a region with the AllowAll field.
+//
+// The tcpAL is the access log slice for the TCP-level chains, and the
+// httpAL is the access log slice for the MITM chains, as for
+// [BuildTLSListener]. When transparent is true, the listener binds to
+// [::] (dual-stack) with IP_TRANSPARENT for VM mode. When transparent
+// is false, the listener binds to 127.0.0.1 and to [::1] for the
+// traffic that nftables redirects in container mode.
+func BuildCIDRTLSListener(
+	listenPort int,
+	ports []CIDRTLSPort,
+	tcpAL, httpAL []AccessLog,
+	certsDir string,
+	transparent bool,
+) Listener {
+	var (
+		chains  []filterChain
+		matches = make([]cidrTLSPortMatch, 0, len(ports))
+		reject  bool
+	)
+
+	for _, p := range ports {
+		prefix := strconv.Itoa(p.Port) + "_"
+		statPrefix := cidrTLSName + "_" + strconv.Itoa(p.Port)
+
+		set := buildTLSChainSet(prefix, p.Port, statPrefix, p.Rules, p.Open,
+			tcpAL, httpAL, certsDir, sharedDNSCacheConfig)
+
+		match := cidrTLSPortMatch{
+			port:             p.Port,
+			regions:          p.Regions,
+			routes:           set.routes,
+			openChain:        set.openChain,
+			originalDstChain: prefix + originalDstChainName,
+		}
+
+		chains = append(chains, filterChain{
+			Name: match.originalDstChain,
+			Filters: []filter{{
+				Name: tcpProxyFilterName,
+				TypedConfig: tcpProxyConfig{
+					AtType:     tcpProxyTypeURL,
+					StatPrefix: statPrefix,
+					Cluster:    originalDstCluster,
+					AccessLog:  tcpAL,
+				},
+			}},
+		})
+		chains = append(chains, set.chains...)
+		matches = append(matches, match)
+
+		// A region without server names needs the reject chain when
+		// the entry has no route and no open chain.
+		if len(set.routes) == 0 && set.openChain == "" {
+			reject = reject || slices.ContainsFunc(p.Regions, func(r config.CIDRServerNameRegion) bool {
+				return !r.AllowAll && len(r.ServerNames) == 0
+			})
+		}
+	}
+
+	defaultChain := buildDefaultRejectFilterChain(cidrTLSName, tcpAL)
+
+	if reject {
+		rejectChain := buildDefaultRejectFilterChain(cidrTLSName, tcpAL)
+		rejectChain.Name = rejectChainName
+
+		chains = append(chains, rejectChain)
+	}
+
+	return Listener{
+		Name:                cidrTLSName,
+		Address:             &address{SocketAddress: listenSocketAddr(transparent, listenPort)},
+		AdditionalAddresses: listenAdditionalAddrs(transparent, listenPort),
+		Transparent:         transparent,
+		Freebind:            listenFreebind(transparent),
+		DefaultFilterChain:  &defaultChain,
+		FilterChainMatcher:  buildCIDRTLSFilterChainMatcher(matches, rejectChainName),
+		ListenerFilters: []NamedTyped{
+			originalDstListenerFilter(),
+			tlsInspectorListenerFilter(),
+		},
+		FilterChains: chains,
 	}
 }
 

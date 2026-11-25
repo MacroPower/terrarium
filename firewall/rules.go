@@ -597,15 +597,22 @@ func addFilterRules(
 	// rules with toCIDR or toCIDRSet on port 80.
 	cidrHTTP := len(cfg.ResolveCIDRHTTPRegions(ctx)) > 0
 
+	// The TCP ports whose non-local TCP goes to the listener on
+	// [config.CIDRTLSPort], which applies the serverNames of the
+	// rules with toCIDR or toCIDRSet.
+	cidrTLSPorts := cfg.ResolveCIDRServerNamePorts(ctx)
+
 	// NAT chain.
-	addNATRules(conn, table, cfg, resolvedPorts, openPortListeners, cidrHTTP, cidr4, cidr6,
+	addNATRules(conn, table, cfg, resolvedPorts, openPortListeners, cidrHTTP, cidrTLSPorts, cidr4, cidr6,
 		allDenyCIDRs, denyPortOnly, catchAllFQDNRules, catchAllSets, uids)
 
 	// The CIDR catch-all listener of Envoy forwards each connection
 	// to its original destination. So does the listener of each TCP
 	// port that a rule with toPorts and no L3 selector opens. The
 	// listener on [config.CIDRHTTPPort] does the same for each
-	// request that passes its HTTP rules. In VM mode each of these
+	// request that passes its HTTP rules, and the listener on
+	// [config.CIDRTLSPort] for each connection that passes its
+	// serverNames. In VM mode each of these
 	// listeners listens on its port of every address. Forwarded TCP
 	// to that port keeps its destination, so the FORWARD chain
 	// evaluates it. The INPUT chain drops the TCP to the port that
@@ -620,10 +627,14 @@ func addFilterRules(
 		originalDstPorts = append(originalDstPorts, port16(config.CIDRHTTPPort))
 	}
 
+	if len(cidrTLSPorts) > 0 {
+		originalDstPorts = append(originalDstPorts, port16(config.CIDRTLSPort))
+	}
+
 	// VM mode: NAT PREROUTING, FORWARD, and INPUT for forwarded
 	// container traffic.
 	if uids.VMMode {
-		addNATPreRouting(conn, table, resolvedPorts, openPortListeners, cidrHTTP, cfg.TCPForwards,
+		addNATPreRouting(conn, table, resolvedPorts, openPortListeners, cidrHTTP, cidrTLSPorts, cfg.TCPForwards,
 			deny4, denyPortOnly, uids)
 		addForwardChain(conn, table, terrariumChain)
 		addInputChain(conn, table, terrariumChain, originalDstPorts)

@@ -400,6 +400,7 @@ func TestInitE2EEnvoyListensOnBothLoopbacks(t *testing.T) {
 		"open port":      config.ProxyPortBase + 9090,
 		"cidr catch-all": config.CIDRCatchAllPort,
 		"cidr http":      config.CIDRHTTPPort,
+		"cidr tls":       config.CIDRTLSPort,
 		"catch-all":      config.CatchAllProxyPort,
 	}
 
@@ -430,6 +431,14 @@ func TestInitE2EEnvoyListensOnBothLoopbacks(t *testing.T) {
 		"        rules:\n"+
 		"          http:\n"+
 		"            - method: GET\n"+
+		"  - toCIDR:\n"+
+		"      - 203.0.113.0/24\n"+
+		"    toPorts:\n"+
+		"      - ports:\n"+
+		"          - port: \"443\"\n"+
+		"            protocol: TCP\n"+
+		"        serverNames:\n"+
+		"          - db.example.com\n"+
 		"  - toPorts:\n"+
 		"      - ports:\n"+
 		"          - port: \"9090\"\n"+

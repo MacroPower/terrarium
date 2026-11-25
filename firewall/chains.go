@@ -505,6 +505,11 @@ func addDenyPortRules(
 // includes ICMP. A rule with ports accepts only the protocol and the
 // port of each entry of its Ports. An entry with port 0 accepts
 // every port of its protocol.
+//
+// The Ports of a rule leave out the ports of its toPorts entries with
+// serverNames, so a chain does not accept the traffic of those ports.
+// See [config.Config.ResolveCIDRRules]. The per-port REDIRECT rules of
+// the NAT chain send that TCP to Envoy, which checks the server name.
 func addCIDRChains(
 	conn Conn, table *nftables.Table, parentChain *nftables.Chain,
 	cidrs []config.ResolvedCIDR, uids UIDs, emitter logEmitter,
@@ -551,16 +556,10 @@ func addCIDRChains(
 			}
 		}
 
-		// CIDR ACCEPTs scoped to this rule. CIDR rules with
-		// serverNames skip ACCEPT here; they are handled by NAT
-		// REDIRECT to Envoy for SNI inspection. CIDR rules with
-		// L7 ports also skip ACCEPT for those ports; they are
-		// handled by REDIRECT to Envoy for HTTP filtering.
+		// CIDR ACCEPTs scoped to this rule. CIDR rules with L7
+		// ports skip ACCEPT for those ports, because a REDIRECT to
+		// Envoy handles them for HTTP filtering.
 		for _, rule := range group {
-			if len(rule.ServerNames) > 0 {
-				continue
-			}
-
 			_, cidrNet, err := net.ParseCIDR(rule.CIDR)
 			if err != nil {
 				continue
@@ -688,10 +687,13 @@ func addFQDNPortRules(
 //
 // When cidrHTTP is true, the per-port rules hold one more REDIRECT
 // rule for port 80, before the rule that sends the TCP of the port to
-// the HTTP forward listener. See [cidrHTTPRedirectMatch].
+// the HTTP forward listener. See [cidrHTTPRedirectMatch]. They also
+// hold one more REDIRECT rule for each port of cidrTLSPorts, before
+// the rule that sends the TCP of the port to the listener of the
+// port. See [cidrTLSRedirectMatch].
 func addNATRules(
 	conn Conn, table *nftables.Table, cfg *config.Config,
-	resolvedPorts, openPortListeners []int, cidrHTTP bool,
+	resolvedPorts, openPortListeners []int, cidrHTTP bool, cidrTLSPorts []int,
 	cidr4, cidr6, denyCIDRs []config.ResolvedCIDR,
 	denyPorts []config.ResolvedDenyPort,
 	catchAllFQDNRules []config.CatchAllFQDNRule, catchAllSets map[int]setRef,
@@ -752,6 +754,17 @@ func addNATRules(
 					matchFilteredTraffic(uids),
 					cidrHTTPRedirectMatch(),
 					redirectToPort(port16(config.CIDRHTTPPort)),
+				),
+			})
+		}
+
+		if slices.Contains(cidrTLSPorts, p) {
+			conn.AddRule(&nftables.Rule{
+				Table: table, Chain: natChain,
+				Exprs: flatExprs(
+					matchFilteredTraffic(uids),
+					cidrTLSRedirectMatch(p),
+					redirectToPort(port16(config.CIDRTLSPort)),
 				),
 			})
 		}
@@ -1049,11 +1062,12 @@ func denyPortNATMatches(ports []config.ResolvedDenyPort) [][]expr.Any {
 // another local service. That TCP goes on to the next REDIRECT rules
 // of the parent chain.
 //
-// Rules with serverNames are skipped entirely (they already fall to
-// per-port REDIRECT for SNI inspection). Individual L7 port entries
-// are also skipped (they fall to per-port REDIRECT for HTTP filtering).
-// Only TCP protocol entries emit REDIRECT rules. UDP uses TPROXY, not
-// NAT REDIRECT.
+// The Ports of a rule leave out the ports of its toPorts entries with
+// serverNames, so that TCP falls to the per-port REDIRECT rules for
+// SNI inspection. See [config.Config.ResolveCIDRRules]. Individual L7
+// port entries are skipped (they fall to per-port REDIRECT for HTTP
+// filtering). Only TCP protocol entries emit REDIRECT rules. UDP uses
+// TPROXY, not NAT REDIRECT.
 func addCIDRNATRedirect(
 	conn Conn, table *nftables.Table, parentChain *nftables.Chain,
 	cidrs []config.ResolvedCIDR, uids UIDs,
@@ -1141,15 +1155,10 @@ func addLocalDstReturn(conn Conn, table *nftables.Table, chain *nftables.Chain) 
 }
 
 // cidrNeedsTCPRedirect reports whether a resolved CIDR rule has TCP
-// ports eligible for NAT redirect. Rules with serverNames are handled
-// by per-port SNI redirect. L7 ports are handled by per-port HTTP
-// redirect. A portless rule (all-port) always needs redirect, and so
-// does a rule with port 0 for TCP.
+// ports eligible for NAT redirect. L7 ports are handled by per-port
+// HTTP redirect. A portless rule (all-port) always needs redirect, and
+// so does a rule with port 0 for TCP.
 func cidrNeedsTCPRedirect(rule config.ResolvedCIDR) bool {
-	if len(rule.ServerNames) > 0 {
-		return false
-	}
-
 	if len(rule.Ports) == 0 {
 		return true
 	}
@@ -1378,18 +1387,20 @@ func addMangleOutputChain(conn Conn, table *nftables.Table, uids UIDs) {
 // forwards to the original destination of a connection, without a
 // check of the port that the sender chose. These listeners are the
 // listener on [config.CIDRCatchAllPort], the listener of each port of
-// [config.Config.ResolveOpenPortListeners], and the listener on
-// [config.CIDRHTTPPort]. The kernel forwards that TCP to another host,
+// [config.Config.ResolveOpenPortListeners], the listener on
+// [config.CIDRHTTPPort], and the listener on [config.CIDRTLSPort].
+// The kernel forwards that TCP to another host,
 // so the FORWARD chain evaluates it as other forwarded TCP. The INPUT
 // chain ([addInputChain]) drops that TCP to an address of the VM.
 //
 // These rules do not match the TCP that such a listener serves. Local
 // TCP reaches the listener through a REDIRECT of the NAT output
 // chain, and that TCP arrives on the loopback interface. Forwarded
-// TCP reaches the listener of an open port and the listener on
-// [config.CIDRHTTPPort] through a DNAT of the NAT prerouting chain
-// ([addNATPreRouting]). This chain sees that TCP before the DNAT,
-// with the port that the sender chose.
+// TCP reaches the listener of an open port, the listener on
+// [config.CIDRHTTPPort], and the listener on [config.CIDRTLSPort]
+// through a DNAT of the NAT prerouting chain ([addNATPreRouting]).
+// This chain sees that TCP before the DNAT, with the port that the
+// sender chose.
 func addManglePreRoutingChain(
 	conn Conn, table *nftables.Table,
 	udpPort uint16, originalDstPorts []uint16,
@@ -2141,7 +2152,10 @@ func dnsGuardExprs() []expr.Any {
 //
 // When cidrHTTP is true, the chain holds one more DNAT rule for port
 // 80, before the rule that sends the TCP of the port to the HTTP
-// forward listener. See [cidrHTTPRedirectMatch].
+// forward listener. See [cidrHTTPRedirectMatch]. The chain also holds
+// one more DNAT rule for each port of cidrTLSPorts, before the rule
+// that sends the TCP of the port to the listener of the port. See
+// [cidrTLSRedirectMatch].
 //
 // Before the per-port DNAT rules, the chain accepts forwarded TCP to
 // the IPv4 CIDRs of deny rules ([addDenyCIDRNATPreRoutingAccept]) and
@@ -2156,7 +2170,8 @@ func dnsGuardExprs() []expr.Any {
 // of the host.
 func addNATPreRouting(
 	conn Conn, table *nftables.Table,
-	resolvedPorts, openPortListeners []int, cidrHTTP bool, tcpForwards []config.TCPForward,
+	resolvedPorts, openPortListeners []int, cidrHTTP bool, cidrTLSPorts []int,
+	tcpForwards []config.TCPForward,
 	denyCIDR4 []config.ResolvedCIDR, denyPorts []config.ResolvedDenyPort, uids UIDs,
 ) {
 	chain := conn.AddChain(&nftables.Chain{
@@ -2223,6 +2238,18 @@ func addNATPreRouting(
 					matchNFProto(unix.NFPROTO_IPV4),
 					cidrHTTPRedirectMatch(),
 					dnatToLocal(port16(config.CIDRHTTPPort)),
+				),
+			})
+		}
+
+		if slices.Contains(cidrTLSPorts, port) {
+			conn.AddRule(&nftables.Rule{
+				Table: table, Chain: chain,
+				Exprs: flatExprs(
+					matchNotIIFName("lo"),
+					matchNFProto(unix.NFPROTO_IPV4),
+					cidrTLSRedirectMatch(port),
+					dnatToLocal(port16(config.CIDRTLSPort)),
 				),
 			})
 		}
@@ -2307,6 +2334,33 @@ func cidrHTTPRedirectMatch() []expr.Any {
 	return flatExprs(
 		matchL4Proto(unix.IPPROTO_TCP),
 		matchDstPort(port16(config.PlainHTTPPort)),
+		matchNotLocalDst(),
+	)
+}
+
+// cidrTLSRedirectMatch returns the match of the rule that sends the
+// TCP of port to the Envoy listener on [config.CIDRTLSPort]. It
+// matches the TCP of the port to an address that the host does not
+// own. The NAT output chain and the NAT prerouting chain hold such a
+// rule for each port of [config.Config.ResolveCIDRServerNamePorts].
+//
+// That listener applies the serverNames of the rules with toCIDR or
+// toCIDRSet by the original destination address of each connection.
+// It forwards each connection that passes them to that address, and
+// Envoy connects with its own UID, which the firewall does not
+// filter. A CIDR such as 0.0.0.0/0 covers the addresses of the host,
+// which include 127.0.0.0/8, ::1, and the addresses of the VM or of
+// the container. Without the match on the address, the workload
+// reaches each local TLS service on the port through Envoy, as long
+// as its connections name a server name of the rule.
+//
+// TCP of the port to an address of the host goes on to the next rule
+// of the port, which sends it to the listener of the port. That
+// listener applies only the toFQDNs rules.
+func cidrTLSRedirectMatch(port int) []expr.Any {
+	return flatExprs(
+		matchL4Proto(unix.IPPROTO_TCP),
+		matchDstPort(port16(port)),
 		matchNotLocalDst(),
 	)
 }
@@ -2572,7 +2626,8 @@ func addForwardChain(conn Conn, table *nftables.Table, terrariumChain *nftables.
 // forwards to the original destination of a connection. These
 // listeners are the listener on [config.CIDRCatchAllPort], the
 // listener of each port of [config.Config.ResolveOpenPortListeners],
-// and the listener on [config.CIDRHTTPPort]. Each listener listens on
+// the listener on [config.CIDRHTTPPort], and the listener on
+// [config.CIDRTLSPort]. Each listener listens on
 // its port of every address of the VM. So for TCP to an address of
 // the VM on that port, the original destination is the listener
 // itself. Envoy then connects to itself again for each connection

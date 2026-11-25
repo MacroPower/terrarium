@@ -3288,6 +3288,36 @@ func TestApplyRules_CIDR_NATRedirect(t *testing.T) {
 			},
 			want: map[string][]string{},
 		},
+		"CIDR with serverNames beside an entry for another port": {
+			egress: func() []config.EgressRule {
+				return []config.EgressRule{{
+					ToCIDR: []string{"0.0.0.0/0"},
+					ToPorts: []config.PortRule{
+						{
+							Ports:       []config.Port{{Port: "443", Protocol: "TCP"}},
+							ServerNames: []string{"example.com"},
+						},
+						{Ports: []config.Port{{Port: "22", Protocol: "TCP"}}},
+					},
+				}}
+			},
+			want: map[string][]string{"cidr_nat_0": {"redirect 0.0.0.0/0 22"}},
+		},
+		"CIDR with serverNames beside an entry without them for the same port": {
+			egress: func() []config.EgressRule {
+				return []config.EgressRule{{
+					ToCIDR: []string{"0.0.0.0/0"},
+					ToPorts: []config.PortRule{
+						{
+							Ports:       []config.Port{{Port: "443", Protocol: "TCP"}},
+							ServerNames: []string{"example.com"},
+						},
+						{Ports: []config.Port{{Port: "443", Protocol: "TCP"}}},
+					},
+				}}
+			},
+			want: map[string][]string{"cidr_nat_0": {"redirect 0.0.0.0/0 443"}},
+		},
 	}
 
 	modes := map[string]firewall.UIDs{
@@ -3446,6 +3476,10 @@ func TestApplyRules_CIDR_FilterProtocols(t *testing.T) {
 		return config.PortRule{Ports: ports}
 	}
 
+	sni := func(ports ...config.Port) config.PortRule {
+		return config.PortRule{Ports: ports, ServerNames: []string{"db.example.com"}}
+	}
+
 	tests := map[string]struct {
 		egress []config.EgressRule
 		// want holds the rules of each cidr_N chain of the filter,
@@ -3507,6 +3541,42 @@ func TestApplyRules_CIDR_FilterProtocols(t *testing.T) {
 				ToPorts: []config.PortRule{ports(config.Port{Port: "0", Protocol: "TCP"})},
 			}},
 			want: map[string][]string{"cidr_0": {"accept TCP 2001:db8::/32"}},
+		},
+		// Envoy checks the server name of the TCP of an entry with
+		// serverNames, so the chain accepts only the traffic of the
+		// other entries. A rule without another entry has no chain.
+		"entry with serverNames": {
+			egress: []config.EgressRule{toCIDR(sni(config.Port{Port: "443", Protocol: "TCP"}))},
+			want:   map[string][]string{},
+		},
+		"entry with serverNames for the wildcard TCP port": {
+			egress: []config.EgressRule{toCIDR(sni(config.Port{Port: "0", Protocol: "TCP"}))},
+			want:   map[string][]string{},
+		},
+		"entry with serverNames and without ports": {
+			egress: []config.EgressRule{toCIDR(sni())},
+			want:   map[string][]string{},
+		},
+		"entry with serverNames beside an entry for another port": {
+			egress: []config.EgressRule{toCIDR(
+				sni(config.Port{Port: "443", Protocol: "TCP"}),
+				ports(config.Port{Port: "22", Protocol: "TCP"}),
+			)},
+			want: map[string][]string{"cidr_0": {"accept TCP " + cidr + " 22"}},
+		},
+		"entry with serverNames beside an entry without them for the same port": {
+			egress: []config.EgressRule{toCIDR(
+				sni(config.Port{Port: "443", Protocol: "TCP"}),
+				ports(config.Port{Port: "443", Protocol: "TCP"}),
+			)},
+			want: map[string][]string{"cidr_0": {"accept TCP " + cidr + " 443"}},
+		},
+		"rule with serverNames before another CIDR rule": {
+			egress: []config.EgressRule{
+				toCIDR(sni(config.Port{Port: "443", Protocol: "TCP"})),
+				{ToCIDR: []string{"198.51.100.0/24"}},
+			},
+			want: map[string][]string{"cidr_0": {"accept any 198.51.100.0/24"}},
 		},
 		"each rule keeps its own protocols": {
 			egress: []config.EgressRule{
@@ -4724,7 +4794,8 @@ func TestApplyRules_VMMode_MangleOriginalDstPort(t *testing.T) {
 // mangle PREROUTING chain accepts forwarded TCP to the port of the
 // listener without a mark. The INPUT chain drops the TCP to that port
 // that no NAT chain rewrote. The two chains guard the listener on
-// [config.CIDRHTTPPort] the same way.
+// [config.CIDRHTTPPort] and the listener on [config.CIDRTLSPort] the
+// same way.
 func TestApplyRules_VMMode_OpenPortListenerPorts(t *testing.T) {
 	t.Parallel()
 
@@ -4801,6 +4872,7 @@ func TestApplyRules_VMMode_OpenPortListenerPorts(t *testing.T) {
 	const (
 		cidrCatchAll = uint16(config.CIDRCatchAllPort)
 		cidrHTTP     = uint16(config.CIDRHTTPPort)
+		cidrTLS      = uint16(config.CIDRTLSPort)
 	)
 
 	tcs := map[string]struct {
@@ -4892,6 +4964,37 @@ func TestApplyRules_VMMode_OpenPortListenerPorts(t *testing.T) {
 			uids:    testVMUIDs,
 			want:    []uint16{cidrCatchAll},
 			notWant: []uint16{cidrHTTP, 15080},
+		},
+		// The listener on the CIDR TLS port forwards each connection
+		// that passes its serverNames to the original destination.
+		// The listener of the port of the rule does not.
+		"VM CIDR rule with serverNames": {
+			egress: egressRules(
+				config.EgressRule{ToPorts: []config.PortRule{{
+					Ports: []config.Port{{Port: "8080", Protocol: "TCP"}},
+				}}},
+				config.EgressRule{
+					ToCIDR: []string{"10.1.0.0/24"},
+					ToPorts: []config.PortRule{{
+						Ports:       []config.Port{{Port: "443", Protocol: "TCP"}, {Port: "8443", Protocol: "TCP"}},
+						ServerNames: []string{"db.example.com"},
+					}},
+				},
+			),
+			uids:    testVMUIDs,
+			want:    []uint16{cidrCatchAll, 23080, cidrTLS},
+			notWant: []uint16{15443, 23443},
+		},
+		// Without serverNames, the bootstrap does not hold that
+		// listener.
+		"VM CIDR rule without serverNames": {
+			egress: egressRules(config.EgressRule{
+				ToCIDR:  []string{"10.1.0.0/24"},
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "443", Protocol: "TCP"}}}},
+			}),
+			uids:    testVMUIDs,
+			want:    []uint16{cidrCatchAll},
+			notWant: []uint16{cidrTLS, 15443},
 		},
 		"container TCP ports": {
 			egress: open(
@@ -6201,7 +6304,7 @@ func TestApplyRules_LogRules_PerRuleAllowIndex(t *testing.T) {
 					},
 				},
 				// 2: CIDR rule with serverNames. Envoy handles all
-				// of it, so its chain has no ACCEPT.
+				// of it, so the rule has no chain.
 				{
 					ToCIDR: []string{"192.0.2.0/24"},
 					ToPorts: []config.PortRule{{
@@ -6228,7 +6331,7 @@ func TestApplyRules_LogRules_PerRuleAllowIndex(t *testing.T) {
 				{ToPorts: []config.PortRule{udp("9999")}},
 			},
 			// Every ACCEPT of a per-rule chain has a log rule, so
-			// cidr_0 holds one ACCEPT, for UDP 53, and cidr_1 none.
+			// cidr_0 holds one ACCEPT, for UDP 53.
 			// The ICMP rules accept only ICMP, so they resolve
 			// neither as a CIDR rule nor as a catch-all FQDN rule.
 			want: map[string][]int{

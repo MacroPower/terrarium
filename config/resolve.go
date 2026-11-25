@@ -211,7 +211,7 @@ func (c *Config) TCPForwardHosts() []string {
 // The result leaves out the rules with toCIDR or toCIDRSet. Such a
 // rule selects destination addresses and does not name a domain. See
 // [Config.ResolveCIDRHTTPRegions] for the HTTP rules of those rules
-// and [Config.ResolveServerNameRulesForPort] for their serverNames.
+// and [Config.ResolveCIDRServerNameRegions] for their serverNames.
 //
 // Note: matchPattern values (e.g. "*.example.com", "**.example.com")
 // are preserved as domain keys. The filter chain matcher of each TLS
@@ -449,40 +449,6 @@ func splitHeadersEntry(entry string) (string, string, bool) {
 	}
 
 	return name, value, hasValue
-}
-
-// portRuleMatchesPort reports whether a port rule matches a specific
-// port number. An empty Ports list matches all ports (Cilium semantics
-// for L7-only toPorts). When EndPort is set, the rule matches any port
-// in the range [Port, EndPort] inclusive.
-func portRuleMatchesPort(ctx context.Context, pr PortRule, port int) bool {
-	if len(pr.Ports) == 0 {
-		return true
-	}
-
-	for _, p := range pr.Ports {
-		resolved, err := ResolvePort(ctx, p.Port)
-		if err != nil {
-			continue
-		}
-
-		n := int(resolved)
-
-		// Port 0 is a wildcard: matches any target port.
-		if n == 0 {
-			return true
-		}
-
-		if p.EndPort > 0 && port >= n && port <= p.EndPort {
-			return true
-		}
-
-		if n == port {
-			return true
-		}
-	}
-
-	return false
 }
 
 // portRuleHasTCPPort reports whether a [PortRule] contains a
@@ -1161,6 +1127,14 @@ func isBareWildcard(pattern string) bool {
 // [ResolvedPortProto] that has Port 0 for each such protocol.
 // ResolveCIDRRules skips rules with icmps, because they allow only
 // ICMP to their CIDRs. [Config.ResolveICMPRules] resolves them.
+//
+// The ports of a result come only from the toPorts entries without
+// serverNames. An entry with serverNames allows only the TLS
+// connections with a listed server name, so the firewall does not
+// accept the traffic of its ports. The listener on [CIDRTLSPort]
+// applies the serverNames, see [Config.ResolveCIDRServerNameRegions].
+// ResolveCIDRRules skips a rule when each of its toPorts entries has
+// serverNames.
 func (c *Config) ResolveCIDRRules(ctx context.Context) ([]ResolvedCIDR, []ResolvedCIDR) {
 	var ipv4, ipv6 []ResolvedCIDR
 
@@ -1174,8 +1148,15 @@ func (c *Config) ResolveCIDRRules(ctx context.Context) ([]ResolvedCIDR, []Resolv
 			continue
 		}
 
-		ports := resolvePortsFromRule(ctx, cidrRules[ri])
-		serverNames := collectServerNames(cidrRules[ri])
+		// An empty list of port rules selects every port, so a
+		// rule whose entries all have serverNames must not reach
+		// [resolvePortsFromPortRules].
+		portRules := portRulesWithoutServerNames(cidrRules[ri].ToPorts)
+		if len(cidrRules[ri].ToPorts) > 0 && len(portRules) == 0 {
+			continue
+		}
+
+		ports := resolvePortsFromPortRules(ctx, portRules)
 
 		// Collect ports that have L7 rules so the firewall can
 		// redirect those to Envoy instead of issuing RETURN.
@@ -1192,13 +1173,11 @@ func (c *Config) ResolveCIDRRules(ctx context.Context) ([]ResolvedCIDR, []Resolv
 		for _, cidr := range allCIDRs {
 			v4, v6 := classifyCIDR(cidr, ports, ri)
 			if v4 != nil {
-				v4.ServerNames = serverNames
 				v4.L7Ports = l7Ports
 				ipv4 = append(ipv4, *v4)
 			}
 
 			if v6 != nil {
-				v6.ServerNames = serverNames
 				v6.L7Ports = l7Ports
 				ipv6 = append(ipv6, *v6)
 			}
@@ -1208,44 +1187,16 @@ func (c *Config) ResolveCIDRRules(ctx context.Context) ([]ResolvedCIDR, []Resolv
 	return ipv4, ipv6
 }
 
-// ResolveServerNameRulesForPort returns resolved rules from CIDR
-// rules that have serverNames on the given port. These are converted
-// into [ResolvedRule] entries so Envoy can create SNI filter chains
-// for them. ServerNames on CIDR rules are always passthrough (no L7
-// HTTP inspection). FQDN rules with serverNames are handled by
-// [Config.ResolveRulesForPort] instead.
-func (c *Config) ResolveServerNameRulesForPort(ctx context.Context, port int) []ResolvedRule {
-	seen := make(map[string]bool)
+// portRulesWithoutServerNames returns the entries of portRules that
+// have no serverNames, in their order.
+func portRulesWithoutServerNames(portRules []PortRule) []PortRule {
+	var result []PortRule
 
-	var result []ResolvedRule
-
-	rules := c.EgressRules()
-	for ri := range rules {
-		if len(rules[ri].ToCIDR) == 0 && len(rules[ri].ToCIDRSet) == 0 {
-			continue
-		}
-
-		for _, pr := range rules[ri].ToPorts {
-			if len(pr.ServerNames) == 0 {
-				continue
-			}
-
-			if !portRuleMatchesPort(ctx, PortRule{Ports: pr.Ports}, port) {
-				continue
-			}
-
-			for _, name := range pr.ServerNames {
-				if !seen[name] {
-					seen[name] = true
-					result = append(result, ResolvedRule{Domain: name})
-				}
-			}
+	for _, pr := range portRules {
+		if len(pr.ServerNames) == 0 {
+			result = append(result, pr)
 		}
 	}
-
-	sort.Slice(result, func(i, j int) bool {
-		return result[i].Domain < result[j].Domain
-	})
 
 	return result
 }
@@ -1292,39 +1243,6 @@ func ruleHasServerNames(rule EgressRule) bool {
 	}
 
 	return false
-}
-
-// collectServerNames returns a deduplicated, sorted list of
-// serverNames from all toPorts entries on an egress rule.
-func collectServerNames(rule EgressRule) []string {
-	seen := make(map[string]bool)
-
-	var names []string
-
-	for _, pr := range rule.ToPorts {
-		for _, name := range pr.ServerNames {
-			if !seen[name] {
-				seen[name] = true
-				names = append(names, name)
-			}
-		}
-	}
-
-	sort.Strings(names)
-
-	if len(names) == 0 {
-		return nil
-	}
-
-	return names
-}
-
-// resolvePortsFromRule extracts a sorted, deduplicated list of resolved
-// port-protocol pairs from a rule's toPorts with
-// [resolvePortsFromPortRules]. It returns nil when the rule allows
-// every port of every protocol.
-func resolvePortsFromRule(ctx context.Context, rule EgressRule) []ResolvedPortProto {
-	return resolvePortsFromPortRules(ctx, rule.ToPorts)
 }
 
 // resolvePortsFromPortRules extracts a sorted, deduplicated list of

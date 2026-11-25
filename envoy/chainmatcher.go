@@ -4,7 +4,10 @@ import (
 	"cmp"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
+
+	"go.jacobcolvin.com/terrarium/config"
 )
 
 const (
@@ -17,6 +20,17 @@ const (
 
 	serverNameInputName    = "envoy.matching.inputs.server_name"
 	serverNameInputTypeURL = "type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.ServerNameInput"
+
+	destinationPortInputName    = "envoy.matching.inputs.destination_port"
+	destinationPortInputTypeURL = "type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.DestinationPortInput"
+
+	destinationIPInputName    = "envoy.matching.inputs.destination_ip"
+	destinationIPInputTypeURL = "type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.DestinationIPInput"
+
+	// The matcher extension that matches an IP address against
+	// prefixes, and the Any type URL of its config.
+	ipRangeMatcherName    = "envoy.matching.custom_matchers.ip_range_matcher"
+	ipRangeMatcherTypeURL = "type.googleapis.com/xds.type.matcher.v3.IPMatcher"
 
 	stringValueTypeURL = "type.googleapis.com/google.protobuf.StringValue"
 )
@@ -33,6 +47,11 @@ type serverNameRoute struct {
 
 	// The mitm field reports whether the chain terminates TLS.
 	mitm bool
+
+	// The originalDst field reports whether the domain is a server
+	// name of a rule with toCIDR or toCIDRSet. The chain of such a
+	// route forwards the connection to its original destination.
+	originalDst bool
 }
 
 // specificity orders the routes of a matcher. An exact server name has
@@ -54,9 +73,15 @@ func (r serverNameRoute) specificity() int {
 // The matcher checks the routes in this order and selects the chain of
 // the first route whose domain matches the SNI:
 //
-//  1. Each route with an exact server name.
-//  2. Each route with a wildcard pattern. A pattern with more labels
+//  1. Each route with the originalDst field.
+//  2. Each route with an exact server name.
+//  3. Each route with a wildcard pattern. A pattern with more labels
 //     after its last wildcard label comes first.
+//
+// A route with the originalDst field comes first because its rule
+// allows the connection to the address that the client connected to,
+// without an L7 restriction. The other routes send the connection to
+// an address of the SNI.
 //
 // When two routes are equal in this order, a route to a passthrough
 // chain comes before a route to a MITM chain. For example, the rules
@@ -83,6 +108,7 @@ func buildTLSFilterChainMatcher(routes []serverNameRoute, openChain string) *mat
 	routes = slices.Clone(routes)
 	slices.SortStableFunc(routes, func(a, b serverNameRoute) int {
 		return cmp.Or(
+			cmp.Compare(boolRank(b.originalDst), boolRank(a.originalDst)),
 			cmp.Compare(b.specificity(), a.specificity()),
 			cmp.Compare(boolRank(a.mitm), boolRank(b.mitm)),
 		)
@@ -135,9 +161,133 @@ func buildTLSFilterChainMatcher(routes []serverNameRoute, openChain string) *mat
 				Name:        transportProtocolInputName,
 				TypedConfig: typeOnly{AtType: transportProtocolInputTypeURL},
 			},
-			ExactMatchMap: matchMap{Map: map[string]onMatch{tlsTransportProtocol: *onTLS}},
+			ExactMatchMap: &matchMap{Map: map[string]onMatch{tlsTransportProtocol: *onTLS}},
 		},
 	}
+}
+
+// cidrTLSPortMatch holds the policy of one destination port for
+// [buildCIDRTLSFilterChainMatcher].
+type cidrTLSPortMatch struct {
+	// The originalDstChain field is the name of the filter chain
+	// that forwards a connection to its original destination.
+	originalDstChain string
+
+	// The openChain field is the name of the filter chain for each
+	// TLS connection that no route matches. It is empty when the
+	// policy does not allow such a connection.
+	openChain string
+
+	// The regions field is the result of
+	// [config.Config.ResolveCIDRServerNameRegions] for the port.
+	regions []config.CIDRServerNameRegion
+
+	// The routes field holds the routes of the toFQDNs rules of the
+	// port.
+	routes []serverNameRoute
+
+	// The port field is the destination port.
+	port int
+}
+
+// buildCIDRTLSFilterChainMatcher builds the filter chain matcher of
+// the listener of [BuildCIDRTLSListener]. The matcher selects the
+// chain of each connection in these steps:
+//
+//  1. The destination port of the connection selects the entry of
+//     ports. That port is the port that the client connected to,
+//     which the original_dst listener filter restores.
+//  2. The destination address selects the region of that entry. The
+//     region that holds the longest prefix that covers the address
+//     takes the connection.
+//  3. In a region with the AllowAll field, the connection uses the
+//     chain originalDstChain of the entry, whether or not it is TLS.
+//  4. In every other region, the matcher of
+//     [buildTLSFilterChainMatcher] selects the chain by the SNI. Its
+//     routes are one route to the chain originalDstChain for each
+//     server name of the region, and then the routes of the entry.
+//
+// A region without server names can have no route and no open chain.
+// The matcher then selects the chain rejectChain for each connection
+// to an address of the region. The region needs a result of its own,
+// because Envoy otherwise takes the result of the region that holds
+// the next shorter prefix. See [ipRangeMatcher].
+//
+// The matcher does not give a chain to a connection to another port.
+// It also leaves a connection without a chain when the matcher of the
+// region of the connection does. Envoy handles such a connection in
+// the default filter chain of the listener.
+func buildCIDRTLSFilterChainMatcher(ports []cidrTLSPortMatch, rejectChain string) *matcher {
+	byPort := make(map[string]onMatch, len(ports))
+
+	for _, p := range ports {
+		ranges := make([]ipRangeMatcher, 0, len(p.regions))
+
+		for _, region := range p.regions {
+			prefixes := make([]cidrRange, 0, len(region.CIDRs))
+			for _, prefix := range region.CIDRs {
+				prefixes = append(prefixes, cidrRange{
+					AddressPrefix: prefix.Addr().String(),
+					PrefixLen:     prefix.Bits(),
+				})
+			}
+
+			ranges = append(ranges, ipRangeMatcher{
+				Ranges:    prefixes,
+				OnMatch:   cidrTLSRegionOnMatch(p, region, rejectChain),
+				Exclusive: true,
+			})
+		}
+
+		byPort[strconv.Itoa(p.port)] = onMatch{Matcher: &matcher{
+			MatcherTree: &matcherTree{
+				Input: typedExtensionConfig{
+					Name:        destinationIPInputName,
+					TypedConfig: typeOnly{AtType: destinationIPInputTypeURL},
+				},
+				CustomMatch: &typedExtensionConfig{
+					Name: ipRangeMatcherName,
+					TypedConfig: ipMatcherConfig{
+						AtType:        ipRangeMatcherTypeURL,
+						RangeMatchers: ranges,
+					},
+				},
+			},
+		}}
+	}
+
+	return &matcher{
+		MatcherTree: &matcherTree{
+			Input: typedExtensionConfig{
+				Name:        destinationPortInputName,
+				TypedConfig: typeOnly{AtType: destinationPortInputTypeURL},
+			},
+			ExactMatchMap: &matchMap{Map: byPort},
+		},
+	}
+}
+
+// cidrTLSRegionOnMatch returns the result of
+// [buildCIDRTLSFilterChainMatcher] for the connections of port p to
+// an address of region.
+func cidrTLSRegionOnMatch(p cidrTLSPortMatch, region config.CIDRServerNameRegion, rejectChain string) onMatch {
+	if region.AllowAll {
+		return onMatch{Action: filterChainAction(p.originalDstChain)}
+	}
+
+	routes := make([]serverNameRoute, 0, len(region.ServerNames)+len(p.routes))
+	for _, name := range region.ServerNames {
+		routes = append(routes, serverNameRoute{domain: name, chain: p.originalDstChain, originalDst: true})
+	}
+
+	routes = append(routes, p.routes...)
+
+	m := buildTLSFilterChainMatcher(routes, p.openChain)
+	if m == nil {
+		return onMatch{Action: filterChainAction(rejectChain)}
+	}
+
+	return onMatch{Matcher: m}
 }
 
 // serverNameMatch returns the string matcher for the SNI of a

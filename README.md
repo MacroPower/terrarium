@@ -469,13 +469,19 @@ proxy's stderr.
 gives the format of a line.
 
 Proxy mode filters TCP egress only. UDP egress (DNS, QUIC) is not
-proxied and stays blocked by the sandbox. Allow-rule kinds a forward
-proxy cannot enforce -- `toCIDR`/`toCIDRSet` ranges with their HTTP
-rules, `icmps`, open port ranges, and `tcpForwards` -- are skipped with
-a warning (this only narrows the policy). The `serverNames` of a
-`toCIDR`/`toCIDRSet` rule still apply, to every address.
-`egressDeny` rules are rejected, since the proxy
-cannot enforce them and silently dropping them would widen the policy.
+proxied and stays blocked by the sandbox. A forward proxy cannot
+enforce some kinds of allow rules, so the proxy skips them and logs a
+warning. Without them, the policy allows less. The proxy skips these
+kinds:
+
+- `toCIDR` and `toCIDRSet` rules, with their HTTP rules and their
+  `serverNames`.
+- `icmps` rules.
+- Open port ranges.
+- `tcpForwards` entries.
+
+The proxy rejects a policy with `egressDeny` rules. It cannot enforce
+them, and a policy without them is wider.
 See `terrarium proxy --help` for the full flag reference.
 
 ## Examples
@@ -771,6 +777,7 @@ graph TD
     envoy_fqdn["Envoy per-port listeners\n(:15443 for 443\n:15080 for 80\n:15001 catch-all)"]
     envoy_cidr["Envoy CIDR catch-all\n(:15003, original_dst)"]
     envoy_cidr_http["Envoy CIDR HTTP\n(:15004, original_dst)"]
+    envoy_cidr_tls["Envoy CIDR TLS\n(:15005, original_dst)"]
     envoy_udp["Envoy UDP listener\n(:15002)"]
     dns["DNS proxy\n(:53)"]
     upstream(("Upstream"))
@@ -784,6 +791,7 @@ graph TD
     nat -- "deny CIDR, deny port\n(ACCEPT, no redirect)" --> filter
     nat -- "CIDR TCP,\nFQDN TCP without ports" --> envoy_cidr --> upstream
     nat -- "port 80 with\nCIDR HTTP rules" --> envoy_cidr_http --> upstream
+    nat -- "ports with\nCIDR serverNames" --> envoy_cidr_tls --> upstream
     nat -- "FQDN TCP with ports,\nopen TCP ports" --> envoy_fqdn --> upstream
     nat -- "non-policy TCP" --> envoy_fqdn
     filter -- "denied" --> drop
@@ -807,11 +815,11 @@ order:
    and goes on to the REDIRECT rules.
 3. Allow CIDR chains REDIRECT the TCP of each CIDR rule to the CIDR catch-all
    listener (port 15003). The chains skip the ports with HTTP rules and the
-   rules with `serverNames`, whose TCP goes on to the per-port rules. TCP to an
-   address of the host skips these chains and goes on to the next REDIRECT
-   rules, even when a CIDR such as `0.0.0.0/0` or `127.0.0.0/8` covers the
-   address. Those addresses include `127.0.0.0/8`, `::1`, and the addresses of
-   the VM or of the container.
+   `toPorts` entries with `serverNames`, whose TCP goes on to the per-port
+   rules. TCP to an address of the host skips these chains and goes on to the
+   next REDIRECT rules, even when a CIDR such as `0.0.0.0/0` or `127.0.0.0/8`
+   covers the address. Those addresses include `127.0.0.0/8`, `::1`, and the
+   addresses of the VM or of the container.
 4. The FQDN chain REDIRECTs the TCP of each FQDN rule without ports to the
    same listener. Its rules match every port of the addresses that the DNS
    proxy resolved for the domains of the rule. A rule whose ports all have the
@@ -824,13 +832,17 @@ order:
    port 80 to the CIDR HTTP listener (port 15004). TCP to an address of the
    host skips that rule and goes on to the rule of port 80. See
    [CIDR HTTP rules](#cidr-http-rules).
-6. Per-port FQDN rules REDIRECT to the listener of the port.
+6. When a CIDR rule applies `serverNames` on a port, a rule REDIRECTs the TCP
+   of that port to the CIDR TLS listener (port 15005). TCP to an address of
+   the host skips that rule and goes on to the rule of the port. See
+   [CIDR server names](#cidr-server-names).
+7. Per-port FQDN rules REDIRECT to the listener of the port.
    Per-port rules also REDIRECT TCP to each open TCP port to the listener of
    the port. On such a port other than 80, TCP to an address of the host skips
    the rule of the port and goes on to the catch-all rule. See
    [Open TCP ports](#open-tcp-ports).
-7. TCP forward rules REDIRECT to the listener of the port.
-8. A catch-all rule REDIRECTs the remaining TCP to port 15001.
+8. TCP forward rules REDIRECT to the listener of the port.
+9. A catch-all rule REDIRECTs the remaining TCP to port 15001.
 
 The ACCEPT verdict ends the NAT chain before a REDIRECT rule matches. The
 packet keeps its original destination, so the deny rules of the filter chain
@@ -855,7 +867,9 @@ connection that it forwards. Rules such as `toEntities: [world]` and
 port without HTTP rules or `serverNames`.
 
 A CIDR rule with HTTP rules does not allow a request to an address of the host
-either. See [CIDR HTTP rules](#cidr-http-rules).
+either. See [CIDR HTTP rules](#cidr-http-rules). A CIDR rule with `serverNames`
+does not allow a connection to such an address. See
+[CIDR server names](#cidr-server-names).
 
 Specialized listeners handle ports 443 (TLS passthrough, port 15443) and 80
 (HTTP forward, port 15080). Per-rule port restrictions get dedicated listeners
@@ -877,7 +891,9 @@ such as SMTP or MySQL, Envoy connects to the server one second after the client
 connects to Envoy.
 
 A CIDR rule allows this traffic to the addresses of its CIDRs when none of its
-`toPorts` entries has `serverNames` or HTTP rules:
+`toPorts` entries has HTTP rules. A `toPorts` entry with `serverNames` does not
+count for the table. It allows only the TLS connections that
+[CIDR server names](#cidr-server-names) describes:
 
 | Ports of the CIDR rule                               | Allowed traffic                                      |
 | ---------------------------------------------------- | ---------------------------------------------------- |
@@ -910,13 +926,13 @@ ICMP. So ping to their domains works only when another rule allows it, such as a
 rule with `icmps`. An FQDN rule with `icmps` allows only its ICMP types to its
 domains.
 
-A `toPorts` entry with `serverNames` allows the traffic of its row except the
-TCP that passes the NAT output chain. The CIDR catch-all listener does not check
-the server name, so the FQDN chain does not redirect TCP for that entry. The NAT
-rules of other rules still redirect that TCP when they match it. For example,
-TCP on a port that another rule names goes to the listener of that port. The
-NAT chain sends the TCP that no other rule redirects to the blackhole listener
-on port 15001.
+A `toPorts` entry of an FQDN rule with `serverNames` allows the traffic of its
+row except the TCP that passes the NAT output chain. The CIDR catch-all listener
+does not check the server name, so the FQDN chain does not redirect TCP for that
+entry. The NAT rules of other rules still redirect that TCP when they match it.
+For example, TCP on a port that another rule names goes to the listener of that
+port. The NAT chain sends the TCP that no other rule redirects to the blackhole
+listener on port 15001.
 
 In [daemon mode](#daemon-mode), forwarded container TCP does not pass the NAT
 output chain. The `nat_prerouting` chain sends forwarded IPv4 TCP to Envoy only
@@ -1024,6 +1040,78 @@ Terrarium accepts the HTTP rules of a CIDR rule on a port other than 80 only
 when another rule allows every connection to that port. See
 [L7 HTTP rule constraints](docs/cnp-compatibility.md#l7-http-rule-constraints).
 
+#### CIDR server names
+
+A `toCIDR`, `toCIDRSet`, or `toEntities` rule with `serverNames` allows only
+the TLS connections that go to an address of its CIDRs and name one of its
+server names. The CIDR TLS listener of Envoy on port 15005 applies those
+`serverNames`, on each port on which a CIDR rule applies them. The NAT chain
+REDIRECTs the TCP of such a port to that listener when the destination is an
+address that the host does not own.
+
+The listener reads the destination port and the destination address that the
+workload connected to, and they select the `serverNames` of the connection. The
+`serverNames` of a CIDR rule apply when a CIDR of the rule covers the address
+and no `except` entry of that CIDR covers it. When several CIDR rules cover the
+address, a connection passes when its server name matches an entry of one of
+them. An entry with a wildcard matches the label depth of its pattern, as a
+wildcard domain of a `toFQDNs` rule does.
+
+The listener forwards each connection that passes to that destination address
+via the `original_dst` cluster. It does not resolve the server name to find the
+server. So a connection never reaches a server outside the CIDRs of the rule
+whose `serverNames` it matches.
+
+This table lists how Envoy handles a connection to such a port. The first row
+that fits the connection gives the result:
+
+| Connection                                                                       | Result                                                                              |
+| -------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| To an address of a CIDR rule that allows the port without `serverNames`          | Envoy forwards to that address, whether or not the connection is TLS                |
+| TLS with a server name of a CIDR rule with `serverNames` that covers the address | Envoy forwards to that address                                                      |
+| TLS with a server name that a `toFQDNs` rule for the port allows                 | Envoy applies that rule and forwards to the server that the server name resolves to |
+| Another connection                                                               | Envoy closes the connection                                                         |
+
+A CIDR rule that allows the port without `serverNames` also selects its
+addresses for the listener. Every connection to such an address passes. In
+container mode, the allow CIDR chains send that TCP to the CIDR catch-all
+listener before it reaches the rule of the port. In VM mode, the NAT prerouting
+chain does not hold those chains, so the forwarded TCP of a container reaches
+the CIDR TLS listener. The listener waits for the first bytes of the client. So
+a connection in a protocol where the server sends first does not pass there.
+
+The addresses of the host include `127.0.0.0/8`, `::1`, and the addresses of
+the VM or of the container. TCP of the port to such an address goes to the
+listener of the port on ProxyPortBase (15000) + port. That listener applies
+only the `toFQDNs` rules.
+
+The CIDR TLS listener forwards to the destination address of a connection, and
+the firewall does not filter the connections of Envoy. So a REDIRECT of TCP to
+an address of the host opens a path through Envoy to every local TLS service on
+the port. Each connection that names a listed server name takes that path.
+Rules such as `toEntities: [world]` with `serverNames` therefore do not allow a
+connection to a local service.
+
+Envoy does not apply the `serverNames` of a CIDR rule in these cases:
+
+- The port is 80. Envoy reads plain HTTP there, so the `serverNames` of port 80
+  do not allow a connection.
+- A rule [opens the port](#open-tcp-ports) as a single TCP port. The listener
+  of the port then forwards every connection.
+- Another `toPorts` entry of the same rule lists the port for TCP without
+  `serverNames` and without HTTP rules. That entry allows every connection to
+  the port of the CIDRs, as in Cilium. The CIDR catch-all listener then
+  forwards that TCP.
+- The NAT chain does not hold a per-port rule for the port. A `toPorts` entry
+  with `serverNames` adds that rule only for each port that it lists as `port`
+  without `endPort`. An entry with a port range, with port `0`, or without
+  `ports` applies its `serverNames` only on the ports that another entry adds
+  such a rule for, such as a port of a `toFQDNs` rule. It does not allow a
+  connection to another port.
+
+When no CIDR rule applies `serverNames`, the bootstrap does not hold the CIDR
+TLS listener, and the NAT chain does not hold a rule for it.
+
 #### Forwarded TCP
 
 In [daemon mode](#daemon-mode), the VM forwards the TCP of its containers, so
@@ -1044,6 +1132,8 @@ forwarded IPv4 TCP to an address of such a rule goes to the listener of the
 port. It does not go to the CIDR catch-all listener. On port 80, the chain
 sends forwarded IPv4 TCP to an address that the VM does not own to the
 [CIDR HTTP listener](#cidr-http-rules) when the bootstrap holds that listener.
+On each port on which a CIDR rule applies `serverNames`, the chain sends that
+TCP to the [CIDR TLS listener](#cidr-server-names).
 
 Forwarded TCP of each IP family to the port of a transparent listener of
 Envoy, such as port 15080 of any address, also goes to Envoy. The
@@ -1069,8 +1159,8 @@ store does not hold an event for it. Under a filtered policy, the chain drops
 the TCP that an `egressDeny` rule denies. It then accepts only the TCP that one
 of these rules allows:
 
-- A CIDR rule without `serverNames`, on each port of the rule that has no HTTP
-  rules.
+- A CIDR rule, on each port of the rule that has no HTTP rules. The ports of a
+  `toPorts` entry with `serverNames` do not count.
 - An FQDN rule without ports.
 - A rule without an L3 selector that lists a TCP port range.
 - A rule without an L3 selector that opens every port, with port `0` or
@@ -1718,7 +1808,9 @@ destination.
 The [CIDR HTTP listener](#cidr-http-rules) on port 15004 forwards each request
 that passes its HTTP rules to the original destination of its connection. So
 the two chains handle TCP to port 15004 the same way when the bootstrap holds
-that listener.
+that listener. The [CIDR TLS listener](#cidr-server-names) on port 15005
+forwards each connection that passes its `serverNames` the same way, so the two
+chains also handle TCP to port 15005 that way.
 
 #### Bridge table
 
@@ -1940,7 +2032,8 @@ that the `nat_output` chain did not redirect, so that Envoy does not connect to
 its own CIDR catch-all listener. For the same reason, it drops the TCP to the
 listener of an [open TCP port](#open-tcp-ports) other than 80 when no NAT chain
 rewrote its destination. It handles the TCP to port 15004 of the
-[CIDR HTTP listener](#cidr-http-rules) the same way. The chain accepts every
+[CIDR HTTP listener](#cidr-http-rules) and the TCP to port 15005 of the
+[CIDR TLS listener](#cidr-server-names) the same way. The chain accepts every
 other packet.
 
 Inbound filtering is the responsibility of the host firewall, such as the NixOS

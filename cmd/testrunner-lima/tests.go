@@ -735,6 +735,45 @@ egress:
 			networkDenied("http://127.0.0.1:80/", "cidr-http-rules: GET to loopback denied"),
 		},
 	},
+	// The serverNames of a CIDR rule allow only the TLS connections to
+	// an address of its CIDR. The rule allows three server names on
+	// port 443, to every address except the second address of the
+	// remote host. Envoy forwards each connection that passes to the
+	// destination address of the connection, and it does not resolve
+	// the server name. So a connection to the except address fails
+	// although the rule lists its server name. The CIDR covers the
+	// address of the VM, but the rule does not allow a connection to
+	// the service on the VM, whose server name it lists.
+	{
+		name: "vm-cidr-server-names",
+		config: `egress:
+  - toCIDRSet:
+      - cidr: "0.0.0.0/0"
+        except:
+          - "` + remoteHostSecondAddress + `/32"
+    toPorts:
+      - ports:
+          - port: "443"
+            protocol: TCP
+        serverNames:
+          - "target-remote"
+          - "target-except"
+          - "target-local"
+`,
+		services: []serviceSpec{
+			remoteNginxService("target-remote", defaultNginxConf),
+			remoteNginxService("target-other", defaultNginxConf),
+			remoteNginxServiceOnSecondAddress("target-except", defaultNginxConf),
+			nginxService("target-local", defaultNginxConf),
+		},
+		assertions: []assertion{
+			httpsPassthrough("https://target-remote:443/", "OK", "cidr-server-names: HTTPS to the remote host"),
+			networkDenied("https://target-other:443/",
+				"cidr-server-names: HTTPS with a server name that the rule does not list denied"),
+			networkDenied("https://target-except:443/", "cidr-server-names: HTTPS to the except address denied"),
+			networkDenied("https://target-local:443/", "cidr-server-names: HTTPS to the address of the VM denied"),
+		},
+	},
 	{
 		name: "vm-l7-http-path",
 		config: `egress:

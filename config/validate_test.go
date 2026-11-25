@@ -244,6 +244,33 @@ func TestValidate(t *testing.T) {
 			},
 			err: config.ErrPortCollidesWithProxyListener,
 		},
+		"FQDN port 5 maps to the CIDR TLS port": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "5", Protocol: "TCP"}}}},
+				}),
+			},
+			err: config.ErrPortCollidesWithProxyListener,
+		},
+		"CIDR port 5 with serverNames maps to the CIDR TLS port": {
+			cfg: &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToCIDR: []string{"10.0.0.0/8"},
+					ToPorts: []config.PortRule{{
+						Ports:       []config.Port{{Port: "5", Protocol: "TCP"}},
+						ServerNames: []string{"db.example.com"},
+					}},
+				}),
+			},
+			err: config.ErrPortCollidesWithProxyListener,
+		},
+		"tcp forward port 5 maps to the CIDR TLS port": {
+			cfg: &config.Config{
+				TCPForwards: []config.TCPForward{{Port: 5, Host: "example.com"}},
+			},
+			err: config.ErrPortCollidesWithProxyListener,
+		},
 		"FQDN port 1 maps to the catch-all TCP port": {
 			cfg: &config.Config{
 				Egress: egressRules(config.EgressRule{

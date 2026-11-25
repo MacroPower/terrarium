@@ -445,9 +445,10 @@ type PortRule struct {
 	Ports []Port `yaml:"ports,omitempty"`
 	// ServerNames restricts TLS destinations by SNI. Requires an L3
 	// selector (toCIDR, toCIDRSet, or toFQDNs) and TCP protocol on
-	// all ports. With toCIDR/toCIDRSet, traffic is routed through
-	// Envoy for SNI inspection. With toFQDNs, serverNames replaces
-	// the FQDN domains as the Envoy SNI allowlist.
+	// all ports. With toCIDR or toCIDRSet, Envoy passes only the
+	// TLS connections to an address of the CIDRs whose SNI matches
+	// an entry. With toFQDNs, serverNames replaces the FQDN domains
+	// as the Envoy SNI allowlist.
 	ServerNames []string `yaml:"serverNames,omitempty"`
 }
 
@@ -1093,9 +1094,13 @@ type ResolvedPortProto struct {
 // RuleIndex is the index of the rule that this CIDR came from, in
 // the egress list for [Config.ResolveCIDRRules] and in the egressDeny
 // list for [Config.ResolveDenyCIDRRules]. It enables per-rule iptables
-// chains that preserve Cilium's OR semantics across rules. When
-// ServerNames is non-empty, the CIDR rule is routed through Envoy for
-// SNI inspection instead of direct ACCEPT.
+// chains that preserve Cilium's OR semantics across rules.
+//
+// For a result of [Config.ResolveCIDRRules], Ports leaves out the
+// ports of the toPorts entries with serverNames. The firewall does not
+// accept the traffic of those ports directly. The listener on
+// [CIDRTLSPort] applies the serverNames, see
+// [Config.ResolveCIDRServerNameRegions].
 //
 // L7Ports holds the ports on which the rule applies HTTP rules. The
 // firewall does not accept the TCP of those ports directly and does
@@ -1106,12 +1111,11 @@ type ResolvedPortProto struct {
 // and without serverNames, because that entry allows every connection
 // to the port.
 type ResolvedCIDR struct {
-	L7Ports     map[int]bool
-	CIDR        string
-	Except      []string
-	Ports       []ResolvedPortProto
-	ServerNames []string
-	RuleIndex   int
+	L7Ports   map[int]bool
+	CIDR      string
+	Except    []string
+	Ports     []ResolvedPortProto
+	RuleIndex int
 }
 
 // ResolvedDenyPort is a port that an egressDeny rule without an L3

@@ -293,6 +293,14 @@ func (a alsConfig) tcpListenerLog(logName string) []envoy.AccessLog {
 // destination is an address that the host does not own. The HTTP
 // forward listener then serves only the TCP of port 80 to an address
 // of the host, and only the toFQDNs rules apply there.
+//
+// When a rule with toCIDR or toCIDRSet applies serverNames on a port,
+// the bootstrap holds the listener of [envoy.BuildCIDRTLSListener] on
+// [config.CIDRTLSPort]. See [config.Config.ResolveCIDRServerNamePorts].
+// The firewall sends the TCP of such a port to that listener when the
+// destination is an address that the host does not own. The listener
+// of the port then serves only the TCP to an address of the host, and
+// only the toFQDNs rules apply there.
 func GenerateEnvoyFromConfig(
 	ctx context.Context,
 	cfg *config.Config,
@@ -389,10 +397,9 @@ func GenerateEnvoyFromConfig(
 
 	// Extra port listeners support both passthrough and MITM (when L7
 	// rules with path/method restrictions are present and certsDir is set).
-	// ServerName rules from CIDR rules are merged so Envoy creates
-	// SNI filter chains for them. The listener of a port that a rule
-	// opens forwards every connection, so it does not hold a chain
-	// for the rules of the port.
+	// The listener of a port that a rule opens forwards every
+	// connection, so it does not hold a chain for the rules of the
+	// port.
 	for _, p := range cfg.ExtraPorts(ctx) {
 		if openPortListenerSet[p] {
 			listeners = append(listeners, buildOpenPortListener(p, als, vmMode))
@@ -400,12 +407,7 @@ func GenerateEnvoyFromConfig(
 			continue
 		}
 
-		rulesP := cfg.ResolveRulesForPort(ctx, p)
-		rulesP = append(rulesP, cfg.ResolveServerNameRulesForPort(ctx, p)...)
-
-		if openPortSet[p] {
-			rulesP = envoy.StripL7Restrictions(rulesP)
-		}
+		rulesP, _ := tlsPortRules(ctx, cfg, p, resolvedPortSet, openPortSet)
 
 		name := fmt.Sprintf("tls_passthrough_%d", p)
 		mitmName := fmt.Sprintf("tls_mitm_%d", p)
@@ -421,6 +423,31 @@ func GenerateEnvoyFromConfig(
 			als.httpListenerLog(mitmName),
 			certsDir, vmMode,
 		))
+	}
+
+	// The listener for the TCP of the ports on which a rule with
+	// toCIDR or toCIDRSet applies serverNames. The firewall sends to
+	// it the TCP of those ports to each address that the host does
+	// not own.
+	if ports := cfg.ResolveCIDRServerNamePorts(ctx); len(ports) > 0 {
+		tlsPorts := make([]envoy.CIDRTLSPort, 0, len(ports))
+
+		for _, p := range ports {
+			rulesP, open := tlsPortRules(ctx, cfg, p, resolvedPortSet, openPortSet)
+
+			tlsPorts = append(tlsPorts, envoy.CIDRTLSPort{
+				Port:    p,
+				Rules:   rulesP,
+				Open:    open,
+				Regions: cfg.ResolveCIDRServerNameRegions(ctx, p),
+			})
+		}
+
+		listeners = append(listeners, envoy.BuildCIDRTLSListener(
+			config.CIDRTLSPort, tlsPorts,
+			als.tcpListenerLog("cidr_tls"),
+			als.httpListenerLog("cidr_tls_mitm"),
+			certsDir, vmMode))
 	}
 
 	// CIDR catch-all listener for forwarding TCP traffic via
@@ -511,6 +538,8 @@ func buildOpenPortListener(port int, als alsConfig, transparent bool) envoy.List
 // buildTLSPassthroughListener creates the port 443 TLS listener. When
 // FQDN rules resolve port 443, their rules drive the listener; otherwise
 // an open passthrough listener is created for unrestricted auditing.
+// The listener does not apply the serverNames of a rule with toCIDR or
+// toCIDRSet. See [envoy.BuildCIDRTLSListener] for those serverNames.
 func buildTLSPassthroughListener(
 	ctx context.Context,
 	cfg *config.Config,
@@ -519,16 +548,7 @@ func buildTLSPassthroughListener(
 	certsDir string,
 	transparent bool,
 ) envoy.Listener {
-	rules := cfg.ResolveRulesForPort(ctx, 443)
-	rules = append(rules, cfg.ResolveServerNameRulesForPort(ctx, 443)...)
-	open := openPortSet[443]
-
-	if !resolvedPortSet[443] {
-		rules = nil
-		open = true
-	} else if open {
-		rules = envoy.StripL7Restrictions(rules)
-	}
+	rules, open := tlsPortRules(ctx, cfg, 443, resolvedPortSet, openPortSet)
 
 	return envoy.BuildTLSListener(
 		"tls_passthrough", 15443, 443, "tls_passthrough",
@@ -537,6 +557,34 @@ func buildTLSPassthroughListener(
 		als.httpListenerLog("tls_mitm"),
 		certsDir, transparent,
 	)
+}
+
+// tlsPortRules returns the resolved rules of the toFQDNs rules that a
+// TLS listener applies to the TCP of port, and whether the listener
+// forwards every TLS connection.
+//
+// The listener forwards every TLS connection when a rule opens the
+// port, and when the port is not a port of resolvedPortSet. No rule
+// names such a port, and only port 443 has a TLS listener then. The
+// rules lose their L7 restrictions on a port that a rule opens.
+func tlsPortRules(
+	ctx context.Context,
+	cfg *config.Config,
+	port int,
+	resolvedPortSet, openPortSet map[int]bool,
+) ([]config.ResolvedRule, bool) {
+	if !resolvedPortSet[port] {
+		return nil, true
+	}
+
+	rules := cfg.ResolveRulesForPort(ctx, port)
+	open := openPortSet[port]
+
+	if open {
+		rules = envoy.StripL7Restrictions(rules)
+	}
+
+	return rules, open
 }
 
 // buildHTTPForwardListener creates the port 80 HTTP listener. When
