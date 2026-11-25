@@ -76,6 +76,10 @@ func TestWorkloadProfileDeniesUnfilteredSockets(t *testing.T) {
 // of other sessions. A workload that can decode a file handle can open
 // a directory in the mount namespace of the caller, where no devpts
 // instance hides them.
+//
+// The same rules keep the mounts of Exec on the device nodes in
+// effect. A workload that can unmount them can remove /dev/null and
+// put a link to a protected file in its place.
 func TestWorkloadProfileKeepsDevptsCovered(t *testing.T) {
 	t.Parallel()
 
@@ -115,7 +119,7 @@ func TestWorkloadProfileKeepsDevptsCovered(t *testing.T) {
 		t.Parallel()
 
 		// With dac_read_search, open_by_handle_at(2) opens a directory
-		// on the mount of an inherited descriptor, such as /dev/null.
+		// on the mount of an inherited descriptor, such as a terminal.
 		// That mount belongs to the mount namespace of the caller, so
 		// the directory leads to the devpts mounts that Exec covers.
 		assert.Contains(t, rules, "deny capability dac_read_search,")

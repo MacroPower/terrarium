@@ -528,12 +528,20 @@ func TestExecPreflight(t *testing.T) {
 			return nil
 		})
 
+		f.cfg.SetProtect(func(procRoot string) error {
+			calls = append(calls, "protect "+procRoot)
+
+			return nil
+		})
+
 		err := jail.InternalExec(f.cfg, jail.Options{Profile: "terrarium.workload"}, []string{f.binPath})
 		require.ErrorIs(t, err, unix.ENOEXEC)
 
 		// The workload must not run before the mount namespace hides
 		// the terminals, and the profile denies the mount afterward.
-		assert.Equal(t, []string{"isolate " + f.procRoot, "arm", "execve"}, calls)
+		// The device nodes become mount points in that mount
+		// namespace, so their protection follows the isolation.
+		assert.Equal(t, []string{"isolate " + f.procRoot, "protect " + f.procRoot, "arm", "execve"}, calls)
 	})
 
 	t.Run("isolation-error-stops-before-arming", func(t *testing.T) {
@@ -548,12 +556,41 @@ func TestExecPreflight(t *testing.T) {
 
 		f.cfg.SetIsolate(func(string) error { return errIsolate })
 
+		protected := false
+
+		f.cfg.SetProtect(func(string) error {
+			protected = true
+
+			return nil
+		})
+
 		err := jail.InternalExec(f.cfg, jail.Options{Profile: "terrarium.workload"}, []string{f.binPath})
 
 		require.ErrorIs(t, err, errIsolate)
 		require.ErrorContains(t, err, "isolating terminals")
+		assert.False(t, protected, "the device nodes must not get mounts outside the mount namespace of the workload")
 		assert.Empty(t, f.execPayload, "the transition must not be armed without the isolation")
 		assert.Equal(t, 0, f.execveCalls, "execve must not run without the isolation")
+	})
+
+	t.Run("protection-error-stops-before-arming", func(t *testing.T) {
+		t.Parallel()
+
+		f := newFixture(t, fixtureOpts{
+			currentLabel: "unconfined\n",
+			profileNames: []string{"terrarium.workload"},
+		})
+
+		errProtect := errors.New("protect")
+
+		f.cfg.SetProtect(func(string) error { return errProtect })
+
+		err := jail.InternalExec(f.cfg, jail.Options{Profile: "terrarium.workload"}, []string{f.binPath})
+
+		require.ErrorIs(t, err, errProtect)
+		require.ErrorContains(t, err, "protecting device nodes")
+		assert.Empty(t, f.execPayload, "the transition must not be armed without the protection")
+		assert.Equal(t, 0, f.execveCalls, "execve must not run without the protection")
 	})
 
 	// A preflight error leaves the calling thread in its mount
@@ -606,6 +643,14 @@ func TestExecPreflight(t *testing.T) {
 				return nil
 			})
 
+			protected := false
+
+			f.cfg.SetProtect(func(string) error {
+				protected = true
+
+				return nil
+			})
+
 			argv := []string{f.binPath}
 			if tc.empty {
 				argv = nil
@@ -615,6 +660,7 @@ func TestExecPreflight(t *testing.T) {
 
 			require.ErrorIs(t, err, tc.err)
 			assert.False(t, isolated)
+			assert.False(t, protected)
 		})
 	}
 
@@ -817,6 +863,17 @@ func TestDefaultConfigIsolatesTerminals(t *testing.T) {
 	assert.Equal(t,
 		reflect.ValueOf(jail.IsolateTerminals).Pointer(),
 		reflect.ValueOf(jail.DefaultIsolate()).Pointer())
+}
+
+// TestDefaultConfigProtectsDevices verifies that [jail.Exec] calls
+// [jail.ProtectDevices], which the fixtures of the other tests
+// replace.
+func TestDefaultConfigProtectsDevices(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t,
+		reflect.ValueOf(jail.ProtectDevices).Pointer(),
+		reflect.ValueOf(jail.DefaultProtect()).Pointer())
 }
 
 // TestSentinelErrorsDistinct verifies each exported sentinel is a

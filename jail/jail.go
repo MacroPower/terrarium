@@ -91,6 +91,12 @@ type config struct {
 	// mount namespace.
 	isolate func(procRoot string) error
 
+	// Called after isolate to keep the workload from removing or
+	// changing the device nodes that it writes. It takes procRoot. Tests override
+	// it, because production mounts in the mount namespace of the
+	// calling thread.
+	protect func(procRoot string) error
+
 	procRoot     string
 	apparmorRoot string
 }
@@ -102,6 +108,7 @@ func defaultConfig() *config {
 		write:        unix.Write,
 		execve:       unix.Exec,
 		isolate:      isolateTerminals,
+		protect:      protectDevices,
 	}
 }
 
@@ -111,8 +118,12 @@ func defaultConfig() *config {
 //  1. It performs the AppArmor preflight checks.
 //  2. It moves the current thread into a mount namespace that hides the
 //     pseudoterminals of other sessions.
-//  3. It arms a deferred profile transition on the thread.
-//  4. It calls execve.
+//  3. It makes a read-only mount point of each device node that the
+//     workload writes, so that the workload cannot remove, replace, or
+//     change the node. It opens each inherited descriptor of the null,
+//     zero, and full devices again through the new mounts.
+//  4. It arms a deferred profile transition on the thread.
+//  5. It calls execve.
 //
 // The caller must hold [runtime.LockOSThread] before calling Exec, and
 // it needs CAP_SYS_ADMIN to create the mount namespace.
@@ -162,6 +173,11 @@ func exec(cfg *config, opts Options, argv []string) error {
 	err = cfg.isolate(cfg.procRoot)
 	if err != nil {
 		return fmt.Errorf("isolating terminals: %w", err)
+	}
+
+	err = cfg.protect(cfg.procRoot)
+	if err != nil {
+		return fmt.Errorf("protecting device nodes: %w", err)
 	}
 
 	err = changeOnExec(cfg, opts.Profile)

@@ -36,6 +36,15 @@ var (
 	// IsolateTerminals is a test-only alias for [isolateTerminals].
 	IsolateTerminals = isolateTerminals
 
+	// ProtectDevices is a test-only alias for [protectDevices].
+	ProtectDevices = protectDevices
+
+	// CopyAccess is a test-only alias for [copyAccess].
+	CopyAccess = copyAccess
+
+	// IDMapped is a test-only alias for [idMapped].
+	IDMapped = idMapped
+
 	// ListMounts is a test-only alias for [listMounts].
 	ListMounts = listMounts
 
@@ -115,12 +124,15 @@ func (m mountEntry) DevptsOptions(uids, gids []IDMapping) (string, []string, err
 // can override via [Config.SetWrite] and [Config.SetExecve]. The
 // terminal isolation does nothing until the caller overrides it via
 // [Config.SetIsolate], so a test does not move its thread into a new
-// mount namespace.
+// mount namespace. The protection of the device nodes does nothing
+// until the caller overrides it via [Config.SetProtect], so a test
+// does not mount in its mount namespace.
 func NewConfig(procRoot, apparmorRoot string) *Config {
 	return &config{
 		procRoot:     procRoot,
 		apparmorRoot: apparmorRoot,
 		isolate:      func(string) error { return nil },
+		protect:      func(string) error { return nil },
 	}
 }
 
@@ -144,4 +156,16 @@ func (c *config) SetIsolate(fn func(procRoot string) error) {
 // calls.
 func DefaultIsolate() func(procRoot string) error {
 	return defaultConfig().isolate
+}
+
+// SetProtect overrides the function that protects the device nodes on
+// a test [Config].
+func (c *config) SetProtect(fn func(procRoot string) error) {
+	c.protect = fn
+}
+
+// DefaultProtect returns the function that [Exec] calls to protect the
+// device nodes.
+func DefaultProtect() func(procRoot string) error {
+	return defaultConfig().protect
 }

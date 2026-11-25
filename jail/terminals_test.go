@@ -774,7 +774,8 @@ func runInNamespaces(t *testing.T, pattern string) {
 // enterTestRoot gives the process a root directory on a tmpfs mount at
 // root. The root directory holds one devpts instance on /dev/pts, the
 // null device of the host on /dev/null, and the proc file system on
-// /proc. It shares its mounts with a peer
+// /proc. It also holds each device node of the host that nodes names,
+// on the path of that node. It shares its mounts with a peer
 // group, as the root directory of a host that runs systemd does.
 //
 // EnterTestRoot changes the root directory with pivot_root(2) and
@@ -785,7 +786,7 @@ func runInNamespaces(t *testing.T, pattern string) {
 //
 // EnterTestRoot skips the test on a host that does not have
 // listmount(2) or does not allow the call.
-func enterTestRoot(t *testing.T, root string) {
+func enterTestRoot(t *testing.T, root string, nodes ...string) {
 	t.Helper()
 
 	// The test process of the parent runs other tests at the same
@@ -808,9 +809,11 @@ func enterTestRoot(t *testing.T, root string) {
 	require.NoError(t, unix.Mount("/proc", filepath.Join(root, "proc"), "", unix.MS_BIND|unix.MS_REC, ""))
 
 	// A user namespace cannot create a device node, so the root
-	// directory takes the null device from a mount of the host.
-	require.NoError(t, os.WriteFile(filepath.Join(root, "dev", "null"), nil, 0o600))
-	require.NoError(t, unix.Mount("/dev/null", filepath.Join(root, "dev", "null"), "", unix.MS_BIND, ""))
+	// directory takes each device from a mount of the host.
+	for _, node := range append([]string{"/dev/null"}, nodes...) {
+		require.NoError(t, os.WriteFile(filepath.Join(root, node), nil, 0o600))
+		require.NoError(t, unix.Mount(node, filepath.Join(root, node), "", unix.MS_BIND, ""))
+	}
 
 	cwd, err := unix.Open(".", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	require.NoError(t, err)
@@ -1289,7 +1292,8 @@ func readConsole() (uint64, string, error) {
 // allocated holds what a workload observes after it allocates a
 // pseudoterminal through /dev/ptmx.
 type allocated struct {
-	// err is the first error of [allocateThroughPtmx].
+	// err is the first error of [allocateThroughPtmx] or of
+	// [allocate].
 	err error
 	// entries are the names in /dev/pts after the allocation.
 	entries []string
@@ -1298,17 +1302,22 @@ type allocated struct {
 }
 
 // allocateThroughPtmx calls [jail.IsolateTerminals] and allocates a
-// pseudoterminal through /dev/ptmx on the calling thread. It opens the
-// terminal of that pseudoterminal with TIOCGPTPEER, which fails when
-// the pseudoterminal is in another instance than the mount of
-// /dev/pts.
+// pseudoterminal on the calling thread, as [allocate] describes.
 func allocateThroughPtmx() allocated {
-	var got allocated
-
-	got.err = jail.IsolateTerminals("/proc")
-	if got.err != nil {
-		return got
+	err := jail.IsolateTerminals("/proc")
+	if err != nil {
+		return allocated{err: err}
 	}
+
+	return allocate()
+}
+
+// allocate allocates a pseudoterminal through /dev/ptmx on the calling
+// thread. It opens the terminal of that pseudoterminal with
+// TIOCGPTPEER, which fails when the pseudoterminal is in another
+// instance than the mount of /dev/pts.
+func allocate() allocated {
+	var got allocated
 
 	master, err := unix.Open("/dev/ptmx", unix.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if err != nil {

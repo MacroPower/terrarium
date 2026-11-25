@@ -2405,7 +2405,10 @@ daemon, so they cannot change the Nix store through the daemon.
 
 Workloads also cannot open the pseudoterminal of another session, because
 `terrarium jail` starts each workload in a mount namespace of its own.
-[Terminals](#terminals) describes what the workload finds there.
+[Terminals](#terminals) describes what the workload finds there. In that mount
+namespace, workloads also cannot remove, replace, or change the mode or the
+owner of the device nodes that they write, such as `/dev/null`.
+[Device nodes](#device-nodes) gives the reason.
 
 `terrarium jail` has these requirements:
 
@@ -2471,6 +2474,93 @@ outside `/dev`, such as a node in the root directory of a chroot. The workload
 cannot create such a node or mount a devtmpfs instance, because the profile
 does not grant `mknod` and denies `mount`.
 
+#### Device nodes
+
+Workloads cannot remove or replace the device nodes that they write, and they
+cannot change the mode, the owner, or the group of those nodes.
+`terrarium jail` makes a read-only mount point of each path in the following
+table, in the mount namespace of the workload. The workload sees these mounts in
+its mount table, such as in the output of `findmnt`.
+
+| Path                                              | Mount of `terrarium jail` on the path                                                                               |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/tty` | The device node of the path                                                                                         |
+| `/dev/ptmx`                                       | The multiplexer node of the devpts instance of the workload, with the mode, the owner, and the group of `/dev/ptmx` |
+
+A file rule that grants `w` on a path also lets a process remove the path and
+create it again, and `abstractions/base` grants `rw` on `/dev/null`,
+`/dev/zero`, and `/dev/full`. With the rule alone, a root workload replaces
+`/dev/null` with a symbolic link to a protected file, such as `/etc/passwd`.
+Each unconfined process that then writes to `/dev/null` writes to that file.
+The kernel does not remove or rename a mount point, so each such call of the
+workload fails with `EBUSY`.
+
+The same rule also lets a root workload change the mode, the owner, and the
+group of a node. The mount shares the node with the host. After a
+`chmod 600 /dev/null` of the workload, users other than root on the host cannot
+open `/dev/null`. The mounts are read-only, so each such call of the workload
+fails with `EROFS`. The kernel does not apply the read-only flag of a mount to
+the open of a device node. So the workload still writes to each device.
+
+An open descriptor keeps the mount through which a process opened it. The
+kernel checks that mount when a process changes the mode or the owner of the
+file of the descriptor, such as with `fchmod` or with `chmod` on its path in
+`/proc/self/fd`. The workload often inherits a descriptor of `/dev/null` from
+the caller of `terrarium jail`, for example as its standard input. The caller
+opened that descriptor through its own mount, which is not read-only. So
+`terrarium jail` opens each inherited descriptor of `/dev/null`, `/dev/zero`,
+and `/dev/full` again through the read-only mount of the workload. The new
+descriptor keeps the number, the access mode, and the status flags of the old
+one.
+
+The profile does not grant `w` on `/dev/tty` or on `/dev/ptmx`. Their mounts
+keep both nodes in place when you add a rule that grants `rw` on them. A mount
+of the `/dev/ptmx` node on itself breaks the node, because the kernel finds the
+devpts instance of the node through its parent directory. So the workload gets
+the multiplexer node of its own instance on that path, which
+[Terminals](#terminals) describes.
+
+The multiplexer node of the workload keeps the owner or the group that its
+instance gives it when the user namespace of `terrarium jail` does not map the
+owner or the group of `/dev/ptmx`. The user namespace that `unshare -r` creates
+maps only root, for example. A user who opens `/dev/ptmx` only through that
+owner or that group then cannot open the node in the workload.
+
+The kernel reports each owner and each group that the user namespace does not
+map as its overflow ID, which is 65534 unless you change
+`/proc/sys/kernel/overflowuid` or `/proc/sys/kernel/overflowgid`. So the node
+also keeps the owner or the group of its instance when the owner or the group of
+`/dev/ptmx` is the overflow ID.
+
+The mounts have these limits:
+
+- **Other devices.** A rule that grants `w` on another device node also lets
+  the workload remove or replace that node.
+- **Paths without a device node.** `terrarium jail` does not mount on a path of
+  the table that is not a character device. Such a path does not exist, or it
+  holds another file, such as the symbolic link to `pts/ptmx` that a container
+  has on `/dev/ptmx`. A rule that grants `w` on the path lets the workload
+  create or replace it.
+- **Chroot.** `terrarium jail` mounts on the nodes that its root directory
+  holds. In a chroot, another file system outside the root directory can hold
+  device nodes. A workload that leaves the chroot can replace those nodes.
+- **Terminal descriptors.** `terrarium jail` does not open an inherited
+  descriptor of `/dev/tty` or `/dev/ptmx` again. A new open of `/dev/tty` opens
+  the controlling terminal of the caller at that time, and a new open of
+  `/dev/ptmx` allocates a new pseudoterminal. A rule that grants `w` on either
+  path lets the workload change the mode and the owner of the node of the host
+  through such a descriptor.
+- **Other sockets.** `abstractions/base` also grants `w` on `/dev/log`, on the
+  sockets of journald in `/run/systemd/journal`, and on the request socket
+  `/run/uuidd/request` of uuidd. Those paths are not device nodes, and
+  `terrarium jail` does not mount on them. A root workload can remove or replace
+  them.
+- **eCryptfs files.** `abstractions/base` also grants writes on the files that
+  the user of the workload owns in the `.Private` directories of eCryptfs under
+  `/root` and `/home`. For a root workload, root owns those files.
+  `terrarium jail` does not mount on them, so a root workload can remove or
+  replace them.
+
 #### Terminals
 
 A workload cannot open the pseudoterminal of another session, such as the
@@ -2501,6 +2591,10 @@ LXC binds the multiplexer node `/dev/pts/ptmx` to `/dev/ptmx` as well.
 `terrarium jail` binds the multiplexer node of the new instance over that
 mount, so the workload allocates its pseudoterminals in its own instance.
 
+Other hosts have a device node on `/dev/ptmx`. `terrarium jail` binds the
+multiplexer node of the new instance over that node as well. The workload then
+cannot remove the node, as [Device nodes](#device-nodes) describes.
+
 The workload cannot remove these mounts, because the profile denies
 `mount` and `umount` and does not grant `sys_admin`. To allocate a
 pseudoterminal, the workload needs profile rules that grant `rw` on
@@ -2508,12 +2602,14 @@ pseudoterminal, the workload needs profile rules that grant `rw` on
 
 The profile denies `dac_read_search`, so the workload cannot reach the
 terminals of the caller through a file handle. Each descriptor that the
-workload inherits, such as `/dev/null` on its standard input, stays on a mount
-of the mount namespace of the caller. With `dac_read_search`,
-`open_by_handle_at(2)` opens a directory of that mount, and a path from that
-directory leads to the `/dev/pts` of the caller. Without it, the call fails with
-`EPERM`. `dac_override` still lets a root workload read every file that the
-file rules of the profile allow.
+workload inherits, such as the terminal on its standard input, stays on a mount
+of the mount namespace of the caller. The inherited descriptors of `/dev/null`,
+`/dev/zero`, and `/dev/full` are the exception, because `terrarium jail` opens
+them again, as [Device nodes](#device-nodes) describes. With `dac_read_search`,
+`open_by_handle_at(2)` opens a directory of the mount of the caller, and a path
+from that directory leads to the `/dev/pts` of the caller. Without it, the call
+fails with `EPERM`. `dac_override` still lets a root workload read every file
+that the file rules of the profile allow.
 
 The mount namespace does not separate one workload from another. The profile
 lets workloads trace each other, so a root workload can open the terminal that

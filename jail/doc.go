@@ -69,12 +69,15 @@
 // the instance or the pseudoterminal of the caller.
 //
 // The profile also denies CAP_DAC_READ_SEARCH. Each descriptor that
-// the workload inherits, such as /dev/null on its standard input,
-// stays on a mount of the mount namespace of the caller. With
-// CAP_DAC_READ_SEARCH, open_by_handle_at(2) opens a directory of that
-// mount, and a path from that directory leads to the terminals of the
-// caller. CAP_DAC_OVERRIDE still lets a root workload read each file
-// that the file rules of the profile allow.
+// the workload inherits, such as the terminal on its standard input,
+// stays on a mount of the mount namespace of the caller. The inherited
+// descriptors of /dev/null, /dev/zero, and /dev/full are the
+// exception, because Exec opens them again through the read-only
+// mounts of the workload. With CAP_DAC_READ_SEARCH,
+// open_by_handle_at(2) opens a directory of the mount of the caller,
+// and a path from that directory leads to the terminals of the caller.
+// CAP_DAC_OVERRIDE still lets a root workload read each file that the
+// file rules of the profile allow.
 //
 // The mount namespace has these consequences:
 //
@@ -122,6 +125,86 @@
 //   - The namespace does not separate one workload from another. The
 //     profile lets workloads trace each other, so a workload can open
 //     the terminal of another workload through /proc/<pid>/fd.
+//
+// # Device nodes
+//
+// [Exec] keeps the workload from removing, replacing, or changing the
+// device nodes that it writes. A file rule that lets a workload write a path
+// also lets the workload remove the path and create it again. The
+// workload profile grants that write on /dev/null, /dev/zero, and
+// /dev/full through abstractions/base. So a root workload can replace
+// /dev/null with a symbolic link to a file that the profile protects.
+// An unconfined process that then writes to /dev/null writes to that
+// file. A file rule cannot grant the write without the removal, so
+// Exec uses the mount namespace of the workload instead of a rule.
+//
+// In that mount namespace, Exec binds /dev/null, /dev/zero, /dev/full,
+// and /dev/tty on themselves. The kernel does not remove or rename a
+// path that is a mount point in the mount namespace of the caller. The
+// call fails with EBUSY. The profile denies mount and umount, so the
+// workload cannot remove a bind.
+//
+// The write rule also lets a root workload change the mode, the owner,
+// and the group of the node. Each bind shares the node with the host.
+// After a chmod of /dev/null to 600, users other than root on the host
+// cannot open /dev/null. So each bind is read-only, and such a call of
+// the workload fails with EROFS. The kernel does not apply the
+// read-only flag of a mount to the open of a device node. So the
+// workload still writes to each device.
+//
+// An open descriptor keeps the mount through which a process opened
+// it. The kernel checks that mount when a process changes the mode or
+// the owner of the file of the descriptor, through the descriptor or
+// through its path in /proc/self/fd. The workload often inherits a
+// descriptor of /dev/null, for example as its standard input, and the
+// caller opened it through a mount that is not read-only. So Exec opens
+// each inherited descriptor of /dev/null, /dev/zero, and /dev/full
+// again through the read-only bind. The new descriptor keeps the
+// number, the access mode, and the status flags of the old one.
+//
+// A bind of /dev/ptmx on itself breaks that node, because the kernel
+// finds the devpts instance of the node through its parent directory.
+// So Exec binds the multiplexer node of the devpts instance of the
+// workload over /dev/ptmx, as LXC does in a container. That node first
+// takes the mode, the owner, and the group of /dev/ptmx. So the users
+// that open /dev/ptmx for the caller also open it for the workload.
+// The user namespace of the caller might not map the owner or the
+// group of /dev/ptmx, such as the user namespace that `unshare -r`
+// creates. The node then keeps the owner or the group that its
+// instance gives it. So a user who opens /dev/ptmx only through that
+// owner or that group cannot open it in the workload. The kernel
+// reports each unmapped owner and group as its overflow ID, which is
+// 65534 by default. So the node also keeps the owner or the group of
+// its instance when the owner or the group of /dev/ptmx is the
+// overflow ID.
+//
+// The binds have these limits:
+//
+//   - Exec binds only these five paths. A profile that grants a write
+//     on another device node lets the workload replace that node.
+//   - Exec leaves each of the paths that is not a character device,
+//     such as a path that does not exist or the symbolic link that a
+//     container has on /dev/ptmx. A profile that grants a write on
+//     such a path lets the workload create or replace the path.
+//   - Exec binds the nodes that the root directory of the caller
+//     holds. A caller in a chroot can have the device nodes of another
+//     file system outside its root directory. A workload that leaves
+//     the chroot can replace those nodes.
+//   - Exec does not open an inherited descriptor of /dev/tty or
+//     /dev/ptmx again. A new open of /dev/tty opens the controlling
+//     terminal at that time, and a new open of /dev/ptmx allocates a
+//     new pseudoterminal. A profile that grants a write on either path
+//     lets the workload change the mode and the owner of the node
+//     through such a descriptor.
+//   - abstractions/base also grants a write on /dev/log, on the
+//     sockets of journald in /run/systemd/journal, and on the request
+//     socket /run/uuidd/request of uuidd. Those paths are not device
+//     nodes, and Exec does not bind them. So a root workload can
+//     remove or replace them.
+//   - abstractions/base also grants writes on the files that the user
+//     of the workload owns in the .Private directories of eCryptfs
+//     under /root and /home. Exec does not bind them, so a root
+//     workload can remove or replace the files that root owns there.
 //
 // Composition constraints:
 //

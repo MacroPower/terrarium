@@ -351,6 +351,36 @@ tac ` + jailProbeRecord + ` | while read -r path; do
 done
 rm ` + jailProbeRecord
 
+// deviceNodesRestoreScript puts the null, zero, and full devices back
+// on their paths. It replaces each path that does not hold a character
+// device with the device number of its line. The stat command prints
+// the major and the minor number in hexadecimal, which equals their
+// decimal form for these devices.
+const deviceNodesRestoreScript = `set -eu
+restore() {
+	if [ -c "$1" ] && [ "$(stat -c %t:%T "$1")" = "$2:$3" ]; then
+		return
+	fi
+	rm -f "$1"
+	mknod -m 666 "$1" c "$2" "$3"
+}
+restore /dev/null 1 3
+restore /dev/zero 1 5
+restore /dev/full 1 7`
+
+// restoreDeviceNodes creates again each device node that a workload
+// of vm-jail-device-nodes took out of its path. It changes the VM only
+// when `terrarium jail` did not keep a node in place, and the case
+// fails then.
+func restoreDeviceNodes(ctx context.Context, d *driver) error {
+	_, err := d.shell(ctx, "sudo", "sh", "-c", deviceNodesRestoreScript)
+	if err != nil {
+		return fmt.Errorf("restoring the device nodes: %w", err)
+	}
+
+	return nil
+}
+
 // consoleInput is the line that the vm-jail-console case sends to the
 // terminal of its session as input.
 const consoleInput = "terrarium-console-input"
@@ -2810,6 +2840,111 @@ wait "$child"`
 			// the VM.
 			require.Equal(t, []string{"/dev/pts/ptmx"}, strings.Fields(out),
 				"jail-terminals: entries of /dev/pts under the jail")
+		},
+	},
+	{
+		// A file rule that grants `w` on a path also lets a workload
+		// remove the path. The profile grants `rw` on the null, zero,
+		// and full devices through abstractions/base. A root workload
+		// that removes /dev/null can put a symbolic link to a
+		// protected file in its place. Each unconfined process that
+		// then writes to /dev/null writes that file. So `terrarium
+		// jail` binds each of these nodes on itself, and the kernel
+		// does not remove a mount point. The binds are read-only, so
+		// the workload also cannot change the mode or the owner of
+		// a node.
+		name:     "vm-jail-device-nodes",
+		config:   ``,
+		teardown: restoreDeviceNodes,
+		verify: func(ctx context.Context, t *testing.T, d *driver) {
+			t.Helper()
+
+			// AppArmor allows each removal, so the error comes from
+			// the kernel. A profile that denies the removal gives
+			// "Permission denied" instead.
+			for _, node := range []string{"/dev/null", "/dev/zero", "/dev/full"} {
+				out, err := d.shell(ctx, "sudo", "terrarium", "jail", "--", "rm", node)
+				require.Error(t, err, "jail-device-nodes: expected the removal of %s to fail: %s", node, out)
+				require.Contains(t, out, "cannot remove '"+node+"': Device or resource busy",
+					"jail-device-nodes: removal of %s under the jail", node)
+			}
+
+			// A rename takes a node out of its path as a removal
+			// does. The profile allows this rename, because it grants
+			// `w` on both paths.
+			out, err := d.shell(ctx, "sudo", "terrarium", "jail", "--", "mv", "/dev/zero", "/dev/full")
+			require.Error(t, err, "jail-device-nodes: expected the rename of /dev/zero to fail: %s", out)
+			require.Contains(t, out, "Device or resource busy",
+				"jail-device-nodes: rename of /dev/zero over /dev/full under the jail")
+
+			// The mounts are read-only, so the workload cannot change
+			// the mode or the owner of a node of the VM. The commands
+			// give the node the mode and the owner that it has. So the
+			// node stays as it was when the mount allows them.
+			out, err = d.shell(ctx, "sudo", "terrarium", "jail", "--",
+				"chmod", "--reference=/dev/null", "/dev/null")
+			require.Error(t, err, "jail-device-nodes: expected the chmod of /dev/null to fail: %s", out)
+			require.Contains(t, out, "changing permissions of '/dev/null': Read-only file system",
+				"jail-device-nodes: chmod of /dev/null under the jail")
+
+			out, err = d.shell(ctx, "sudo", "terrarium", "jail", "--",
+				"chown", "--reference=/dev/null", "/dev/null")
+			require.Error(t, err, "jail-device-nodes: expected the chown of /dev/null to fail: %s", out)
+			require.Contains(t, out, "changing ownership of '/dev/null': Read-only file system",
+				"jail-device-nodes: chown of /dev/null under the jail")
+
+			// A descriptor keeps the mount through which the caller
+			// opened it. The jail opens the inherited descriptor of
+			// /dev/null again through its read-only mount. So a chmod
+			// through the path of the descriptor fails as well.
+			out, err = d.shell(ctx, "sudo", "sh", "-c",
+				`exec terrarium jail -- chmod --reference=/dev/null /proc/self/fd/0 </dev/null`)
+			require.Error(t, err, "jail-device-nodes: expected the chmod of standard input to fail: %s", out)
+			require.Contains(t, out, "changing permissions of '/proc/self/fd/0': Read-only file system",
+				"jail-device-nodes: chmod of the inherited descriptor of /dev/null under the jail")
+
+			// The workload still writes to the null device and reads
+			// the zero device. A write to the full device fails with
+			// ENOSPC.
+			out, err = d.shell(ctx, "sudo", "terrarium", "jail", "--", "sh", "-c",
+				`echo line > /dev/null && head -c 4 /dev/zero | wc -c && ! echo line 2>/dev/null > /dev/full`)
+			require.NoError(t, err, "jail-device-nodes: the devices under the jail: %s", out)
+			require.Equal(t, "4", out, "jail-device-nodes: bytes of the zero device under the jail")
+
+			// The script prints the type and the device number of
+			// each node as the VM has them after the workloads.
+			out, err = d.shell(ctx, "stat", "-c", "%F %t:%T", "/dev/null", "/dev/zero", "/dev/full")
+			require.NoError(t, err, "jail-device-nodes: reading the device nodes of the VM: %s", out)
+			require.Equal(t,
+				[]string{"character special file 1:3", "character special file 1:5", "character special file 1:7"},
+				strings.Split(out, "\n"),
+				"jail-device-nodes: the device nodes of the VM after the workloads")
+
+			// The jail binds /dev/tty on itself. Over /dev/ptmx, it
+			// binds the multiplexer node of the devpts instance of
+			// the workload. That node first takes the mode, the
+			// owner, and the group of /dev/ptmx. The instance of a
+			// VM that does not set ptmxmode creates the node with
+			// mode 000 and the group root. So without the copy, the
+			// workload finds another mode and another group there.
+			out, err = d.shell(ctx, "sudo", "terrarium", "jail", "--",
+				"findmnt", "-n", "-o", "FSTYPE", "-M", "/dev/tty")
+			require.NoError(t, err, "jail-device-nodes: /dev/tty must be a mount point under the jail: %s", out)
+			require.Equal(t, "devtmpfs", out, "jail-device-nodes: file system of /dev/tty under the jail")
+
+			out, err = d.shell(ctx, "sudo", "terrarium", "jail", "--",
+				"findmnt", "-n", "-o", "FSTYPE", "-M", "/dev/ptmx")
+			require.NoError(t, err, "jail-device-nodes: /dev/ptmx must be a mount point under the jail: %s", out)
+			require.Equal(t, "devpts", out, "jail-device-nodes: file system of /dev/ptmx under the jail")
+
+			const ptmxFormat = "%a %U %G %t:%T"
+
+			host, err := d.shell(ctx, "stat", "-c", ptmxFormat, "/dev/ptmx")
+			require.NoError(t, err, "jail-device-nodes: reading /dev/ptmx of the VM: %s", host)
+
+			out, err = d.shell(ctx, "sudo", "terrarium", "jail", "--", "stat", "-c", ptmxFormat, "/dev/ptmx")
+			require.NoError(t, err, "jail-device-nodes: reading /dev/ptmx under the jail: %s", out)
+			require.Equal(t, host, out, "jail-device-nodes: mode, owner, group, and device number of /dev/ptmx")
 		},
 	},
 	{

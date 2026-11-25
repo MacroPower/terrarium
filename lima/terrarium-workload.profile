@@ -74,7 +74,7 @@ profile terrarium.workload flags=(attach_disconnected,mediate_deleted) {
   capability audit_write,
 
   # dac_read_search lets open_by_handle_at(2) decode a file handle on
-  # the mount of any descriptor, such as the /dev/null that a workload
+  # the mount of any descriptor, such as the terminal that a workload
   # inherits as its standard input. That mount belongs to the mount
   # namespace of the caller of `terrarium jail`, so the decoded
   # directory leads to the /dev/pts of the caller and to the terminals
@@ -145,6 +145,31 @@ profile terrarium.workload flags=(attach_disconnected,mediate_deleted) {
   #
   # To let the workload read another device, add a rule for the path of
   # that device.
+  #
+  # abstractions/base also allows a write of /dev/null, /dev/zero, and
+  # /dev/full. A rule that allows a write of a path also lets the
+  # workload remove the path and create it again, for example as a
+  # symbolic link to a protected file. An unconfined process that then
+  # writes to the device writes to that file. So `terrarium jail` makes
+  # a mount point of each of the three nodes, and the kernel does not
+  # remove or rename a mount point. It does the same for /dev/tty and
+  # /dev/ptmx, for a profile that allows a write of them. The write
+  # also lets the workload change the mode and the owner of a node, so
+  # each of these mounts is read-only. `terrarium jail` also opens each
+  # inherited descriptor of /dev/null, /dev/zero, and /dev/full again
+  # through its mount, because a descriptor keeps the mount that it was
+  # opened through. It does not open a descriptor of /dev/tty or
+  # /dev/ptmx again, so a rule that allows a write of them lets the
+  # workload change the mode of the node through such a descriptor. A
+  # rule that allows a write of another device node lets the workload
+  # replace that node.
+  #
+  # abstractions/base also allows a write of /dev/log, of the sockets of
+  # journald in /run/systemd/journal, and of /run/uuidd/request. It
+  # also allows writes of the files that the user of the workload owns
+  # in the .Private directories of eCryptfs. `terrarium jail` does not
+  # mount on those paths, so a root workload can remove or replace
+  # them.
   /dev/ r,
   /dev/**/ r,
   /dev/tty r,
@@ -260,6 +285,9 @@ profile terrarium.workload flags=(attach_disconnected,mediate_deleted) {
   # container. These mounts hide the pseudoterminals of other sessions,
   # which the rule on /dev/pts lets a root workload read. The mount
   # denies and the omission of sys_admin keep these mounts in place.
+  # They also keep the mounts in place that `terrarium jail` puts on
+  # the device nodes that the workload writes, as the Devices rules
+  # describe.
   deny mount,
   deny remount,
   deny umount,

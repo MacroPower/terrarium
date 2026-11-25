@@ -427,38 +427,13 @@ func listMounts(id uint64, page int) ([]uint64, error) {
 // An open directory stays in the mount namespace of the caller. A
 // process can open a path relative to it, such as ../dev/pts/1, and
 // that path resolves to the terminals of that namespace.
-//
-// The function lists the descriptors of the calling thread, because
-// execve passes those descriptors to the new program.
 func checkInheritedDirs(procRoot string) error {
-	dir := filepath.Join(procRoot, "thread-self", "fd")
-
-	entries, err := os.ReadDir(dir)
+	fds, err := inheritedDescriptors(procRoot)
 	if err != nil {
-		return fmt.Errorf("listing open descriptors: %w", err)
+		return err
 	}
 
-	for _, entry := range entries {
-		fd, err := strconv.Atoi(entry.Name())
-		if err != nil {
-			return fmt.Errorf("parsing descriptor %q in %s: %w", entry.Name(), dir, err)
-		}
-
-		flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
-		if errors.Is(err, unix.EBADF) {
-			// The listing names the descriptor that read it, and
-			// os.ReadDir closed that descriptor.
-			continue
-		}
-
-		if err != nil {
-			return fmt.Errorf("reading the flags of descriptor %d: %w", fd, err)
-		}
-
-		if flags&unix.FD_CLOEXEC != 0 {
-			continue
-		}
-
+	for _, fd := range fds {
 		var st unix.Stat_t
 
 		err = unix.Fstat(fd, &st)
@@ -472,6 +447,47 @@ func checkInheritedDirs(procRoot string) error {
 	}
 
 	return nil
+}
+
+// inheritedDescriptors returns each descriptor of the calling thread
+// that stays open across execve, which is each descriptor without the
+// close-on-exec flag.
+//
+// The function lists the descriptors of the calling thread, because
+// execve passes those descriptors to the new program.
+func inheritedDescriptors(procRoot string) ([]int, error) {
+	dir := filepath.Join(procRoot, "thread-self", "fd")
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("listing open descriptors: %w", err)
+	}
+
+	var fds []int
+
+	for _, entry := range entries {
+		fd, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			return nil, fmt.Errorf("parsing descriptor %q in %s: %w", entry.Name(), dir, err)
+		}
+
+		flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+		if errors.Is(err, unix.EBADF) {
+			// The listing names the descriptor that read it, and
+			// os.ReadDir closed that descriptor.
+			continue
+		}
+
+		if err != nil {
+			return nil, fmt.Errorf("reading the flags of descriptor %d: %w", fd, err)
+		}
+
+		if flags&unix.FD_CLOEXEC == 0 {
+			fds = append(fds, fd)
+		}
+	}
+
+	return fds, nil
 }
 
 // checkWorkingDir returns [ErrInheritedDirectory] when the working
