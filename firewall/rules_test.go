@@ -2739,10 +2739,11 @@ func TestApplyRules_VMMode_NATPreRouting(t *testing.T) {
 	rules := rec.rulesForChain("nat_prerouting")
 	require.NotEmpty(t, rules)
 
-	// Should have DNS DNAT for UDP + TCP port 53. Non-DNS forwarded
-	// TCP uses TPROXY in mangle PREROUTING; DNS TCP DNAT here catches
-	// queries to bridge-local resolvers (e.g., BuildKit on the CNI
-	// gateway) where mangle's matchNotLocalDst skips them.
+	// Should have DNS DNAT for UDP and TCP port 53. Forwarded IPv4
+	// TCP to the ports of Envoy uses DNAT in this chain as well. The
+	// DNS DNAT rules match every destination address, so they also
+	// catch the queries to bridge-local resolvers, such as BuildKit
+	// on the CNI gateway.
 	var dnsDNATCount int
 
 	for _, r := range rules {

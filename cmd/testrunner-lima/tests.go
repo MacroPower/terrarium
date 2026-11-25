@@ -1827,12 +1827,16 @@ egressDeny:
 		},
 	},
 
-	// Bridge-to-external test: verifies that bridge-networked container
-	// traffic traversing the FORWARD chain and mangle PREROUTING TPROXY
-	// path reaches the correct Envoy listener. The service runs on the
-	// tproxy-test network (172.21.0.0/16, defined in configuration.nix)
-	// so traffic from the default bridge (172.20.0.0/16) is L3-routed
-	// through the VM kernel rather than L2 bridge-forwarded.
+	// Bridge-to-external test: verifies that a bridge-networked
+	// container reaches an address of a CIDR rule on a port of the
+	// rule. The rule does not have serverNames or HTTP rules, so the
+	// NAT prerouting chain does not hold a DNAT rule for port 80. The
+	// forwarded TCP keeps its destination, the FORWARD chain accepts
+	// it, and the VM forwards it to the service without Envoy. The
+	// service runs on the tproxy-test network (172.21.0.0/16, defined
+	// in configuration.nix). So the VM kernel routes the traffic from
+	// the default bridge (172.20.0.0/16) at L3, and the bridge does not
+	// forward that traffic at L2.
 	{
 		name: "vm-container-bridge-external",
 		config: `egress:
@@ -1898,9 +1902,9 @@ egressDeny:
 			}
 
 			// Start nginx on the tproxy-test network (172.21.0.0/16,
-			// defined in configuration.nix). Traffic from the default
-			// bridge is L3-routed through the VM kernel and hits the
-			// FORWARD chain + mangle PREROUTING TPROXY.
+			// defined in configuration.nix). The VM kernel routes the
+			// traffic from the default bridge at L3, and the FORWARD
+			// chain evaluates the TCP.
 			_, err = d.shell(ctx, "sudo", "nerdctl", "run", "-d",
 				"--name", "bridge-svc",
 				"--network", "tproxy-test",
@@ -1920,7 +1924,7 @@ egressDeny:
 			// Wait for nginx to be listening inside the
 			// container. Using nerdctl exec bypasses all host
 			// nftables chains, confirming the service is ready
-			// before testing the TPROXY path.
+			// before testing the forwarded TCP.
 			var readyErr error
 
 			for range 10 {
@@ -2004,12 +2008,13 @@ egressDeny:
 		verify: verifyForwardedUDPPolicy,
 	},
 
-	// Bridge-to-external FQDN test: same cross-bridge TPROXY path as
-	// vm-container-bridge-external, but with FQDN rules instead of CIDR.
-	// This exercises the socket transparent re-marking path: established
-	// TPROXY packets must carry tproxyMark for policy routing to deliver
-	// them to Envoy. Without the socket transparent rule, established
-	// packets route via the main table and are dropped in FORWARD.
+	// Bridge-to-external FQDN test. The client and the service are on
+	// the same two bridges as in vm-container-bridge-external. The
+	// policy has an FQDN rule in place of the CIDR rule. The FQDN rule
+	// gives port 80 a DNAT rule in the NAT prerouting chain. So the VM
+	// sends the forwarded IPv4 TCP of that port to the HTTP forward
+	// listener of Envoy on port 15080. Envoy then connects to the
+	// service.
 	{
 		name: "vm-container-bridge-external-fqdn",
 		config: `egress:
@@ -2111,9 +2116,8 @@ egressDeny:
 			require.NoError(t, readyErr, "nginx not listening in bridge-svc-fqdn")
 
 			// Curl the service by hostname from a bridge container.
-			// DNS resolves to 172.21.x.x, traffic is L3-routed
-			// through TPROXY. Without the socket transparent rule,
-			// the TCP handshake never completes.
+			// DNS resolves the name to 172.21.x.x, and the DNAT rule
+			// of port 80 sends the TCP to Envoy.
 			out, err := d.runInBridgeContainer(ctx,
 				"172.20.0.1",
 				"curl", "-sf", "--max-time", "10",

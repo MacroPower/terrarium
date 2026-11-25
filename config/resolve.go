@@ -570,15 +570,17 @@ func (c *Config) ResolveDomains(ctx context.Context) []string {
 
 // ResolvePorts collects port numbers for Envoy listeners from egress
 // rules. Returns nil when egress is unrestricted or blocked, since
-// neither mode needs Envoy FQDN listeners. CIDR-only rules
-// (toCIDRSet without toFQDNs) are skipped because they bypass Envoy.
-// Ports that are exclusively non-TCP (e.g. UDP-only) are
-// excluded since Envoy only creates TCP listeners. Ports from
-// FQDN-bearing rules and single-port toPorts-only rules (no L3
-// selectors) both contribute to the resolved set. Open-port ranges
-// (endPort > 0 on toPorts-only rules) are skipped because they
-// bypass Envoy via direct iptables ACCEPT. Returns a sorted,
-// deduplicated list.
+// neither mode needs Envoy FQDN listeners. ResolvePorts skips each
+// rule with toCIDR or toCIDRSet that has no serverNames and no HTTP
+// rules. The listener on [CIDRCatchAllPort] forwards the locally
+// originated TCP of such a rule, so the rule does not need a per-port
+// listener. ResolvePorts also excludes the ports that are exclusively
+// non-TCP, such as UDP-only ports, because Envoy creates only TCP
+// listeners. Ports from FQDN-bearing rules and single-port
+// toPorts-only rules (no L3 selectors) both contribute to the
+// resolved set. Open-port ranges (endPort > 0 on toPorts-only rules)
+// are skipped because they bypass Envoy via direct iptables ACCEPT.
+// Returns a sorted, deduplicated list.
 //
 // Non-TCP ports from FQDN rules are handled separately by
 // [Config.ResolveFQDNNonTCPPorts] and enforced via ipset-backed iptables rules.
@@ -601,12 +603,15 @@ func (c *Config) ResolvePorts(ctx context.Context) []int {
 			continue
 		}
 
-		// CIDR-only rules bypass Envoy unless they have
-		// serverNames (which require Envoy for SNI inspection)
-		// or L7 HTTP rules (which require Envoy for request
-		// filtering). Validation prevents FQDN+CIDR combinations,
-		// so this is equivalent to "not an FQDN rule" when no
-		// serverNames and no L7.
+		// A rule with toCIDR or toCIDRSet contributes its ports
+		// only when it has serverNames or HTTP rules. Envoy
+		// checks the serverNames against the SNI and applies the
+		// HTTP rules to each request. Without them, the listener
+		// on [CIDRCatchAllPort] forwards the locally originated
+		// TCP of the rule, so the rule does not need a per-port
+		// listener. Validation rejects a rule that combines
+		// toFQDNs with toCIDR or toCIDRSet, so each rule that this
+		// check skips has no toFQDNs.
 		if len(rules[ri].ToCIDRSet) > 0 || len(rules[ri].ToCIDR) > 0 {
 			if !ruleHasServerNames(rules[ri]) && !ruleHasL7(rules[ri]) {
 				continue
@@ -1120,8 +1125,17 @@ func isBareWildcard(pattern string) bool {
 // ResolveCIDRRules collects toCIDR and toCIDRSet entries from all
 // egress rules, preserving port associations from each rule's toPorts,
 // and separates them by address family. Under Cilium semantics, CIDR
-// rules are direct L3 allow selectors that bypass the Envoy proxy. If
-// the parent rule has toPorts, the CIDR is port-scoped (L3 AND L4);
+// rules are direct L3 allow selectors. On a port without HTTP rules,
+// a CIDR rule does not need a per-port listener of Envoy. The
+// listener on [CIDRCatchAllPort] forwards the locally originated TCP
+// of that port to its original destination. In daemon mode, the VM
+// forwards the TCP of a container to the CIDR on that port without
+// Envoy. When another rule gives the port a listener of Envoy, the
+// forwarded IPv4 TCP of the port goes to Envoy instead. The firewall
+// sends the TCP of the ports in L7Ports to Envoy, which applies the
+// HTTP rules.
+//
+// If the parent rule has toPorts, the CIDR is port-scoped (L3 AND L4);
 // otherwise the CIDR allows any port. Port 0 scopes the CIDR to
 // every port of the protocol of its toPorts entry, with one
 // [ResolvedPortProto] that has Port 0 for each such protocol.
