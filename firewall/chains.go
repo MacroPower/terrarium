@@ -807,7 +807,8 @@ func addUnrestrictedNAT(conn Conn, table *nftables.Table, cfg *config.Config, ui
 	// policy-evaluated traffic and send it to the local DNS proxy.
 	addDNSRedirect(conn, table, natChain, uids)
 
-	// 1. Port 80 -> HTTP forward proxy.
+	// 1. Port 80 -> HTTP forward proxy, or the listener of a
+	// TCPForward on port 80, which listens on the same port.
 	conn.AddRule(&nftables.Rule{
 		Table: table, Chain: natChain,
 		Exprs: flatExprs(
@@ -818,7 +819,8 @@ func addUnrestrictedNAT(conn Conn, table *nftables.Table, cfg *config.Config, ui
 		),
 	})
 
-	// 2. Port 443 -> TLS passthrough.
+	// 2. Port 443 -> TLS passthrough, or the listener of a
+	// TCPForward on port 443, which listens on the same port.
 	conn.AddRule(&nftables.Rule{
 		Table: table, Chain: natChain,
 		Exprs: flatExprs(

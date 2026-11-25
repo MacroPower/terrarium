@@ -816,6 +816,11 @@ on port 15001 that rejects via a blackhole cluster. Envoy uses the
 `original_dst` listener filter to recover the real destination from conntrack
 (SO_ORIGINAL_DST).
 
+Each `tcpForwards` entry gets a listener at ProxyPortBase (15000) + port that
+forwards every connection to the host of the entry. The listener of an entry on
+port 443 replaces the TLS passthrough listener on port 15443. The listener of an
+entry on port 80 replaces the HTTP forward listener on port 15080.
+
 The CIDR catch-all listener forwards the TCP of CIDR rules and of FQDN rules
 without ports via the `original_dst` cluster. It also runs a TLS inspector for
 SNI visibility in access logs. The TLS inspector waits at most one second for

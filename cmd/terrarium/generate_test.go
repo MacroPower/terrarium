@@ -2033,3 +2033,138 @@ func TestGenerateEnvoyFromConfigOriginalDstListenersLoad(t *testing.T) {
 		})
 	}
 }
+
+// TestGenerateEnvoyFromConfigTCPForwardOnBuiltInPort checks the
+// bootstrap of a policy with a TCP forward on port 443 or on port 80.
+// The listener of the forward listens on the port of the TLS listener
+// or of the HTTP forward listener. So it takes the place of that
+// listener. Envoy does not load a bootstrap that holds two listeners
+// on one address.
+func TestGenerateEnvoyFromConfigTCPForwardOnBuiltInPort(t *testing.T) {
+	t.Parallel()
+
+	fqdnRule := func(port string) string {
+		return "egress:\n" +
+			"  - toFQDNs:\n" +
+			"      - matchName: b.example.com\n" +
+			"    toPorts:\n" +
+			"      - ports:\n" +
+			"          - port: \"" + port + "\"\n"
+	}
+
+	forward := func(port int) string {
+		return "  - port: " + strconv.Itoa(port) + "\n" +
+			"    host: example.com\n"
+	}
+
+	tests := map[string]struct {
+		// want holds the port of each listener that the bootstrap
+		// must hold, by the name of the listener.
+		want map[string]int
+		// policy is the YAML text of the policy.
+		policy string
+		// notWant holds the names of the listeners that the bootstrap
+		// must not hold.
+		notWant []string
+	}{
+		"port 443 beside a rule on another port": {
+			policy:  fqdnRule("8080") + "tcpForwards:\n" + forward(443),
+			want:    map[string]int{"tcp_forward_443": 15443, "http_forward": 15080, "tls_passthrough_8080": 23080},
+			notWant: []string{"tls_passthrough"},
+		},
+		"port 80 beside a rule on another port": {
+			policy:  fqdnRule("8080") + "tcpForwards:\n" + forward(80),
+			want:    map[string]int{"tcp_forward_80": 15080, "tls_passthrough": 15443, "tls_passthrough_8080": 23080},
+			notWant: []string{"http_forward"},
+		},
+		"port 443 beside a rule on port 80": {
+			policy:  fqdnRule("80") + "tcpForwards:\n" + forward(443),
+			want:    map[string]int{"tcp_forward_443": 15443, "http_forward": 15080},
+			notWant: []string{"tls_passthrough"},
+		},
+		"port 80 beside a rule on port 443": {
+			policy:  fqdnRule("443") + "tcpForwards:\n" + forward(80),
+			want:    map[string]int{"tcp_forward_80": 15080, "tls_passthrough": 15443},
+			notWant: []string{"http_forward"},
+		},
+		"port 443 without egress rules": {
+			policy:  "tcpForwards:\n" + forward(443),
+			want:    map[string]int{"tcp_forward_443": 15443, "http_forward": 15080},
+			notWant: []string{"tls_passthrough"},
+		},
+		"port 80 without egress rules": {
+			policy:  "tcpForwards:\n" + forward(80),
+			want:    map[string]int{"tcp_forward_80": 15080, "tls_passthrough": 15443},
+			notWant: []string{"http_forward"},
+		},
+		"ports 443 and 80": {
+			policy:  fqdnRule("8080") + "tcpForwards:\n" + forward(443) + forward(80),
+			want:    map[string]int{"tcp_forward_443": 15443, "tcp_forward_80": 15080},
+			notWant: []string{"tls_passthrough", "http_forward"},
+		},
+	}
+
+	for name, tt := range tests {
+		for _, vmMode := range []bool{false, true} {
+			mode := "container mode"
+			if vmMode {
+				mode = "VM mode"
+			}
+
+			t.Run(name+" in "+mode, func(t *testing.T) {
+				t.Parallel()
+
+				cfg, err := config.ParseConfig(t.Context(), []byte(tt.policy))
+				require.NoError(t, err)
+
+				conf, err := GenerateEnvoyFromConfig(t.Context(), cfg, "", "", vmMode)
+				require.NoError(t, err)
+
+				got := bootstrapListeners(t, conf)
+
+				for listener, port := range tt.want {
+					require.Contains(t, got, listener)
+					assert.Equal(t, port, got[listener].Port, "port of listener %s", listener)
+				}
+
+				for _, listener := range tt.notWant {
+					assert.NotContains(t, got, listener)
+				}
+
+				// The listener of each forward has one filter chain,
+				// whose TCP proxy forwards to the cluster of the
+				// forward. The listeners of the bootstrap listen on
+				// different ports.
+				names := map[int]string{}
+
+				for listener, l := range got {
+					assert.NotContains(t, names, l.Port, "port of listener %s", listener)
+
+					names[l.Port] = listener
+
+					if !strings.HasPrefix(listener, "tcp_forward_") {
+						continue
+					}
+
+					want := []bootstrapChain{{Filter: "envoy.filters.network.tcp_proxy", Cluster: listener}}
+
+					assert.Equal(t, want, l.Chains, "filter chains of listener %s", listener)
+					assert.False(t, l.DefaultChain, "default filter chain of listener %s", listener)
+				}
+
+				t.Run("envoy loads the bootstrap", func(t *testing.T) {
+					t.Parallel()
+					requireEnvoy(t)
+
+					path := filepath.Join(t.TempDir(), "envoy.yaml")
+					require.NoError(t, os.WriteFile(path, []byte(conf), 0o600))
+
+					out, err := exec.CommandContext(t.Context(), envoyCommand,
+						"--mode", "validate", "--disable-hot-restart", "-c", path,
+					).CombinedOutput()
+					require.NoError(t, err, string(out))
+				})
+			})
+		}
+	}
+}

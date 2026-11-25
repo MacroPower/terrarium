@@ -768,6 +768,13 @@ as FQDN-based egress rules since they lack TLS SNI for destination
 filtering. The proxy port limits of other Envoy-proxied rules apply to these
 ports too, so Terrarium rejects ports 1 and 3 and each port greater than 50535.
 
+Terrarium also rejects an entry whose port requires an Envoy proxy listener
+for a rule. An entry can name port 443 or port 80 when no rule requires a
+listener for that port. The listener of the entry then replaces the listener
+that Terrarium creates for the TLS of port 443 or for the HTTP of port 80. So
+Envoy forwards each TCP connection that reaches that listener to the host of
+the entry.
+
 ### bridgeUplinks
 
 bridgeUplinks is a Terrarium-only field with no CiliumNetworkPolicy

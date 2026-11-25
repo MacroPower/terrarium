@@ -644,7 +644,10 @@ const (
 type TCPForward struct {
 	// Host is the upstream hostname to forward traffic to.
 	Host string `yaml:"host"`
-	// Port is the TCP port to forward.
+	// Port is the TCP port to forward. The listener of a forward on
+	// port 443 replaces the TLS listener of the Envoy bootstrap. The
+	// listener of a forward on port 80 replaces the HTTP forward
+	// listener.
 	Port int `yaml:"port"`
 }
 

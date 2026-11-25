@@ -245,7 +245,11 @@ func (a alsConfig) tcpListenerLog(logName string) []envoy.AccessLog {
 // SNI, port 80 by HTTP Host header. Domains with path restrictions
 // are MITM'd via TLS termination using certs from certsDir. Each
 // [config.TCPForward] entry creates a plain TCP proxy listener with a
-// STRICT_DNS cluster.
+// STRICT_DNS cluster. The listener of a TCP forward on port 443
+// replaces the TLS listener. The listener of a TCP forward on port 80
+// replaces the HTTP forward listener. The firewall redirects the TCP
+// of each of those ports to one listener port. Envoy rejects a
+// bootstrap that holds two listeners on one address.
 //
 // A rule with toPorts and no L3 selector opens each TCP port that it
 // lists as a single port. Each port of
@@ -292,25 +296,38 @@ func GenerateEnvoyFromConfig(
 		}
 	}
 
+	forwardPortSet := make(map[int]bool, len(cfg.TCPForwards))
+	for _, fwd := range cfg.TCPForwards {
+		forwardPortSet[fwd.Port] = true
+	}
+
 	var listeners []envoy.Listener
 
-	// In non-blocked modes, always build 443/80 listeners and the
-	// catch-all TCP listener for centralized access logging. The
-	// listener of port 443 forwards every connection when a rule
+	// In non-blocked modes, build the listeners of ports 443 and 80
+	// and the catch-all TCP listener for centralized access logging.
+	// The listener of port 443 forwards every connection when a rule
 	// opens the port.
-	if !cfg.IsEgressBlocked() {
-		var tlsListener envoy.Listener
+	//
+	// A TCP forward on port 443 or on port 80 takes the place of the
+	// listener of that port. Its listener has the same port, which is
+	// [config.ProxyPortBase] plus the port of the forward. The config
+	// validation rejects a TCP forward on a port of
+	// [config.Config.ResolvePorts]. So the listener that the forward
+	// replaces does not hold a rule.
+	blocked := cfg.IsEgressBlocked()
 
+	if !blocked && !forwardPortSet[443] {
 		if openPortListenerSet[443] {
-			tlsListener = buildOpenPortListener(443, als, vmMode)
+			listeners = append(listeners, buildOpenPortListener(443, als, vmMode))
 		} else {
-			tlsListener = buildTLSPassthroughListener(ctx, cfg, resolvedPortSet, openPortSet, als, certsDir, vmMode)
+			listeners = append(listeners,
+				buildTLSPassthroughListener(ctx, cfg, resolvedPortSet, openPortSet, als, certsDir, vmMode))
 		}
+	}
 
+	if !blocked && !forwardPortSet[80] {
 		listeners = append(listeners,
-			tlsListener,
-			buildHTTPForwardListener(ctx, cfg, resolvedPortSet, openPortSet, als, vmMode),
-		)
+			buildHTTPForwardListener(ctx, cfg, resolvedPortSet, openPortSet, als, vmMode))
 	}
 
 	for _, fwd := range cfg.TCPForwards {
