@@ -3579,6 +3579,16 @@ func TestApplyRules_CIDR_FilterProtocols(t *testing.T) {
 			)},
 			want: map[string][]string{"cidr_0": {"accept TCP " + cidr + " 443"}},
 		},
+		// The serverNames of an entry apply only to TCP. An entry
+		// without serverNames that lists the same port for UDP
+		// allows only UDP to the port.
+		"entry with serverNames beside an entry for UDP on the same port": {
+			egress: []config.EgressRule{toCIDR(
+				sni(config.Port{Port: "443", Protocol: "TCP"}),
+				ports(config.Port{Port: "443", Protocol: "UDP"}),
+			)},
+			want: map[string][]string{"cidr_0": {"accept UDP " + cidr + " 443"}},
+		},
 		"rule with serverNames before another CIDR rule": {
 			egress: []config.EgressRule{
 				toCIDR(sni(config.Port{Port: "443", Protocol: "TCP"})),

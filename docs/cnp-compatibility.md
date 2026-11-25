@@ -265,10 +265,12 @@ so, for example. `terrarium proxy` does not see the destination address that a
 client intends, so it skips each rule with toCIDR or toCIDRSet and the
 serverNames of that rule.
 
-Another toPorts entry of the same rule can list the port without serverNames
-and without HTTP rules. That entry allows every connection to the port of the
-CIDRs, as in Cilium, so Terrarium does not apply the serverNames of the rule on
-that port.
+Another toPorts entry of the same rule can list the port for TCP, for ANY, or
+without a protocol. When that entry has no serverNames and no HTTP rules, it
+allows every connection to the port of the CIDRs, as in Cilium. Terrarium then
+does not apply the serverNames of the rule on that port. An entry that lists the
+port only for UDP allows UDP to the port. The serverNames then still apply to
+the TCP of the port.
 
 Terrarium requires a CIDR or FQDN selector when serverNames is present.
 Cilium allows serverNames without any L3 selector (the SNI filter applies to
