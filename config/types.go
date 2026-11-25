@@ -734,6 +734,14 @@ type ResolvedHTTPRule struct {
 // [regexp.Compile] accepts the expression when it accepts the Host
 // pattern.
 func (r ResolvedHTTPRule) HostRegex() string {
+	return r.hostRegex(true)
+}
+
+// hostRegex returns the expression of [ResolvedHTTPRule.HostRegex] when
+// port is true. Otherwise, the expression leaves out the optional port,
+// so it matches only the :authority values that the Host pattern
+// matches. For the Host pattern "a|b", it is then "^(?:a|b)$".
+func (r ResolvedHTTPRule) hostRegex(port bool) string {
 	if r.Host == "" {
 		return ""
 	}
@@ -756,7 +764,11 @@ func (r ResolvedHTTPRule) HostRegex() string {
 		alts[i] = alt
 	}
 
-	end := `)(:[0-9]+)?$`
+	end := `)$`
+	if port {
+		end = `)(:[0-9]+)?$`
+	}
+
 	if quoted {
 		end = `\E` + end
 	}

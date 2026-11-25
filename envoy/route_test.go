@@ -1,6 +1,7 @@
 package envoy_test
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -1206,10 +1207,54 @@ func TestHTTPRuleRouteSets(t *testing.T) {
 	addB := config.HeaderMatch{Name: "X-B", Value: "two", Mismatch: config.MismatchADD}
 	replaceC := config.HeaderMatch{Name: "X-C", Value: "three", Mismatch: config.MismatchREPLACE}
 
+	// The hosts of the two rules share only "a.example.com:8443".
+	hostRules := []config.ResolvedHTTPRule{
+		{Host: `a\.example\.com`, HeaderMatches: []config.HeaderMatch{addA}},
+		{Host: `a\.example\.com:8443`, HeaderMatches: []config.HeaderMatch{addB}},
+	}
+
+	const (
+		hostMatch     = `:authority~^(?:a\.example\.com)(:[0-9]+)?$`
+		hostPortMatch = `:authority~^(?:a\.example\.com:8443)(:[0-9]+)?$`
+	)
+
 	tests := map[string]struct {
-		rules []config.ResolvedHTTPRule
-		want  []ruleRoute
+		// The domain of the virtual host. The rules of a test without
+		// one reach the virtual host of a domain name.
+		domain string
+		rules  []config.ResolvedHTTPRule
+		want   []ruleRoute
 	}{
+		// The virtual host of a domain name does not pass a host with a
+		// port to its routes. A request therefore does not match both
+		// rules.
+		"hosts that share a host with a port on the virtual host of a domain name": {
+			domain: "a.example.com",
+			rules:  hostRules,
+			want: []ruleRoute{
+				{match: []string{hostMatch, "x-a=one"}},
+				{match: []string{hostMatch}, add: []string{"X-A=one"}},
+				{match: []string{hostPortMatch, "x-b=two"}},
+				{match: []string{hostPortMatch}, add: []string{"X-B=two"}},
+			},
+		},
+		// The virtual host of the domain "*" passes the Host header
+		// "a.example.com:8443:80" to its routes as
+		// "a.example.com:8443", which matches both rules.
+		"hosts that share a host with a port on the virtual host of every domain": {
+			domain: "*",
+			rules:  hostRules,
+			want: []ruleRoute{
+				{match: []string{hostMatch, hostPortMatch, "x-a=one", "x-b=two"}},
+				{match: []string{hostMatch, hostPortMatch, "x-a=one"}, add: []string{"X-B=two"}},
+				{match: []string{hostMatch, hostPortMatch, "x-b=two"}, add: []string{"X-A=one"}},
+				{match: []string{hostMatch, hostPortMatch}, add: []string{"X-A=one", "X-B=two"}},
+				{match: []string{hostMatch, "x-a=one"}},
+				{match: []string{hostMatch}, add: []string{"X-A=one"}},
+				{match: []string{hostPortMatch, "x-b=two"}},
+				{match: []string{hostPortMatch}, add: []string{"X-B=two"}},
+			},
+		},
 		"rule without a path and rule with a path": {
 			rules: []config.ResolvedHTTPRule{
 				{HeaderMatches: []config.HeaderMatch{addB}},
@@ -1378,7 +1423,10 @@ func TestHTTPRuleRouteSets(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			rules := []config.ResolvedRule{{Domain: "api.example.com", HTTPRules: tt.rules}}
+			rules := []config.ResolvedRule{{
+				Domain:    cmp.Or(tt.domain, "api.example.com"),
+				HTTPRules: tt.rules,
+			}}
 
 			assert.Equal(t, tt.want, ruleRoutes(t, envoy.BuildHTTPForwardListener(rules, false, nil, false)))
 		})

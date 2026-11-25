@@ -53,7 +53,7 @@ func buildHTTPVirtualHosts(rules []config.ResolvedRule, cluster string) ([]virtu
 	// combined routes for each set of rules that one request can
 	// match, see [httpRuleRoutes].
 	for _, r := range restricted {
-		routes := httpRuleRoutes(r.HTTPRules, cluster)
+		routes := httpRuleRoutes(r, cluster)
 
 		// Catch-all denies everything else.
 		routes = append(routes, route{
@@ -89,9 +89,9 @@ func buildHTTPVirtualHosts(rules []config.ResolvedRule, cluster string) ([]virtu
 	return vhosts, wildcardDomains, exactDomains
 }
 
-// httpRuleRoutes builds the forwarding routes of the HTTP rules of one
-// virtual host. Each route forwards to cluster. A request that takes
-// none of the routes matches no rule.
+// httpRuleRoutes builds the forwarding routes of the HTTP rules of
+// rule, which are the rules of one virtual host. Each route forwards to
+// cluster. A request that takes none of the routes matches no rule.
 //
 // Envoy takes the first route that matches a request, and it applies
 // the header changes of that route only. Cilium applies the mismatch
@@ -112,12 +112,15 @@ func buildHTTPVirtualHosts(rules []config.ResolvedRule, cluster string) ([]virtu
 // rule compares the request as the rules before it left it.
 // [config.Config.Validate] rejects each config for which the two give
 // different results, and each config whose sets have rules with
-// different paths. The rules must therefore come from a config that
+// different paths. The rule must therefore come from a config that
 // passed that check.
-func httpRuleRoutes(rules []config.ResolvedHTTPRule, cluster string) []route {
-	var routes []route
+func httpRuleRoutes(rule config.ResolvedRule, cluster string) []route {
+	var (
+		routes []route
+		rules  = rule.HTTPRules
+	)
 
-	for _, set := range config.MismatchRuleSets(rules) {
+	for _, set := range config.MismatchRuleSets(rule) {
 		var (
 			match   routeMatch
 			actions []config.HeaderMatch

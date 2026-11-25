@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"cmp"
 	"fmt"
 	"strconv"
 	"testing"
@@ -68,8 +69,11 @@ func TestMismatchRuleSets(t *testing.T) {
 	t.Parallel()
 
 	tests := map[string]struct {
-		rules []config.ResolvedHTTPRule
-		want  [][]int
+		// The domain of the virtual host. The rules of a test without
+		// one reach the virtual host of a domain name.
+		domain string
+		rules  []config.ResolvedHTTPRule
+		want   [][]int
 	}{
 		"no rules": {},
 		"rules without a mismatch action": {
@@ -203,10 +207,12 @@ func TestMismatchRuleSets(t *testing.T) {
 			},
 			want: [][]int{{0, 1}, {0}, {1}},
 		},
-		// The host regex accepts a port after each alternative of a
-		// host pattern, so the first alternative of rule 0 matches
-		// the host of rule 1.
+		// The virtual host of the domain "*" passes a host with a port
+		// to its routes. The host regex accepts a port after each
+		// alternative of a host pattern, so the first alternative of
+		// rule 0 matches the host of rule 1.
 		"host with a port that the first alternative of the other host matches": {
+			domain: "*",
 			rules: []config.ResolvedHTTPRule{
 				logRule(0, config.ResolvedHTTPRule{Host: `a\.example\.com|b\.example\.com`}),
 				logRule(1, config.ResolvedHTTPRule{Host: `a\.example\.com:8443`}),
@@ -214,11 +220,72 @@ func TestMismatchRuleSets(t *testing.T) {
 			want: [][]int{{0, 1}, {0}, {1}},
 		},
 		"host with a port that the last alternative of the other host matches": {
+			domain: "*",
 			rules: []config.ResolvedHTTPRule{
 				logRule(0, config.ResolvedHTTPRule{Host: `a\.example\.com|b\.example\.com`}),
 				logRule(1, config.ResolvedHTTPRule{Host: `b\.example\.com:8443`}),
 			},
 			want: [][]int{{0, 1}, {0}, {1}},
+		},
+		// The virtual host of a domain name does not pass a host with a
+		// port to its routes. Rule 1 therefore does not match a request.
+		"host with a port on the virtual host of a domain name": {
+			domain: "a.example.com",
+			rules: []config.ResolvedHTTPRule{
+				logRule(0, config.ResolvedHTTPRule{Host: `a\.example\.com|b\.example\.com`}),
+				logRule(1, config.ResolvedHTTPRule{Host: `a\.example\.com:8443`}),
+			},
+			want: [][]int{{0}, {1}},
+		},
+		"host with a port on the virtual host of a wildcard pattern": {
+			domain: "**.example.com",
+			rules: []config.ResolvedHTTPRule{
+				logRule(0, config.ResolvedHTTPRule{Host: `a\.example\.com|b\.example\.com`}),
+				logRule(1, config.ResolvedHTTPRule{Host: `b\.example\.com:8443`}),
+			},
+			want: [][]int{{0}, {1}},
+		},
+		"host pattern that matches a port on the virtual host of a domain name": {
+			domain: "a.example.com",
+			rules: []config.ResolvedHTTPRule{
+				logRule(0, config.ResolvedHTTPRule{Host: `a\.example\.com`}),
+				logRule(1, config.ResolvedHTTPRule{Host: `a\.example\.com:[0-9]+`}),
+			},
+			want: [][]int{{0}, {1}},
+		},
+		// Each host ends inside a quote, so the host regex closes the
+		// quote before the end of its group.
+		"hosts with an open quote on the virtual host of a domain name": {
+			domain: "a.example.com",
+			rules: []config.ResolvedHTTPRule{
+				logRule(0, config.ResolvedHTTPRule{Host: `\Qa.example.com`}),
+				logRule(1, config.ResolvedHTTPRule{Host: `\Qa.example.com:8443`}),
+			},
+			want: [][]int{{0}, {1}},
+		},
+		"hosts with an open quote on the virtual host of every domain": {
+			domain: "*",
+			rules: []config.ResolvedHTTPRule{
+				logRule(0, config.ResolvedHTTPRule{Host: `\Qa.example.com`}),
+				logRule(1, config.ResolvedHTTPRule{Host: `\Qa.example.com:8443`}),
+			},
+			want: [][]int{{0, 1}, {0}, {1}},
+		},
+		"host pattern that matches a port on the virtual host of every domain": {
+			domain: "*",
+			rules: []config.ResolvedHTTPRule{
+				logRule(0, config.ResolvedHTTPRule{Host: `a\.example\.com`}),
+				logRule(1, config.ResolvedHTTPRule{Host: `a\.example\.com:[0-9]+`}),
+			},
+			want: [][]int{{0, 1}, {0}, {1}},
+		},
+		"hosts that differ before the port on the virtual host of every domain": {
+			domain: "*",
+			rules: []config.ResolvedHTTPRule{
+				logRule(0, config.ResolvedHTTPRule{Host: `a\.example\.com`}),
+				logRule(1, config.ResolvedHTTPRule{Host: `b\.example\.com:8443`}),
+			},
+			want: [][]int{{0}, {1}},
 		},
 		"host that no alternative of the other host matches": {
 			rules: []config.ResolvedHTTPRule{
@@ -361,7 +428,12 @@ func TestMismatchRuleSets(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			assert.Equal(t, tt.want, config.MismatchRuleSets(tt.rules))
+			rule := config.ResolvedRule{
+				Domain:    cmp.Or(tt.domain, "api.example.com"),
+				HTTPRules: tt.rules,
+			}
+
+			assert.Equal(t, tt.want, config.MismatchRuleSets(rule))
 		})
 	}
 }
@@ -499,6 +571,15 @@ func TestValidateMismatchAcrossRules(t *testing.T) {
 				{Host: `api\..*`, HeaderMatches: []config.HeaderMatch{tokenB}},
 			},
 			err: config.ErrHeaderMatchMismatchAcrossRules,
+		},
+		// The virtual host of a domain name does not pass a host with a
+		// port to its routes. The second rule therefore does not match a
+		// request.
+		"hosts that share only a host with a port accepted": {
+			rules: []config.HTTPRule{
+				{Host: `api\.example\.com`, Path: "/a/.*", HeaderMatches: []config.HeaderMatch{tokenA}},
+				{Host: `api\.example\.com:8443`, Path: "/a/b/.*", HeaderMatches: []config.HeaderMatch{tokenB}},
+			},
 		},
 		"different values of a required header accepted": {
 			rules: []config.HTTPRule{
@@ -753,16 +834,28 @@ func TestValidateMismatchAcrossRules(t *testing.T) {
 // TestValidateMismatchRulesOfOneVirtualHost checks that validation
 // compares the HTTP rules that reach one Envoy virtual host, which
 // serves one domain on one port. The rules of two egress rules for one
-// domain and one port reach one virtual host.
+// domain and one port reach one virtual host. The HTTP rules of the
+// rules with toCIDR reach the virtual host of the domain "*".
 func TestValidateMismatchRulesOfOneVirtualHost(t *testing.T) {
 	t.Parallel()
 
-	egress := func(domain, port string, rule config.HTTPRule) config.EgressRule {
+	egress := func(domain, port string, rules ...config.HTTPRule) config.EgressRule {
 		return config.EgressRule{
 			ToFQDNs: []config.FQDNSelector{{MatchName: domain}},
 			ToPorts: []config.PortRule{{
 				Ports: []config.Port{{Port: port}},
-				Rules: &config.L7Rules{HTTP: []config.HTTPRule{rule}},
+				Rules: &config.L7Rules{HTTP: rules},
+			}},
+		}
+	}
+
+	// The HTTP rules of a rule with toCIDR apply on port 80 only.
+	egressCIDR := func(rules ...config.HTTPRule) config.EgressRule {
+		return config.EgressRule{
+			ToCIDR: []string{"10.0.0.0/8"},
+			ToPorts: []config.PortRule{{
+				Ports: []config.Port{{Port: "80"}},
+				Rules: &config.L7Rules{HTTP: rules},
 			}},
 		}
 	}
@@ -791,6 +884,25 @@ func TestValidateMismatchRulesOfOneVirtualHost(t *testing.T) {
 			{Name: "a", Value: "d"},
 			{Name: "z", Value: "1", Mismatch: config.MismatchLOG},
 		}}
+		// The hosts of the two rules share only the host
+		// "test.example:8443", and their paths differ. A request with
+		// the Host header "test.example:8443:80" reaches the routes of
+		// the domain "*" with that host. A request does not reach the
+		// routes of the domain "test.example" with a port in its host.
+		hostLogA = config.HTTPRule{
+			Host: `test\.example`,
+			Path: "/a/.*",
+			HeaderMatches: []config.HeaderMatch{
+				{Name: "X-A", Value: "one", Mismatch: config.MismatchLOG},
+			},
+		}
+		hostPortLogB = config.HTTPRule{
+			Host: `test\.example:8443`,
+			Path: "/a/b/.*",
+			HeaderMatches: []config.HeaderMatch{
+				{Name: "X-B", Value: "two", Mismatch: config.MismatchLOG},
+			},
+		}
 	)
 
 	tests := map[string]struct {
@@ -813,6 +925,35 @@ func TestValidateMismatchRulesOfOneVirtualHost(t *testing.T) {
 			},
 			err:  config.ErrHeaderMatchMismatchAcrossRules,
 			want: `port 80 domain "api.example.com"`,
+		},
+		"hosts that share a host with a port accepted for a domain name": {
+			egress: []config.EgressRule{
+				egress("test.example", "8080", hostLogA, hostPortLogB),
+			},
+		},
+		"hosts that share a host with a port accepted for a domain name on port 80": {
+			egress: []config.EgressRule{
+				egress("test.example", "80", hostLogA, hostPortLogB),
+			},
+		},
+		"hosts that share a host with a port rejected for every domain": {
+			egress: []config.EgressRule{
+				egressCIDR(hostLogA, hostPortLogB),
+			},
+			err: config.ErrHTTPRuleMismatchPaths,
+			want: `port 80 domain "*" http rules {path "/a/.*", host "test\\.example"}` +
+				` and {path "/a/b/.*", host "test\\.example:8443"}`,
+		},
+		// Validation checks port 79 first. The domain name holds the
+		// same rule list as the domain "*", and only the rules of the
+		// domain "*" can match one request.
+		"rule list of a domain name rejected for every domain": {
+			egress: []config.EgressRule{
+				egress("test.example", "79", hostLogA, hostPortLogB),
+				egressCIDR(hostLogA, hostPortLogB),
+			},
+			err:  config.ErrHTTPRuleMismatchPaths,
+			want: `port 80 domain "*"`,
 		},
 		"two domains accepted": {
 			egress: []config.EgressRule{
@@ -911,37 +1052,60 @@ func TestMismatchRuleSetsMemo(t *testing.T) {
 
 	require.NoError(t, cfg.Validate(t.Context()))
 
-	var shared [][]config.ResolvedHTTPRule
+	var shared []config.ResolvedRule
 
 	for port := 8000; port <= 8099; port++ {
-		for _, r := range cfg.ResolveRulesForPort(t.Context(), port) {
-			shared = append(shared, r.HTTPRules)
-		}
+		shared = append(shared, cfg.ResolveRulesForPort(t.Context(), port)...)
 	}
 
 	require.Len(t, shared, 2000)
 
-	plain := []config.ResolvedHTTPRule{logRule(0, config.ResolvedHTTPRule{Path: "/a"})}
+	plainRule := logRule(0, config.ResolvedHTTPRule{Path: "/a"})
+	plain := config.ResolvedRule{
+		Domain:    "plain.example.com",
+		HTTPRules: []config.ResolvedHTTPRule{plainRule},
+	}
 
 	tests := map[string]struct {
-		lists [][]config.ResolvedHTTPRule
+		rules []config.ResolvedRule
 		limit int
 		want  int
 	}{
 		"one rule list of many domains and ports": {
-			lists: shared,
+			rules: shared,
 			limit: config.MaxRuleSetCacheWeight,
 			want:  1,
 		},
 		"two rule lists": {
-			lists: [][]config.ResolvedHTTPRule{shared[0], plain, shared[1], plain},
+			rules: []config.ResolvedRule{shared[0], plain, shared[1], plain},
 			limit: config.MaxRuleSetCacheWeight,
 			want:  2,
 		},
 		"two rule lists whose fields join to the same text": {
-			lists: [][]config.ResolvedHTTPRule{
-				{{HeaderMatches: []config.HeaderMatch{{Name: "a", Value: "b=c"}}}, plain[0]},
-				{{HeaderMatches: []config.HeaderMatch{{Name: "a=b", Value: "c"}}}, plain[0]},
+			rules: []config.ResolvedRule{
+				{
+					Domain: "api.example.com",
+					HTTPRules: []config.ResolvedHTTPRule{
+						{HeaderMatches: []config.HeaderMatch{{Name: "a", Value: "b=c"}}}, plainRule,
+					},
+				},
+				{
+					Domain: "api.example.com",
+					HTTPRules: []config.ResolvedHTTPRule{
+						{HeaderMatches: []config.HeaderMatch{{Name: "a=b", Value: "c"}}}, plainRule,
+					},
+				},
+			},
+			limit: config.MaxRuleSetCacheWeight,
+			want:  2,
+		},
+		// The routes of the domain "*" get a host with a port, so the
+		// memo compares the rule list again for that domain.
+		"one rule list of a domain name, a wildcard pattern, and every domain": {
+			rules: []config.ResolvedRule{
+				plain,
+				{Domain: "*.example.com", HTTPRules: plain.HTTPRules},
+				{Domain: "*", HTTPRules: plain.HTTPRules},
 			},
 			limit: config.MaxRuleSetCacheWeight,
 			want:  2,
@@ -949,7 +1113,7 @@ func TestMismatchRuleSetsMemo(t *testing.T) {
 		// Each entry removes the other one, because the two do not fit
 		// the weight limit together.
 		"two rule lists past the weight limit": {
-			lists: [][]config.ResolvedHTTPRule{shared[0], plain, shared[1], plain},
+			rules: []config.ResolvedRule{shared[0], plain, shared[1], plain},
 			limit: 1,
 			want:  4,
 		},
@@ -959,14 +1123,15 @@ func TestMismatchRuleSetsMemo(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			assert.Equal(t, tt.want, config.RuleSetMisses(tt.lists, tt.limit))
+			assert.Equal(t, tt.want, config.RuleSetMisses(tt.rules, tt.limit))
 		})
 	}
 }
 
 // TestMismatchRuleSetsKey checks that the memo of [MismatchRuleSets]
 // keeps two rule lists apart when the fields of their rules differ but
-// join to the same text.
+// join to the same text. It also checks that the memo keeps one rule
+// list of a domain name apart from that list of the domain "*".
 func TestMismatchRuleSetsKey(t *testing.T) {
 	t.Parallel()
 
@@ -978,30 +1143,54 @@ func TestMismatchRuleSetsKey(t *testing.T) {
 
 	// The header "a" holds "b=c" in one rule and "d" in the other, so
 	// no request matches both rules.
-	apart := []config.ResolvedHTTPRule{
-		{HeaderMatches: []config.HeaderMatch{{Name: "a", Value: "b=c"}, logZ}},
-		readsD,
+	apart := config.ResolvedRule{
+		Domain: "api.example.com",
+		HTTPRules: []config.ResolvedHTTPRule{
+			{HeaderMatches: []config.HeaderMatch{{Name: "a", Value: "b=c"}, logZ}},
+			readsD,
+		},
 	}
 	// The rules read the headers "a=b" and "a", so one request can
 	// match both rules.
-	shared := []config.ResolvedHTTPRule{
-		{HeaderMatches: []config.HeaderMatch{{Name: "a=b", Value: "c"}, logZ}},
-		readsD,
+	shared := config.ResolvedRule{
+		Domain: "api.example.com",
+		HTTPRules: []config.ResolvedHTTPRule{
+			{HeaderMatches: []config.HeaderMatch{{Name: "a=b", Value: "c"}, logZ}},
+			readsD,
+		},
 	}
+
+	// The hosts of the two rules share only "a.example.com:8443". That
+	// host reaches the routes of the domain "*", and it does not reach
+	// the routes of a domain name.
+	hosts := []config.ResolvedHTTPRule{
+		logRule(0, config.ResolvedHTTPRule{Host: `a\.example\.com`}),
+		logRule(1, config.ResolvedHTTPRule{Host: `a\.example\.com:8443`}),
+	}
+	named := config.ResolvedRule{Domain: "a.example.com", HTTPRules: hosts}
+	every := config.ResolvedRule{Domain: "*", HTTPRules: hosts}
 
 	wantApart := [][]int{{0}, {1}}
 	wantShared := [][]int{{0, 1}, {0}, {1}}
 
 	tests := map[string]struct {
-		lists [][]config.ResolvedHTTPRule
+		rules []config.ResolvedRule
 		want  [][][]int
 	}{
 		"rules apart first": {
-			lists: [][]config.ResolvedHTTPRule{apart, shared},
+			rules: []config.ResolvedRule{apart, shared},
 			want:  [][][]int{wantApart, wantShared},
 		},
 		"shared rules first": {
-			lists: [][]config.ResolvedHTTPRule{shared, apart},
+			rules: []config.ResolvedRule{shared, apart},
+			want:  [][][]int{wantShared, wantApart},
+		},
+		"domain name first": {
+			rules: []config.ResolvedRule{named, every},
+			want:  [][][]int{wantApart, wantShared},
+		},
+		"every domain first": {
+			rules: []config.ResolvedRule{every, named},
 			want:  [][][]int{wantShared, wantApart},
 		},
 	}
@@ -1010,7 +1199,7 @@ func TestMismatchRuleSetsKey(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			assert.Equal(t, tt.want, config.MemoRuleSets(tt.lists))
+			assert.Equal(t, tt.want, config.MemoRuleSets(tt.rules))
 		})
 	}
 }

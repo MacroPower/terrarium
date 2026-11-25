@@ -583,8 +583,13 @@ both. The proof holds in either of two cases.
 
 - **Patterns:** The `path`, the `method`, or the `host` patterns of the two
   rules match no common text, such as `/v[12]/a/.*` and `/v[12]/b/.*`, or
-  `.*\.json` and `.*\.xml`. Terrarium compares the `host` patterns in the form
-  of the Envoy route, which accepts a port after the host.
+  `.*\.json` and `.*\.xml`. Terrarium compares the `host` patterns with the
+  hosts that reach the Envoy routes of the rules. For the rules of a `toFQDNs`
+  entry, those hosts have no port, so `a\.example` and `a\.example:8443` do not
+  match a common host. For the rules of a `toCIDR` or `toCIDRSet` entry, a host
+  can keep a port. Terrarium then compares the patterns in the form of the Envoy
+  route, which accepts a port after the host, and the two patterns match
+  `a.example:8443`.
 - **Header values:** Each rule has a `headerMatches` entry without a `mismatch`
   action for one header, and the two entries require different `value`s. A
   `headers` entry with a value counts as such an entry. No rule for the domain

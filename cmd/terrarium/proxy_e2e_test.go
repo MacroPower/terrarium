@@ -1592,6 +1592,106 @@ func TestProxyE2EHeaderMismatchRules(t *testing.T) {
 	}
 }
 
+// TestProxyE2EHeaderMismatchHostPort checks two HTTP rules of one
+// domain whose hosts share only a host with a port, and whose paths
+// differ. Envoy removes the port of the Host header before it selects
+// the virtual host. The virtual host of the domain takes only the name
+// of the domain, so the rule whose host has a port does not match a
+// request. The validation therefore accepts the two rules, although one
+// Envoy route cannot apply the actions of both. The proxy must start
+// with that policy, and it must apply only the action of the rule whose
+// host has no port.
+//
+//nolint:paralleltest // e2e tests bind fixed ports and run envoy subprocesses.
+func TestProxyE2EHeaderMismatchHostPort(t *testing.T) {
+	requireEnvoy(t)
+	requireUDPLoopback(t)
+
+	// The proxy forwards plain HTTP to port 80 only. Binding port 80
+	// needs CAP_NET_BIND_SERVICE or a permissive
+	// ip_unprivileged_port_start.
+	lc := net.ListenConfig{}
+
+	probe, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:80")
+	if err != nil {
+		t.Skipf("cannot bind 127.0.0.1:80: %v", err)
+	}
+
+	require.NoError(t, probe.Close())
+
+	startHTTPServer(t, "127.0.0.1:80", headerEchoHandler(t, "X-One", "X-Two"))
+
+	dnsAddr := dnstest.StartServer(t, "127.0.0.1")
+
+	policy := "egress:\n" +
+		"  - toFQDNs:\n" +
+		"      - matchName: test.example\n" +
+		"    toPorts:\n" +
+		"      - ports:\n" +
+		"          - port: \"80\"\n" +
+		"        rules:\n" +
+		"          http:\n" +
+		"            - host: 'test\\.example'\n" +
+		"              path: /a/.*\n" +
+		"              headerMatches:\n" +
+		"                - name: X-One\n" +
+		"                  mismatch: ADD\n" +
+		"                  value: one\n" +
+		"            - host: 'test\\.example:8443'\n" +
+		"              path: /a/b/.*\n" +
+		"              headerMatches:\n" +
+		"                - name: X-Two\n" +
+		"                  mismatch: ADD\n" +
+		"                  value: two\n"
+
+	proxyURL, _ := startProxy(t, policy, dnsAddr)
+
+	// Each request has a path that both rules match.
+	tests := map[string]struct {
+		host string
+		body string
+		want int
+	}{
+		"host without a port matches the rule without a port": {
+			host: "test.example",
+			want: http.StatusOK,
+			body: "X-One=one\nX-Two=\n",
+		},
+		"host with the port of the other rule reaches the routes without it": {
+			host: "test.example:8443",
+			want: http.StatusOK,
+			body: "X-One=one\nX-Two=\n",
+		},
+		"host with two ports reaches no route of the domain": {
+			host: "test.example:8443:80",
+			want: http.StatusForbidden,
+		},
+		"host with a port of more than 32 bits reaches no route of the domain": {
+			host: "test.example:4294967296",
+			want: http.StatusForbidden,
+		},
+	}
+
+	//nolint:paralleltest // The subtests share the proxy of the parent test.
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			// The proxy passes the tunnel to the listener that
+			// applies the HTTP rules, whatever Host header the
+			// requests of the tunnel hold.
+			tunnel := connectHTTP10(t, proxyURL, "test.example:80")
+
+			status, body := rawRoundTrip(t, tunnel,
+				"GET /a/b/x HTTP/1.1\r\nHost: "+tt.host+"\r\nConnection: close\r\n\r\n")
+
+			require.Equal(t, tt.want, status, body)
+
+			if tt.want == http.StatusOK {
+				assert.Equal(t, tt.body, body)
+			}
+		})
+	}
+}
+
 // envoyStderrWrapper writes a script that runs the Envoy of the host
 // and appends the stderr of Envoy to a file. It returns the path of
 // the script and the path of the file. The proxy gives its own stderr

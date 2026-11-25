@@ -40,11 +40,11 @@ func (r ResolvedHTTPRule) MismatchActions() []HeaderMatch {
 	return actions
 }
 
-// MismatchRuleSets returns the sets of rules whose mismatch actions one
-// request can get together. The rules are the HTTP rules of one Envoy
-// virtual host, as one [ResolvedRule] holds them. Each set holds the
-// indexes of its rules in ascending order, and each rule of a set has a
-// mismatch action, see [ResolvedHTTPRule.MismatchActions].
+// MismatchRuleSets returns the sets of the HTTP rules of rule whose
+// mismatch actions one request can get together. The HTTP rules of one
+// [ResolvedRule] are the rules of one Envoy virtual host. Each set
+// holds the indexes of its rules in ascending order, and each rule of a
+// set has a mismatch action, see [ResolvedHTTPRule.MismatchActions].
 //
 // Cilium applies the mismatch actions of every HTTP rule that a request
 // matches. A set therefore stands for the requests that match all of
@@ -62,20 +62,37 @@ func (r ResolvedHTTPRule) MismatchActions() []HeaderMatch {
 // the two rules require different values of one header, and no rule
 // changes that header.
 //
+// The proof compares the Host patterns for the :authority values that
+// reach the routes of the virtual host. Envoy removes the port at the
+// end of an :authority value before it selects the virtual host. After
+// that step, the virtual host of a domain name or of a wildcard
+// pattern, such as "*.example.com", takes only a value that ends with
+// the name. A value with a port therefore does not reach its routes,
+// so a request does not match both of the Host patterns `a\.example`
+// and `a\.example:8443`.
+//
+// The virtual host of the domain "*" takes every value. Envoy removes
+// only the last port of the value "a.example:8443:80", so that value
+// reaches the routes with a port. For that virtual host, the proof
+// compares the Host patterns with the optional port of
+// [ResolvedHTTPRule.HostRegex], and the two patterns share
+// "a.example:8443".
+//
 // An Envoy route matches one path pattern. The rules of a set therefore
 // have one Path, or no Path. Two rules that can match one request and
 // have different paths never go into one set, and [Config.Validate]
 // rejects them.
 //
-// The result depends only on the rules and their order. The function
-// keeps the results for the rule lists of its recent calls, and the
-// checks of [Config.Validate] share them. The rule list of one domain
-// on many ports, or of many domains, therefore costs one comparison of
-// its rules.
-func MismatchRuleSets(rules []ResolvedHTTPRule) [][]int {
+// The result depends only on the HTTP rules, on their order, and on
+// whether the domain of rule is "*". The function keeps the results for
+// the rule lists of its recent calls, and the checks of
+// [Config.Validate] share them. The rule list of one domain on many
+// ports, or of many domain names, therefore costs one comparison of its
+// rules.
+func MismatchRuleSets(rule ResolvedRule) [][]int {
 	var result [][]int
 
-	for _, set := range ruleSetCache.entry(rules).setsFor(rules) {
+	for _, set := range ruleSetCache.entry(rule).setsFor(rule) {
 		result = append(result, slices.Clone(set))
 	}
 
@@ -92,7 +109,7 @@ var ruleSetCache = newRuleSetMemo(maxRuleSetCacheWeight)
 
 // ruleSetMemo keeps the [ruleOverlaps] and the sets of
 // [MismatchRuleSets] of each rule list that it got, keyed by
-// [httpRulesKey]. Create instances with [newRuleSetMemo].
+// [ruleSetKey]. Create instances with [newRuleSetMemo].
 //
 // The entries hold up to limit units of weight, see
 // [ruleSetEntryWeight]. A new entry that does not fit removes every
@@ -111,9 +128,9 @@ func newRuleSetMemo(limit int) *ruleSetMemo {
 	return &ruleSetMemo{entries: make(map[string]*ruleSetEntry), limit: limit}
 }
 
-// ruleSetEntry holds the results for one rule list. Each result is
-// computed at its first use. Concurrent callers wait for that
-// computation, so each result is computed once.
+// ruleSetEntry holds the results for the rules of one [ruleSetKey].
+// Each result is computed at its first use. Concurrent callers wait for
+// that computation, so each result is computed once.
 type ruleSetEntry struct {
 	overlaps     ruleOverlaps
 	sets         [][]int
@@ -121,10 +138,10 @@ type ruleSetEntry struct {
 	setsOnce     sync.Once
 }
 
-// entry returns the entry of the rules, and creates it when the memo
-// does not hold it.
-func (m *ruleSetMemo) entry(rules []ResolvedHTTPRule) *ruleSetEntry {
-	key := httpRulesKey(rules)
+// entry returns the entry of the HTTP rules of rule, and creates it
+// when the memo does not hold it.
+func (m *ruleSetMemo) entry(rule ResolvedRule) *ruleSetEntry {
+	key := ruleSetKey(rule)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -134,7 +151,7 @@ func (m *ruleSetMemo) entry(rules []ResolvedHTTPRule) *ruleSetEntry {
 		return e
 	}
 
-	weight := ruleSetEntryWeight(key, len(rules))
+	weight := ruleSetEntryWeight(key, len(rule.HTTPRules))
 	if m.weight+weight > m.limit {
 		clear(m.entries)
 
@@ -156,24 +173,23 @@ func ruleSetEntryWeight(key string, n int) int {
 	return len(key) + n*(n-1)/2 + 16*n
 }
 
-// overlapsFor returns the [ruleOverlaps] of the rules, which must
-// have the key of the entry.
-func (e *ruleSetEntry) overlapsFor(rules []ResolvedHTTPRule) ruleOverlaps {
+// overlapsFor returns the [ruleOverlaps] of the HTTP rules of rule,
+// which must have the key of the entry.
+func (e *ruleSetEntry) overlapsFor(rule ResolvedRule) ruleOverlaps {
 	e.overlapsOnce.Do(func() {
-		e.overlaps = newRuleOverlaps(rules)
+		e.overlaps = newRuleOverlaps(rule)
 	})
 
 	return e.overlaps
 }
 
-// setsFor returns the sets of [MismatchRuleSets] for the rules, which
-// must have the key of the entry. The caller must not change the
-// result.
-func (e *ruleSetEntry) setsFor(rules []ResolvedHTTPRule) [][]int {
-	overlaps := e.overlapsFor(rules)
+// setsFor returns the sets of [MismatchRuleSets] for rule, which must
+// have the key of the entry. The caller must not change the result.
+func (e *ruleSetEntry) setsFor(rule ResolvedRule) [][]int {
+	overlaps := e.overlapsFor(rule)
 
 	e.setsOnce.Do(func() {
-		walkMismatchRuleSets(rules, overlaps, func(set []int) bool {
+		walkMismatchRuleSets(rule.HTTPRules, overlaps, func(set []int) bool {
 			e.sets = append(e.sets, set)
 
 			return true
@@ -187,21 +203,50 @@ func (e *ruleSetEntry) setsFor(rules []ResolvedHTTPRule) [][]int {
 	return e.sets
 }
 
-// httpRulesKey returns a key that differs for two rule lists with
-// different results of [MismatchRuleSets] or [validateMismatchRules].
-// Two rule lists get the same key only when they hold the same rules in
-// the same order. The key holds the number of rules, and then the
-// fields of each rule as [writeHTTPRuleKey] writes them.
-func httpRulesKey(rules []ResolvedHTTPRule) string {
+// ruleSetKey returns a key that differs for two rules with different
+// results of [MismatchRuleSets] or [validateMismatchRules], without
+// regard to the domain that an error names. Two rules with the same key
+// hold the same HTTP rules in the same order, and [portReachesRoutes]
+// reports the same result for both. The key holds that result, then the
+// number of HTTP rules, and then the fields of each HTTP rule as
+// [writeHTTPRuleKey] writes them.
+func ruleSetKey(rule ResolvedRule) string {
 	var b strings.Builder
 
-	writeKeyCount(&b, len(rules))
+	if portReachesRoutes(rule) {
+		b.WriteString("port;")
+	} else {
+		b.WriteString("name;")
+	}
 
-	for _, hr := range rules {
+	writeKeyCount(&b, len(rule.HTTPRules))
+
+	for _, hr := range rule.HTTPRules {
 		writeHTTPRuleKey(&b, hr)
 	}
 
 	return b.String()
+}
+
+// portReachesRoutes reports whether an :authority value that ends with
+// a port can reach the Envoy routes of the HTTP rules of rule.
+//
+// Each HTTP connection manager that holds such routes sets
+// strip_any_host_port. Envoy then removes the port at the end of the
+// :authority value before it selects the virtual host. It removes only
+// a decimal number that fits in 32 bits, and only one port. The values
+// "a.example:4294967296" and "a.example:8443:80" therefore still end
+// with a port after that step.
+//
+// The virtual host of a domain name takes only a value that is the
+// name. The virtual host of a wildcard pattern takes only a value that
+// ends with the suffix of the pattern. A name and a suffix do not hold
+// a colon, so a value with a port does not reach the routes of these
+// virtual hosts. The virtual host of the domain "*" takes every value,
+// with or without a port. [Config.ResolveRulesForPort] gives that
+// domain to the HTTP rules of each rule with toCIDR or toCIDRSet.
+func portReachesRoutes(rule ResolvedRule) bool {
+	return rule.Domain == "*"
 }
 
 // walkMismatchRuleSets calls visit for each set of [MismatchRuleSets],
@@ -263,15 +308,15 @@ type ruleOverlaps struct {
 	apart []bool
 }
 
-// newRuleOverlaps creates a new [ruleOverlaps] for the rules. It
-// compares each two rules with a mismatch action, see
+// newRuleOverlaps creates a new [ruleOverlaps] for the HTTP rules of
+// rule. It compares each two rules with a mismatch action, see
 // [ruleMatchers.disjoint]. The comparisons share one
 // [intersectBudget] of [maxIntersectWork], and they run in the order
 // of the rules, so one rule list always gives the same result.
-func newRuleOverlaps(rules []ResolvedHTTPRule) ruleOverlaps {
-	matchers, candidates := newRuleMatchers(rules)
+func newRuleOverlaps(rule ResolvedRule) ruleOverlaps {
+	matchers, candidates := newRuleMatchers(rule)
 
-	position := make([]int, len(rules))
+	position := make([]int, len(rule.HTTPRules))
 	for i := range position {
 		position[i] = -1
 	}
@@ -308,20 +353,31 @@ func (o ruleOverlaps) disjoint(i, j int) bool {
 // prove that no request matches both of two rules, see
 // [ruleMatchers.disjoint].
 type ruleMatchers struct {
-	// The Path, the Method, and the Host pattern of the rule, see
-	// [compileFullMatch]. A nil pattern matches every text.
+	// The patterns of the rule, see [compileFullMatch]. The host
+	// pattern holds the host regex of the rule in the form that
+	// [newRuleMatchers] describes. A nil pattern matches every text.
 	path, method, host *fullMatch
 	// The HeaderMatches entries of the rule that compare a header value
 	// to deny a request, for the headers that no rule changes.
 	values []HeaderMatch
 }
 
-// newRuleMatchers returns the [ruleMatchers] of the rules that have a
-// mismatch action, at the index of each such rule. The first result
-// holds the zero value at the index of every other rule. The second
-// result holds the indexes of the rules that have a mismatch action.
-func newRuleMatchers(rules []ResolvedHTTPRule) ([]ruleMatchers, []int) {
-	changed := make(map[string]bool)
+// newRuleMatchers returns the [ruleMatchers] of the HTTP rules of rule
+// that have a mismatch action, at the index of each such rule. The
+// first result holds the zero value at the index of every other rule.
+// The second result holds the indexes of the rules that have a mismatch
+// action.
+//
+// The host pattern of each result is the host regex of the rule, see
+// [ResolvedHTTPRule.HostRegex]. It accepts the optional port of that
+// regex only when an :authority value with a port can reach the routes
+// of rule, see [portReachesRoutes].
+func newRuleMatchers(rule ResolvedRule) ([]ruleMatchers, []int) {
+	var (
+		rules   = rule.HTTPRules
+		port    = portReachesRoutes(rule)
+		changed = make(map[string]bool)
+	)
 
 	for _, r := range rules {
 		for _, hm := range r.HeaderMatches {
@@ -350,7 +406,7 @@ func newRuleMatchers(rules []ResolvedHTTPRule) ([]ruleMatchers, []int) {
 		m := ruleMatchers{
 			path:   compileFullMatch(r.Path),
 			method: compileFullMatch(r.Method),
-			host:   compileFullMatch(r.HostRegex()),
+			host:   compileFullMatch(r.hostRegex(port)),
 		}
 
 		for _, hm := range r.HeaderMatches {
@@ -741,8 +797,8 @@ func describeHTTPRule(r ResolvedHTTPRule) string {
 }
 
 // validateMismatchRules checks the mismatch actions of the HTTP rules
-// that reach one Envoy virtual host. The domain and the port name that
-// virtual host in each error.
+// of rule, which reach one Envoy virtual host. The domain of rule and
+// the port name that virtual host in each error.
 //
 // Cilium runs every HTTP rule that a request matches, in an order of
 // its own. Each rule sees the header changes of the rules before it.
@@ -764,8 +820,12 @@ func describeHTTPRule(r ResolvedHTTPRule) string {
 // route combinations of all sets of two or more rules, see
 // [maxMismatchSharedRoutes]. A set of one rule holds the routes that
 // the rule gets without the other rules, so it does not count.
-func validateMismatchRules(rules []ResolvedHTTPRule, domain string, port int) error {
-	overlaps := ruleSetCache.entry(rules).overlapsFor(rules)
+func validateMismatchRules(rule ResolvedRule, port int) error {
+	var (
+		rules    = rule.HTTPRules
+		domain   = rule.Domain
+		overlaps = ruleSetCache.entry(rule).overlapsFor(rule)
+	)
 
 	for n, i := range overlaps.candidates {
 		for _, j := range overlaps.candidates[n+1:] {
@@ -857,23 +917,24 @@ func validateMismatchRules(rules []ResolvedHTTPRule, domain string, port int) er
 // from the result of [Config.ResolveRulesForPort] for port 80, for
 // port 443, and for each port of ports.
 //
-// The result of [validateMismatchRules] depends only on the HTTP rules
-// and their order. It checks each rule list once, so the ports of a
-// range with the same rules do not repeat the work. An error names the
-// first domain and port that hold the rule list.
+// Whether [validateMismatchRules] returns an error depends only on the
+// [ruleSetKey] of the rule. The function checks the rules of each key
+// once, so the ports of a range with the same rules do not repeat the
+// work. An error names the first domain and port that hold the rule
+// list.
 func (c *Config) validateMismatchRuleSets(ctx context.Context, ports []int) error {
 	checked := make(map[string]bool)
 
 	for _, port := range slices.Compact(slices.Sorted(slices.Values(append([]int{80, 443}, ports...)))) {
 		for _, r := range c.ResolveRulesForPort(ctx, port) {
-			key := httpRulesKey(r.HTTPRules)
+			key := ruleSetKey(r)
 			if checked[key] {
 				continue
 			}
 
 			checked[key] = true
 
-			err := validateMismatchRules(r.HTTPRules, r.Domain, port)
+			err := validateMismatchRules(r, port)
 			if err != nil {
 				return err
 			}
