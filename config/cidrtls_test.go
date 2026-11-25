@@ -188,6 +188,28 @@ func TestResolveCIDRServerNameRegions(t *testing.T) {
 				ToPorts: append(sniPorts("443", "db.example.com"), tcpPort("443")),
 			}},
 		},
+		"entry without ports and without serverNames in the same rule": {
+			egress: []config.EgressRule{{
+				ToCIDR:  []string{"10.1.0.0/24"},
+				ToPorts: append(sniPorts("443", "db.example.com"), config.PortRule{}),
+			}},
+		},
+		"entry with a port range and without serverNames in the same rule": {
+			egress: []config.EgressRule{{
+				ToCIDR: []string{"10.1.0.0/24"},
+				ToPorts: append(sniPorts("443", "db.example.com"), config.PortRule{
+					Ports: []config.Port{{Port: "400", EndPort: 500, Protocol: config.ProtoTCP}},
+				}),
+			}},
+		},
+		"entry with port 0 and without serverNames in the same rule": {
+			egress: []config.EgressRule{{
+				ToCIDR: []string{"10.1.0.0/24"},
+				ToPorts: append(sniPorts("443", "db.example.com"), config.PortRule{
+					Ports: []config.Port{{Port: "0", Protocol: config.ProtoAny}},
+				}),
+			}},
+		},
 		"UDP entry for the port in the same rule": {
 			egress: []config.EgressRule{{
 				ToCIDR: []string{"10.1.0.0/24"},

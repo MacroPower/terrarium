@@ -1154,10 +1154,13 @@ Envoy does not apply the `serverNames` of a CIDR rule in these cases:
   do not allow a connection.
 - A rule [opens the port](#open-tcp-ports) as a single TCP port. The listener
   of the port then forwards every connection.
-- Another `toPorts` entry of the same rule lists the port for TCP without
-  `serverNames` and without HTTP rules. That entry allows every connection to
-  the port of the CIDRs, as in Cilium. The CIDR catch-all listener then
-  forwards that TCP.
+- Another `toPorts` entry of the same rule has no `serverNames` and no HTTP
+  rules. That entry has no `ports`, or it covers the port as `port`, inside a
+  port range, or as port `0`, for TCP, for ANY, or without a protocol. It allows
+  every connection to the port of the CIDRs, as in Cilium. The CIDR catch-all
+  listener then forwards that TCP. An entry that covers the port only for UDP
+  allows UDP to the port of the CIDRs. The `serverNames` then still apply to the
+  TCP of the port.
 - The NAT chain does not hold a per-port rule for the port. A `toPorts` entry
   with `serverNames` adds that rule only for each port that it lists as `port`
   without `endPort`. An entry with a port range, with port `0`, or without
@@ -1226,9 +1229,11 @@ Egress rules allow the traffic that any one of them allows, as in Cilium. So
 Terrarium does not apply the `serverNames` of the entry to the TCP that one of
 these rules allows on a port without a listener of its own:
 
-- Another `toPorts` entry of the same rule that opens every TCP port without
-  `serverNames`, with port `0` for TCP or ANY or without `ports`. The CIDR
-  catch-all listener forwards that TCP.
+- Another `toPorts` entry of the same rule that has no `serverNames` and opens
+  every TCP port. Such an entry has no `ports`, or it lists port `0` for TCP,
+  for ANY, or without a protocol. The CIDR catch-all listener forwards that
+  TCP. An entry that lists port `0` only for UDP allows UDP on every port. The
+  `serverNames` of the rule then still apply to its TCP.
 - A CIDR rule that allows TCP on the port to the address, or an FQDN rule that
   allows TCP on every port to the address. The CIDR catch-all listener forwards
   that TCP. In daemon mode, the VM forwards the TCP of a container without

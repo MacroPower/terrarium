@@ -786,6 +786,92 @@ func TestResolveRulesForPort(t *testing.T) {
 			port: 443,
 			want: []config.ResolvedRule{{Domain: "backend.example.com"}},
 		},
+		"toFQDNs with serverNames and ANY plain L4 on same port skips serverNames": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "backend.example.com"}},
+				ToPorts: []config.PortRule{
+					{
+						Ports:       []config.Port{{Port: "443", Protocol: "TCP"}},
+						ServerNames: []string{"db.example.com"},
+					},
+					{Ports: []config.Port{{Port: "443", Protocol: "ANY"}}},
+				},
+			})},
+			port: 443,
+			want: []config.ResolvedRule{{Domain: "backend.example.com"}},
+		},
+		"toFQDNs with serverNames and plain L4 without a protocol on same port skips serverNames": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "backend.example.com"}},
+				ToPorts: []config.PortRule{
+					{
+						Ports:       []config.Port{{Port: "443", Protocol: "TCP"}},
+						ServerNames: []string{"db.example.com"},
+					},
+					{Ports: []config.Port{{Port: "443"}}},
+				},
+			})},
+			port: 443,
+			want: []config.ResolvedRule{{Domain: "backend.example.com"}},
+		},
+		"toFQDNs with serverNames and plain L4 without ports skips serverNames": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "backend.example.com"}},
+				ToPorts: []config.PortRule{
+					{
+						Ports:       []config.Port{{Port: "443", Protocol: "TCP"}},
+						ServerNames: []string{"db.example.com"},
+					},
+					{},
+				},
+			})},
+			port: 443,
+			want: []config.ResolvedRule{{Domain: "backend.example.com"}},
+		},
+		"toFQDNs with serverNames and plain L4 port range on same port skips serverNames": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "backend.example.com"}},
+				ToPorts: []config.PortRule{
+					{
+						Ports:       []config.Port{{Port: "443", Protocol: "TCP"}},
+						ServerNames: []string{"db.example.com"},
+					},
+					{Ports: []config.Port{{Port: "400", EndPort: 500, Protocol: "TCP"}}},
+				},
+			})},
+			port: 443,
+			want: []config.ResolvedRule{{Domain: "backend.example.com"}},
+		},
+		"toFQDNs with serverNames and plain L4 port 0 skips serverNames": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "backend.example.com"}},
+				ToPorts: []config.PortRule{
+					{
+						Ports:       []config.Port{{Port: "443", Protocol: "TCP"}},
+						ServerNames: []string{"db.example.com"},
+					},
+					{Ports: []config.Port{{Port: "0"}}},
+				},
+			})},
+			port: 443,
+			want: []config.ResolvedRule{{Domain: "backend.example.com"}},
+		},
+		// The UDP entry allows only UDP, so the serverNames still
+		// apply to the TCP of the port.
+		"toFQDNs with serverNames and UDP plain L4 on same port keeps serverNames": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "backend.example.com"}},
+				ToPorts: []config.PortRule{
+					{
+						Ports:       []config.Port{{Port: "443", Protocol: "TCP"}},
+						ServerNames: []string{"db.example.com"},
+					},
+					{Ports: []config.Port{{Port: "443", Protocol: "UDP"}}},
+				},
+			})},
+			port: 443,
+			want: []config.ResolvedRule{{Domain: "db.example.com"}},
+		},
 		"toFQDNs with multiple serverNames on same port accumulates": {
 			cfg: &config.Config{Egress: egressRules(config.EgressRule{
 				ToFQDNs: []config.FQDNSelector{{MatchName: "backend.example.com"}},

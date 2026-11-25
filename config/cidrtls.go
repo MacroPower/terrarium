@@ -163,11 +163,12 @@ func (c *Config) ResolveCIDRServerNamePorts(ctx context.Context) []int {
 // TCP of port. The result is nil unless rule has toCIDR or toCIDRSet
 // and a toPorts entry with serverNames for the port.
 //
-// The result is also nil when another toPorts entry of rule lists the
-// port for TCP without HTTP rules and without serverNames. In Cilium
-// such an entry allows every connection to the port, so the
-// serverNames of the other entries do not deny a connection. See
-// [matchRuleForPort].
+// The result is also nil when another toPorts entry of rule has no
+// HTTP rules and no serverNames. That entry has no ports, or it covers
+// the port for TCP, for ANY, or without a protocol, as a single port,
+// inside a range, or as port 0. In Cilium such an entry allows every
+// connection to the port, so the serverNames of the other entries do
+// not deny a connection. See [matchRuleForPort].
 func cidrServerNames(ctx context.Context, rule EgressRule, port int) []string {
 	if len(rule.ToFQDNs) > 0 || (len(rule.ToCIDR) == 0 && len(rule.ToCIDRSet) == 0) {
 		return nil
