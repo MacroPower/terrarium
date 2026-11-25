@@ -149,10 +149,25 @@ func jailPathDenied(path, op, desc string) assertion {
 	return assertion{Type: "jail_path_denied", File: path, Op: op, Desc: desc}
 }
 
+// jailSignalDenied asserts that AppArmor refuses a signal that a jailed
+// process sends. The shell command cmd must send the signal with the
+// kill builtin of the shell. The testrunner replaces each
+// "mainpid:<unit>" token in cmd with the main PID of that systemd unit.
+//
+// The assertion passes only when the builtin reports a permission
+// error. So it fails when no process has the PID, and when
+// `terrarium jail` cannot run the shell.
 func jailSignalDenied(cmd, desc string) assertion {
 	return assertion{Type: "jail_signal_denied", Cmd: cmd, Desc: desc}
 }
 
+// jailNftDenied asserts that the kernel refuses the netlink requests of
+// `nft <args...>` from a jailed process, because the process does not
+// hold CAP_NET_ADMIN.
+//
+// The assertion passes only when nft reports that the kernel refused a
+// request. So it fails when nft cannot parse args, and when
+// `terrarium jail` cannot run nft.
 func jailNftDenied(args []string, desc string) assertion {
 	return assertion{Type: "jail_nft_denied", Args: args, Desc: desc}
 }
@@ -164,8 +179,19 @@ func jailUnixConnectDenied(path, desc string) assertion {
 	return assertion{Type: "jail_unix_connect_denied", File: path, Desc: desc}
 }
 
-func jailExecDenied(cmd, desc string) assertion {
-	return assertion{Type: "jail_exec_denied", Cmd: cmd, Desc: desc}
+// jailExecDenied asserts that the shell command cmd fails for a jailed
+// process with the error want. The testrunner replaces each
+// "mainpid:<unit>" token in cmd and in want with the main PID of that
+// systemd unit.
+//
+// The assertion passes only when cmd exits nonzero and its output holds
+// want. So it fails when the shell cannot find a command of cmd, and
+// when `terrarium jail` cannot run the shell. Choose a command that
+// prints want only when the terrarium.workload profile refuses its
+// operation. A command that also fails with want outside the jail does
+// not test the profile.
+func jailExecDenied(cmd, want, desc string) assertion {
+	return assertion{Type: "jail_exec_denied", Cmd: cmd, Expected: want, Desc: desc}
 }
 
 func jailExecAllowed(cmd, desc string) assertion {
@@ -234,11 +260,12 @@ const jailProbeRecord = "/var/lib/vm-jail-confinement.created"
 // first two lists that the VM does not hold, and appends the path to
 // [jailProbeRecord].
 //
-// The last list holds the file of each write assertion in a directory
-// of the first list. The script does not create these files. It
-// appends each of them that the VM does not hold to the record. A write
-// that the profile allows creates the file, and the record lets the
-// teardown remove the file before its directory.
+// The last list holds the file of each write assertion that the VM
+// does not hold before the case. The script does not create these
+// files. It appends each of them that the VM does not hold to the
+// record. A write that the profile allows creates the file. The record
+// lets the teardown remove the file, and it lists the file after the
+// directory of the first list that holds the file.
 const jailProbeCreateScript = `set -eu
 for dir in /etc/security /etc/nixos /var/lib/terrarium/ca; do
 	if [ ! -d "$dir" ]; then
@@ -252,7 +279,7 @@ for file in /etc/gshadow /etc/shadow- /etc/security/opasswd /var/lib/terrarium/c
 		echo "$file" >> ` + jailProbeRecord + `
 	fi
 done
-for file in /etc/nixos/configuration.nix; do
+for file in /etc/nixos/configuration.nix /nix/var/nix/profiles/terrarium-jail-probe; do
 	if [ ! -e "$file" ]; then
 		echo "$file" >> ` + jailProbeRecord + `
 	fi
@@ -2255,17 +2282,44 @@ egressDeny:
 				"jail-confinement: LLC socket denied"),
 			jailSocketDenied(24,
 				"jail-confinement: PPPoE socket denied"),
-			// Rebuild / kernel / systemd escape hatches.
-			jailExecDenied("nixos-rebuild switch",
-				"jail-confinement: nixos-rebuild denied"),
-			jailExecDenied("modprobe dummy",
-				"jail-confinement: modprobe denied"),
-			jailExecDenied("cat /dev/mem",
-				"jail-confinement: cat /dev/mem denied"),
+			// Rebuild / kernel / systemd escape hatches. Each probe
+			// fails with its error only when the profile refuses it.
+			//
+			// A rebuild registers the new system as a link in
+			// /nix/var/nix/profiles, and the profile denies each write
+			// there. `nixos-rebuild switch` also fails when the VM does
+			// not hold the source of its configuration, so its failure
+			// does not show that denial.
+			jailPathDenied("/nix/var/nix/profiles/terrarium-jail-probe", "write",
+				"jail-confinement: write under /nix/var/nix/profiles denied"),
+			// The profile does not grant CAP_SYS_MODULE, so the kernel
+			// refuses the removal of a module before it looks for the
+			// module. With the capability, the removal of a module that
+			// does not exist fails with "No such file or directory".
+			// The -f flag makes rmmod ask the kernel for the removal of
+			// a module that it does not find among the loaded modules.
+			//
+			// Kernel lockdown refuses the load of an unsigned module
+			// with the same error as the missing capability, so
+			// `modprobe dummy` does not test the profile.
+			jailExecDenied("rmmod -f terrarium_no_such_module",
+				"could not remove module terrarium_no_such_module: Operation not permitted",
+				"jail-confinement: module removal denied (no sys_module)"),
+			// AppArmor refuses the open of /dev/mem with a permission
+			// error before the driver of the device runs. Without the
+			// profile, kernel lockdown refuses the open in the driver
+			// with "Operation not permitted".
+			jailPathDenied("/dev/mem", "read",
+				"jail-confinement: read /dev/mem denied"),
+			// A root process reaches the system manager through
+			// /run/systemd/private, and the profile denies the connect.
+			// Both commands report the refused connect with this error.
 			jailExecDenied("systemctl stop terrarium",
+				"Failed to connect to system scope bus via local transport: Operation not permitted",
 				"jail-confinement: systemctl stop terrarium denied"),
-			jailExecDenied("systemd-run --user true",
-				"jail-confinement: systemd-run --user denied"),
+			jailExecDenied("systemd-run true",
+				"Failed to connect to system scope bus via local transport: Operation not permitted",
+				"jail-confinement: systemd-run denied"),
 			// The control sockets of systemd and D-Bus. Through each of
 			// them, a root process can stop terrarium.service or start
 			// a unit that runs outside the profile. AppArmor checks the
@@ -2281,30 +2335,25 @@ egressDeny:
 			// caps. Each sysctl write is the escalation the cap
 			// complement defends against (lowering ptrace_scope,
 			// dmesg_restrict, or perf_event_paranoid to widen access
-			// for unconfined neighbors).
-			jailExecDenied("echo 1 > /proc/sys/kernel/perf_event_paranoid",
+			// for unconfined neighbors). Each assertion opens the file
+			// for a write and does not write to it. So a profile that
+			// allows the open does not change the sysctl.
+			jailPathDenied("/proc/sys/kernel/perf_event_paranoid", "write",
 				"jail-confinement: write perf_event_paranoid denied"),
-			jailExecDenied("echo 1 > /proc/sys/kernel/dmesg_restrict",
+			jailPathDenied("/proc/sys/kernel/dmesg_restrict", "write",
 				"jail-confinement: write dmesg_restrict denied"),
-			jailExecDenied("echo 0 > /proc/sys/kernel/yama/ptrace_scope",
+			jailPathDenied("/proc/sys/kernel/yama/ptrace_scope", "write",
 				"jail-confinement: write yama/ptrace_scope denied"),
-			// Cross-profile ptrace must still be denied. The peer
-			// rule in the profile (not the cap grant) is the
-			// boundary; strace against the daemon's PID must die at
-			// attach. The jailExecDenied helper passes when the script
-			// exits nonzero, so the script exits 0 only on regression
-			// (strace stayed alive attached to the daemon).
+			// The profile must still deny cross-profile ptrace. The
+			// peer rule in the profile (not the cap grant) is the
+			// boundary. So the attach of strace to the daemon's PID
+			// must fail with a permission error. Without CAP_SYS_PTRACE,
+			// the attach fails with "Operation not permitted" instead.
+			// When the profile allows the attach, strace traces the
+			// daemon until timeout stops it.
 			jailExecDenied(
-				`strace -p mainpid:terrarium -e trace=read -o /dev/null >/dev/null 2>&1 &
-sp=$!
-sleep 1
-if [ -d "/proc/$sp" ] && ! grep -q '^State:[[:space:]]*Z' "/proc/$sp/status" 2>/dev/null; then
-  kill -9 "$sp" 2>/dev/null
-  wait 2>/dev/null
-  exit 0
-fi
-wait 2>/dev/null
-exit 1`,
+				"timeout 5 strace -p mainpid:terrarium -e trace=read -o /dev/null",
+				"attach: ptrace(PTRACE_SEIZE, mainpid:terrarium): Permission denied",
 				"jail-confinement: cross-profile ptrace of terrarium daemon denied"),
 			// Positive regression guards. If a future edit over-reaches
 			// (e.g., re-adds `deny /proc/[0-9]*/fd/** r` or a netlink

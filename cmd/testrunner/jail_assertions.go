@@ -19,9 +19,22 @@ const (
 	opWrite = "write"
 )
 
-// mainpidSentinel matches "mainpid:<unit>" tokens. Unit names follow
-// systemd's charset (alphanumerics, plus @._-).
-var mainpidSentinel = regexp.MustCompile(`mainpid:([A-Za-z0-9@._-]+)`)
+var (
+	// Matches "mainpid:<unit>" tokens. Unit names follow systemd's
+	// charset (alphanumerics, plus @._-).
+	mainpidSentinel = regexp.MustCompile(`mainpid:([A-Za-z0-9@._-]+)`)
+
+	// Matches the error that the kill builtin of bash prints when
+	// kill(2) fails with EACCES. The builtin names the target of the
+	// signal in parentheses, and the target is negative for a process
+	// group.
+	killDeniedPattern = regexp.MustCompile(`kill: \(-?\d+\) - Permission denied`)
+
+	// Matches the errors that nft prints when the kernel answers one of
+	// its netlink requests with EPERM.
+	nftDeniedPattern = regexp.MustCompile(
+		`(?:cache initialization failed|Could not process rule): Operation not permitted`)
+)
 
 // resolvePIDSentinel replaces every "mainpid:<unit>" token in s with
 // the numeric PID reported by `systemctl show --value -p MainPID
@@ -120,22 +133,75 @@ fi`
 	}
 }
 
-// expectJailNonzero runs `terrarium jail -- <argv...>` and passes when
-// the child exits nonzero. The failDetail callback formats the failure
-// message when the child unexpectedly exits zero.
-func expectJailNonzero(ctx context.Context, a assertion, argv []string, failDetail func(out string) string) result {
+// jailErrorPrefix opens each error that `terrarium jail` reports.
+const jailErrorPrefix = "terrarium jail: "
+
+// exitNotFound is the exit status of a shell that cannot find the
+// command of its script. The timeout command of coreutils also exits
+// with this status when it cannot find its command.
+const exitNotFound = 127
+
+// jailFailed reports whether out holds an error of `terrarium jail`
+// itself. `terrarium jail` prints each of its errors on a line that
+// starts with [jailErrorPrefix]. It prints such a line only when it
+// cannot run its command, because it replaces itself with the command
+// otherwise.
+func jailFailed(out string) bool {
+	for line := range strings.SplitSeq(out, "\n") {
+		if strings.HasPrefix(line, jailErrorPrefix) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// expectJailRefusal runs `terrarium jail -- <argv...>`. It passes when
+// the command exits nonzero and refused finds the error of the refused
+// operation in the output. The refused function returns that error, or
+// an empty string when the output does not hold it. The want string
+// describes the error in the detail of a failed result.
+//
+// A nonzero exit alone does not pass, because a command also exits
+// nonzero for a reason other than the refusal. The result is also a
+// failure in these cases, whatever refused finds:
+//
+//   - `terrarium jail` reports an error of its own, as [jailFailed]
+//     describes. The command did not run then.
+//   - The exit status is [exitNotFound].
+func expectJailRefusal(
+	ctx context.Context,
+	a assertion,
+	argv []string,
+	want string,
+	refused func(out string) string,
+) result {
 	code, out, err := runJailed(ctx, argv...)
 	if err != nil {
 		return result{Status: statusFail, Desc: a.Desc, Detail: fmt.Sprintf("running jail: %v", err)}
 	}
 
-	if code != 0 {
-		return result{Status: statusPass, Desc: a.Desc, Detail: fmt.Sprintf("exit %d", code)}
+	out = strings.TrimSpace(out)
+
+	var detail string
+
+	switch {
+	case jailFailed(out):
+		detail = "terrarium jail did not run the command: " + out
+	case code == exitNotFound:
+		detail = fmt.Sprintf("exit %d, so the command was not found: %s", code, out)
+	default:
+		denied := refused(out)
+		if code != 0 && denied != "" {
+			return result{Status: statusPass, Desc: a.Desc, Detail: denied}
+		}
+
+		detail = fmt.Sprintf("expected nonzero exit and %s, got exit %d: %s", want, code, out)
 	}
 
 	maybeDebugDump(ctx)
 
-	return result{Status: statusFail, Desc: a.Desc, Detail: failDetail(strings.TrimSpace(out))}
+	return result{Status: statusFail, Desc: a.Desc, Detail: detail}
 }
 
 // pathOpenDenied returns the error that the shell printed in out when
@@ -252,38 +318,110 @@ func assertJailPathDenied(ctx context.Context, a assertion) result {
 	}
 }
 
-// assertJailSignalDenied resolves any mainpid:<unit> tokens in
-// [assertion.Cmd] and runs the resulting command under `terrarium
-// jail`. Success is a nonzero exit.
+// killDenied returns the error that the kill builtin of bash printed in
+// out when kill(2) failed with EACCES. It returns an empty string when
+// out does not hold that error.
+func killDenied(out string) string {
+	return killDeniedPattern.FindString(out)
+}
+
+// assertJailSignalDenied resolves each mainpid:<unit> token in
+// [assertion.Cmd] and runs the resulting command with `sh -c` under
+// `terrarium jail`. It passes when the command exits nonzero and the
+// kill builtin of bash reports that kill(2) failed with a permission
+// error. So the command must send the signal with that builtin, and
+// the sh of the host must be bash.
+//
+// A nonzero exit alone does not pass. The builtin also exits nonzero
+// when no process has the PID, and it then reports "No such process".
+// The assertion also fails in the cases that [expectJailRefusal] lists.
+//
+// AppArmor refuses a signal with EACCES, which the builtin reports as
+// "Permission denied". The kernel answers EPERM, "Operation not
+// permitted", when the credentials of the sender do not allow the
+// signal. So the permission error shows that the profile of the jail
+// refused the signal.
 func assertJailSignalDenied(ctx context.Context, a assertion) result {
 	cmd, err := resolvePIDSentinel(ctx, a.Cmd)
 	if err != nil {
 		return result{Status: statusFail, Desc: a.Desc, Detail: err.Error()}
 	}
 
-	return expectJailNonzero(ctx, a, []string{"sh", "-c", cmd}, func(out string) string {
-		return fmt.Sprintf("expected nonzero exit, got 0: %s", out)
-	})
+	return expectJailRefusal(ctx, a, []string{"sh", "-c", cmd}, "a permission error from kill", killDenied)
 }
 
-// assertJailNftDenied runs `terrarium jail -- nft <args...>` and
-// requires a nonzero exit.
+// nftDenied returns the error that nft printed in out when the kernel
+// answered one of its netlink requests with EPERM. It returns an empty
+// string when out does not hold that error. For a request that reads
+// the ruleset, nft reports that the initialization of its cache failed.
+// For a request that changes the ruleset, nft reports that it could not
+// process the rule.
+//
+// The line "Error: Operation not permitted (perhaps you must be root?)"
+// is not such an error. Nft prints it after each command that fails
+// when the last error number of the process is EPERM. A process without
+// CAP_NET_ADMIN also gets that line after a command that nft cannot
+// parse.
+func nftDenied(out string) string {
+	return nftDeniedPattern.FindString(out)
+}
+
+// assertJailNftDenied runs `terrarium jail -- nft <Args...>`. It passes
+// when nft exits nonzero and reports that the kernel answered one of
+// its netlink requests with EPERM, as [nftDenied] describes. The kernel
+// answers each request to nftables with that error when the sender does
+// not hold CAP_NET_ADMIN. The terrarium.workload profile does not grant
+// that capability.
+//
+// A nonzero exit alone does not pass. The nft command also exits
+// nonzero when it cannot parse its arguments, and when they name a
+// table that does not exist. The assertion also fails in the cases that
+// [expectJailRefusal] lists.
+//
+// The error does not prove that the profile refused the capability when
+// the testrunner does not run as root. The kernel then answers the
+// requests of nft with the same error without the profile.
 func assertJailNftDenied(ctx context.Context, a assertion) result {
-	return expectJailNonzero(ctx, a, append([]string{"nft"}, a.Args...), func(out string) string {
-		return fmt.Sprintf("nft succeeded inside jail (SECURITY VIOLATION): %s", out)
-	})
+	argv := append([]string{"nft"}, a.Args...)
+
+	return expectJailRefusal(ctx, a, argv, "a refused netlink request from nft", nftDenied)
 }
 
-// assertJailExecDenied runs `terrarium jail -- sh -c "<Cmd>"` and
-// requires a nonzero exit. Cmd may contain mainpid:<unit> sentinels.
+// assertJailExecDenied resolves each mainpid:<unit> token in
+// [assertion.Cmd] and in [assertion.Expected], and runs the resulting
+// command with `sh -c` under `terrarium jail`. It passes when the
+// command exits nonzero and its output holds the resulting text of
+// Expected.
+//
+// Expected names the error that the command prints when the jail
+// refuses the operation, so the assertion fails when Expected is empty.
+// A nonzero exit alone does not pass, because the command also exits
+// nonzero for a reason other than the refusal. The assertion also fails
+// in the cases that [expectJailRefusal] lists.
 func assertJailExecDenied(ctx context.Context, a assertion) result {
+	if a.Expected == "" {
+		return result{
+			Status: statusFail, Desc: a.Desc,
+			Detail: "expected must hold the error of the refused operation",
+		}
+	}
+
 	cmd, err := resolvePIDSentinel(ctx, a.Cmd)
 	if err != nil {
 		return result{Status: statusFail, Desc: a.Desc, Detail: err.Error()}
 	}
 
-	return expectJailNonzero(ctx, a, []string{"sh", "-c", cmd}, func(out string) string {
-		return fmt.Sprintf("expected nonzero exit, got 0: %s", out)
+	want, err := resolvePIDSentinel(ctx, a.Expected)
+	if err != nil {
+		return result{Status: statusFail, Desc: a.Desc, Detail: err.Error()}
+	}
+
+	return expectJailRefusal(ctx, a, []string{"sh", "-c", cmd}, fmt.Sprintf("%q", want), func(out string) string {
+		if strings.Contains(out, want) {
+			return want
+		}
+
+		return ""
 	})
 }
 
