@@ -1413,6 +1413,12 @@ func TestOpensTCPPort(t *testing.T) {
 			}},
 			want: true,
 		},
+		"port 0 with an empty protocol": {
+			egress: []config.EgressRule{{
+				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0"}}}},
+			}},
+			want: true,
+		},
 		"port 0 UDP": {
 			egress: []config.EgressRule{{
 				ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "UDP"}}}},

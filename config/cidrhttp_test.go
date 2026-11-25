@@ -297,6 +297,24 @@ func TestResolveCIDRHTTPRegions(t *testing.T) {
 				{ToCIDR: []string{"10.1.0.0/24"}, ToPorts: httpPorts("80", get)},
 			},
 		},
+		"matchPattern star on port 80 for ANY": {
+			egress: []config.EgressRule{
+				{
+					ToFQDNs: []config.FQDNSelector{{MatchPattern: "*"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "80", Protocol: config.ProtoAny}}}},
+				},
+				{ToCIDR: []string{"10.1.0.0/24"}, ToPorts: httpPorts("80", get)},
+			},
+		},
+		"matchPattern star on port 80 without a protocol": {
+			egress: []config.EgressRule{
+				{
+					ToFQDNs: []config.FQDNSelector{{MatchPattern: "*"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "80"}}}},
+				},
+				{ToCIDR: []string{"10.1.0.0/24"}, ToPorts: httpPorts("80", get)},
+			},
+		},
 		"rule with toPorts and no L3 selector opens port 80 for UDP": {
 			egress: []config.EgressRule{
 				{ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "80", Protocol: config.ProtoUDP}}}}},
@@ -447,6 +465,35 @@ func TestCheckCIDRL7Ports(t *testing.T) {
 				},
 				{ToCIDR: []string{"10.1.0.0/24"}, ToPorts: httpPorts("8443", get)},
 			},
+		},
+		"TLS port with matchPattern star for ANY": {
+			egress: []config.EgressRule{
+				{
+					ToFQDNs: []config.FQDNSelector{{MatchPattern: "*"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "8443", Protocol: config.ProtoAny}}}},
+				},
+				{ToCIDR: []string{"10.1.0.0/24"}, ToPorts: httpPorts("8443", get)},
+			},
+		},
+		"TLS port with matchPattern star without a protocol": {
+			egress: []config.EgressRule{
+				{
+					ToFQDNs: []config.FQDNSelector{{MatchPattern: "*"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "8443"}}}},
+				},
+				{ToCIDR: []string{"10.1.0.0/24"}, ToPorts: httpPorts("8443", get)},
+			},
+		},
+		"TLS port with matchPattern star for UDP": {
+			egress: []config.EgressRule{
+				{
+					ToFQDNs: []config.FQDNSelector{{MatchPattern: "*"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "8443", Protocol: config.ProtoUDP}}}},
+				},
+				{ToCIDR: []string{"10.1.0.0/24"}, ToPorts: httpPorts("8443", get)},
+			},
+			err:  config.ErrCIDRL7RequiresHTTPPort,
+			want: "rule 1 port 8443",
 		},
 		"entry without HTTP rules for the TLS port in the same rule": {
 			egress: []config.EgressRule{{

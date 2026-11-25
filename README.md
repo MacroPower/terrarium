@@ -1013,9 +1013,12 @@ their domains works only when another rule allows it, such as a rule with
 
 A rule with `toPorts` and no L3 selector opens each TCP port that it lists as
 `port`, without `endPort`. Port 80 is also open when such a rule lists it inside
-a range from `port` to `endPort`, inclusive. The rule must list the port with
-protocol TCP or ANY. Port 80 is open as well when such a rule opens every TCP
-port, with port `0` for TCP or ANY or with a `toPorts` entry without `ports`.
+a range from `port` to `endPort`, inclusive. The rule opens a port only when it
+lists the port for TCP, for ANY, or without a protocol. Port 80 is open as well
+when such a rule opens every TCP port. Such a rule opens every TCP port when it
+has a `toPorts` entry without `ports`, or when it lists port `0` for TCP, for
+ANY, or without a protocol.
+
 Envoy does not apply a policy to the TCP of an open port. This table lists how
 Envoy and the per-port rule of the NAT chain handle that TCP:
 
@@ -1092,10 +1095,11 @@ local service.
 
 Envoy does not apply the HTTP rules of a CIDR rule in these cases:
 
-- Another rule allows every HTTP request on port 80. Such a rule is a rule that
-  [opens port 80](#open-tcp-ports), such as a rule that opens every TCP port,
-  or a `toFQDNs` rule with `matchPattern: "*"` that lists port 80 for TCP
-  without HTTP rules. A rule that lists port 80 only for UDP does not allow a
+- Another rule allows every HTTP request on port 80. Rules that
+  [open port 80](#open-tcp-ports), such as a rule that opens every TCP port,
+  allow every request. So does each `toFQDNs` rule with `matchPattern: "*"`
+  that lists port 80 for TCP, for ANY, or without a protocol, and has no HTTP
+  rules on the port. A rule that lists port 80 only for UDP does not allow a
   request.
 - Another `toPorts` entry of the same rule lists port 80 for TCP, for ANY, or
   without a protocol, and has no HTTP rules and no `serverNames`. That entry

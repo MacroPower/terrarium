@@ -343,12 +343,11 @@ Cilium allows them on every TCP port. Terrarium reads plain HTTP only on port 80
 and handles every other port of such a rule with a TLS listener. That listener
 terminates TLS only for a server name of a toFQDNs rule, so it cannot apply the
 HTTP rules of a CIDR rule. Two kinds of rules allow every connection to a port
-in both modes:
+in both modes. Each lists the port for TCP, for ANY, or without a protocol:
 
-- A rule with toPorts and no L3 selector that lists the port as `port`, with
-  protocol TCP or ANY and without `endPort`.
-- A toFQDNs rule with `matchPattern: "*"` that lists the port with protocol TCP
-  or ANY and has no HTTP rules on the port.
+- A rule with toPorts and no L3 selector that lists the port as `port`, without
+  `endPort`.
+- A toFQDNs rule with `matchPattern: "*"` that has no HTTP rules on the port.
 
 Such a rule overrides the HTTP rules of the CIDR rule on its ports. Terrarium
 then accepts the policy and does not apply those HTTP rules. An entry that lists
