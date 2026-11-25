@@ -14,13 +14,20 @@ import (
 	"go.jacobcolvin.com/terrarium/jail"
 )
 
-// The paths on which [jail.ProtectSockets] mounts.
+// The directories that [jail.ProtectSockets] makes read-only.
 const (
-	syslogPath  = "/dev/log"
+	devDir      = "/dev"
 	journalDir  = "/run/systemd/journal"
 	uuiddDir    = "/run/uuidd"
 	varUuiddDir = "/var/run/uuidd"
 )
+
+// syslogPath is the path that syslog(3) sends to.
+const syslogPath = devDir + "/log"
+
+// ptsDir is the mount point of the devpts instance of the root
+// directory, which is a mount under [devDir].
+const ptsDir = devDir + "/pts"
 
 // The socket paths of the directories that the workload sends to.
 const (
@@ -103,8 +110,8 @@ func protectSocketsInTestRoot(t *testing.T, root string) {
 				replace:  append([]string{syslogPath}, sockets...),
 				datagram: []string{journalSocket, syslogPath},
 				stream:   []string{journalStdout, uuiddRequest},
-				create:   []string{journalDir + "/taken", uuiddDir + "/taken", journalSocket},
-				points:   []string{journalDir, uuiddDir, syslogPath},
+				create:   []string{journalDir + "/taken", uuiddDir + "/taken", journalSocket, devDir + "/taken"},
+				points:   []string{journalDir, uuiddDir, devDir, syslogPath, ptsDir},
 			})
 		})
 
@@ -126,16 +133,15 @@ func protectSocketsInTestRoot(t *testing.T, root string) {
 				"the workload must not remove %s in a copy of its mount namespace", path)
 		}
 
-		// The file of the link is on /dev, which the workload writes.
-		// So the mount point keeps the link, and the read-only flag
-		// keeps its owner.
+		// The file of the link is in /dev, whose mount is read-only
+		// for the workload.
 		link := got.replaced[syslogPath]
 
-		require.ErrorIs(t, link.unlink, unix.EBUSY, "the workload must not remove the link")
-		require.ErrorIs(t, link.renameAway, unix.EBUSY, "the workload must not give the link another name")
-		require.ErrorIs(t, link.renameOver, unix.EBUSY, "the workload must not put another file on the link")
+		require.ErrorIs(t, link.unlink, unix.EROFS, "the workload must not remove the link")
+		require.ErrorIs(t, link.renameAway, unix.EROFS, "the workload must not give the link another name")
+		require.ErrorIs(t, link.renameOver, unix.EROFS, "the workload must not put another file on the link")
 		require.ErrorIs(t, link.chown, unix.EROFS, "the workload must not change the owner of the link")
-		require.ErrorIs(t, got.unlinkInCopy[syslogPath], unix.EBUSY,
+		require.ErrorIs(t, got.unlinkInCopy[syslogPath], unix.EROFS,
 			"the workload must not remove the link in a copy of its mount namespace")
 		assert.Equal(t, journalDevLog, got.link, "the workload must still find the link")
 
@@ -146,6 +152,8 @@ func protectSocketsInTestRoot(t *testing.T, root string) {
 			"the workload must not create a socket path in the directory of uuidd")
 		require.ErrorIs(t, got.created[journalSocket], unix.EADDRINUSE,
 			"the workload must not bind on the socket path of the journal")
+		require.ErrorIs(t, got.created[devDir+"/taken"], unix.EROFS,
+			"the workload must not create a socket path in /dev")
 
 		for path, err := range got.sent {
 			require.NoError(t, err, "the workload must still reach the socket on %s", path)
@@ -159,10 +167,17 @@ func protectSocketsInTestRoot(t *testing.T, root string) {
 		// The paths under /var/run lead through a link to the same
 		// directories. A bind through that link puts a second mount
 		// on a directory.
-		for _, point := range []string{journalDir, uuiddDir, syslogPath} {
+		for _, point := range []string{journalDir, uuiddDir, devDir} {
 			assert.Len(t, got.mounts[point], 1, "the workload must find one mount on %s", point)
 			assert.True(t, got.readOnly[point], "the mount on %s must be read-only", point)
 		}
+
+		assert.Empty(t, got.mounts[syslogPath], "the syslog path must not get a mount of its own")
+
+		// The devpts instance of the workload is a mount under /dev,
+		// and the workload changes the owner of its terminals there.
+		require.NotEmpty(t, got.mounts[ptsDir])
+		assert.False(t, got.readOnly[ptsDir], "a mount under /dev must keep its flags")
 
 		// The caller shares its mounts with a peer group, and the mounts
 		// of the workload must not propagate to them.
@@ -212,6 +227,34 @@ func protectSocketsInTestRoot(t *testing.T, root string) {
 		assert.Equal(t, caller, allMounts(t))
 	})
 
+	t.Run("moves a working directory in /dev to the read-only mount", func(t *testing.T) {
+		require.NoError(t, unix.Chdir(devDir))
+
+		var (
+			created  error
+			readOnly bool
+			err      error
+		)
+
+		onNewThread(func() {
+			err = isolateAndProtectSockets()
+			if err != nil {
+				return
+			}
+
+			created = bindOn("taken")
+			readOnly, err = isReadOnlyMount(".")
+		})
+
+		require.NoError(t, unix.Chdir("/"))
+		require.NoError(t, err)
+
+		require.ErrorIs(t, created, unix.EROFS,
+			"the workload must not create a socket path through a path from its working directory")
+		assert.True(t, readOnly, "the working directory of the workload must be on the read-only mount")
+		assert.Equal(t, caller, allMounts(t))
+	})
+
 	t.Run("makes each mount under a directory read-only", func(t *testing.T) {
 		// A container runtime binds one socket of the host on its
 		// path in the container.
@@ -249,7 +292,7 @@ func protectSocketsInTestRoot(t *testing.T, root string) {
 		assert.Equal(t, caller, allMounts(t))
 	})
 
-	t.Run("binds a syslog socket on itself", func(t *testing.T) {
+	t.Run("keeps the socket of a syslog daemon", func(t *testing.T) {
 		// On a host without systemd, the syslog daemon binds its
 		// socket on the path.
 		require.NoError(t, os.Remove(syslogPath))
@@ -262,7 +305,7 @@ func protectSocketsInTestRoot(t *testing.T, root string) {
 			got = observeSockets(socketPlan{
 				replace:  []string{syslogPath},
 				datagram: []string{syslogPath},
-				points:   []string{syslogPath},
+				points:   []string{syslogPath, devDir},
 			})
 		})
 
@@ -270,17 +313,177 @@ func protectSocketsInTestRoot(t *testing.T, root string) {
 
 		attempt := got.replaced[syslogPath]
 
-		require.ErrorIs(t, attempt.unlink, unix.EBUSY)
-		require.ErrorIs(t, attempt.renameAway, unix.EBUSY)
-		require.ErrorIs(t, attempt.renameOver, unix.EBUSY)
+		require.ErrorIs(t, attempt.unlink, unix.EROFS)
+		require.ErrorIs(t, attempt.renameAway, unix.EROFS)
+		require.ErrorIs(t, attempt.renameOver, unix.EROFS)
 		require.ErrorIs(t, attempt.chmod, unix.EROFS)
 		require.ErrorIs(t, attempt.chown, unix.EROFS)
+		require.ErrorIs(t, got.unlinkInCopy[syslogPath], unix.EROFS)
 
-		assert.Len(t, got.mounts[syslogPath], 1)
-		assert.True(t, got.readOnly[syslogPath], "the mount on the syslog socket must be read-only")
+		assert.Empty(t, got.mounts[syslogPath])
+		assert.Len(t, got.mounts[devDir], 1)
+		assert.True(t, got.readOnly[devDir], "the mount on /dev must be read-only")
 
 		require.NoError(t, got.sent[syslogPath])
 		assert.Equal(t, "to "+syslogPath, receive(t, syslog))
+	})
+
+	t.Run("keeps the syslog path that the daemon binds again", func(t *testing.T) {
+		// A syslog daemon removes its socket path and binds it again
+		// at each start. The workload runs across that start.
+		var (
+			daemon  = -1
+			created error
+			attempt replaced
+			sent    error
+			err     error
+		)
+
+		onNewThread(func() {
+			err = isolateAndProtectSockets()
+			if err != nil {
+				return
+			}
+
+			err = inCallerNamespace(func() error { return unix.Unlink(syslogPath) })
+			if err != nil {
+				return
+			}
+
+			created = bindOn(syslogPath)
+
+			err = inCallerNamespace(func() error {
+				var err error
+
+				daemon, err = bindSocket(syslogPath, unix.SOCK_DGRAM)
+
+				return err
+			})
+			if err != nil {
+				return
+			}
+
+			attempt, err = replaceSocket(syslogPath)
+			if err != nil {
+				return
+			}
+
+			sent = sendTo(syslogPath)
+		})
+
+		t.Cleanup(func() {
+			unix.Close(daemon) //nolint:errcheck // the result of the test does not depend on the close.
+		})
+
+		require.NoError(t, err)
+
+		require.ErrorIs(t, created, unix.EROFS,
+			"the workload must not bind on the path that the daemon removed")
+		require.ErrorIs(t, attempt.unlink, unix.EROFS,
+			"the workload must not remove the socket that the daemon bound again")
+		require.ErrorIs(t, attempt.renameAway, unix.EROFS)
+		require.ErrorIs(t, attempt.renameOver, unix.EROFS)
+		require.ErrorIs(t, attempt.chmod, unix.EROFS)
+		require.ErrorIs(t, attempt.chown, unix.EROFS)
+
+		require.NoError(t, sent, "the workload must find the socket that the daemon bound again")
+		assert.Equal(t, "to "+syslogPath, receive(t, daemon))
+	})
+
+	t.Run("makes a mount on /dev read-only in place", func(t *testing.T) {
+		// On most hosts, /dev is the root of a mount, such as the
+		// devtmpfs mount of a host. The mount shares its mounts with
+		// a peer group of its own. A bind joins the peer group of its
+		// source, so the mount first leaves that group. The unmount
+		// of the mount then leaves the mounts of the root directory.
+		require.NoError(t, unix.Mount(devDir, devDir, "", unix.MS_BIND|unix.MS_REC, ""))
+		require.NoError(t, unix.Mount("", devDir, "", unix.MS_REC|unix.MS_PRIVATE, ""))
+		require.NoError(t, unix.Mount("", devDir, "", unix.MS_REC|unix.MS_SHARED, ""))
+		require.NoError(t, unix.Chdir(devDir))
+
+		// The daemon of the subtest before closed its socket.
+		require.NoError(t, os.Remove(syslogPath))
+
+		syslog := listenOn(t, syslogPath, unix.SOCK_DGRAM)
+		mounted := allMounts(t)
+
+		var (
+			got      socketView
+			relative error
+		)
+
+		onNewThread(func() {
+			got = observeSockets(socketPlan{
+				replace:  []string{syslogPath},
+				datagram: []string{syslogPath},
+				create:   []string{devDir + "/taken"},
+				points:   []string{devDir, ptsDir},
+			})
+
+			relative = bindOn("taken")
+		})
+
+		// The caller keeps a mount that is not read-only.
+		assert.Equal(t, mounted, allMounts(t))
+
+		require.NoError(t, unix.Chdir("/"))
+		require.NoError(t, unix.Unmount(devDir, unix.MNT_DETACH))
+		require.NoError(t, got.err)
+
+		require.ErrorIs(t, got.replaced[syslogPath].unlink, unix.EROFS)
+		require.ErrorIs(t, got.replaced[syslogPath].renameAway, unix.EROFS)
+		require.ErrorIs(t, got.replaced[syslogPath].renameOver, unix.EROFS)
+		require.ErrorIs(t, got.replaced[syslogPath].chmod, unix.EROFS)
+		require.ErrorIs(t, got.replaced[syslogPath].chown, unix.EROFS)
+		require.ErrorIs(t, got.created[devDir+"/taken"], unix.EROFS)
+		require.ErrorIs(t, relative, unix.EROFS,
+			"the workload must not create a socket path through a path from its working directory")
+		require.NoError(t, got.sent[syslogPath])
+		assert.Equal(t, "to "+syslogPath, receive(t, syslog))
+
+		assert.Len(t, got.mounts[devDir], 1, "the workload must not get a second mount on /dev")
+		assert.True(t, got.readOnly[devDir], "the mount on /dev must be read-only")
+		require.NotEmpty(t, got.mounts[ptsDir])
+		assert.False(t, got.readOnly[ptsDir], "a mount under /dev must keep its flags")
+		assert.Equal(t, caller, allMounts(t))
+	})
+
+	t.Run("keeps the device nodes that the workload writes", func(t *testing.T) {
+		var (
+			written error
+			unlink  error
+			err     error
+		)
+
+		onNewThread(func() {
+			err = isolateAndProtect(nil)
+			if err != nil {
+				return
+			}
+
+			err = jail.ProtectSockets()
+			if err != nil {
+				return
+			}
+
+			// A shell opens the target of a redirect with these
+			// flags.
+			var null int
+
+			null, written = unix.Open("/dev/null", unix.O_WRONLY|unix.O_CREAT|unix.O_TRUNC|unix.O_CLOEXEC, 0o666)
+			if written == nil {
+				_, written = unix.Write(null, []byte("line\n"))
+
+				unix.Close(null) //nolint:errcheck // the result of the test does not depend on the close.
+			}
+
+			unlink = unix.Unlink("/dev/null")
+		})
+
+		require.NoError(t, err)
+
+		require.NoError(t, written, "the workload must still write to the null device")
+		require.ErrorIs(t, unlink, unix.EROFS, "the workload must not remove the null device")
 	})
 
 	t.Run("binds a directory under /var/run when /var/run is not a link", func(t *testing.T) {
@@ -319,39 +522,62 @@ func protectSocketsInTestRoot(t *testing.T, root string) {
 
 	// The subtests run last, because they take the socket paths out
 	// of the root directory.
-	t.Run("leaves a path that does not exist", func(t *testing.T) {
+	t.Run("keeps the workload from creating a syslog path that does not exist", func(t *testing.T) {
+		// A host without a syslog daemon does not have the path.
 		require.NoError(t, os.Remove(syslogPath))
+
+		var got socketView
+
+		onNewThread(func() {
+			got = observeSockets(socketPlan{
+				create: []string{syslogPath},
+				points: []string{syslogPath, devDir},
+			})
+		})
+
+		require.NoError(t, got.err)
+
+		require.ErrorIs(t, got.created[syslogPath], unix.EROFS,
+			"the workload must not bind a socket of its own on the syslog path")
+		assert.Empty(t, got.mounts[syslogPath])
+		assert.Len(t, got.mounts[devDir], 1)
+
+		var st unix.Stat_t
+
+		require.ErrorIs(t, unix.Lstat(syslogPath, &st), unix.ENOENT,
+			"the root directory must still not hold the syslog path")
+	})
+
+	t.Run("leaves a directory that does not exist", func(t *testing.T) {
 		require.NoError(t, os.RemoveAll(uuiddDir))
 
 		var got socketView
 
 		onNewThread(func() {
-			got = observeSockets(socketPlan{points: []string{syslogPath, uuiddDir, journalDir, varUuiddDir}})
+			got = observeSockets(socketPlan{points: []string{uuiddDir, journalDir, varUuiddDir, devDir}})
 		})
 
 		require.NoError(t, got.err)
 
-		assert.Empty(t, got.mounts[syslogPath])
 		assert.Empty(t, got.mounts[uuiddDir])
 		assert.Len(t, got.mounts[journalDir], 1, "the other directories must still get their mounts")
 		assert.Len(t, got.mounts[varUuiddDir], 1, "the other directories must still get their mounts")
+		assert.Len(t, got.mounts[devDir], 1, "the other directories must still get their mounts")
 	})
 
 	t.Run("leaves a path that holds a file of another type", func(t *testing.T) {
 		// No rule of the profile grants a write on a directory, and
 		// a file is not a directory that holds sockets.
-		require.NoError(t, os.Mkdir(syslogPath, 0o755))
 		require.NoError(t, os.WriteFile(uuiddDir, nil, 0o600))
 
 		var got socketView
 
 		onNewThread(func() {
-			got = observeSockets(socketPlan{points: []string{syslogPath, uuiddDir, journalDir}})
+			got = observeSockets(socketPlan{points: []string{uuiddDir, journalDir}})
 		})
 
 		require.NoError(t, got.err)
 
-		assert.Empty(t, got.mounts[syslogPath], "a directory on the syslog path must not get a mount")
 		assert.Empty(t, got.mounts[uuiddDir], "a regular file on the path of a directory must not get a mount")
 		assert.Len(t, got.mounts[journalDir], 1, "the other directories must still get their mounts")
 	})
@@ -363,20 +589,53 @@ func protectSocketsInTestRoot(t *testing.T, root string) {
 func listenOn(t *testing.T, path string, typ int) int {
 	t.Helper()
 
-	fd, err := unix.Socket(unix.AF_UNIX, typ|unix.SOCK_CLOEXEC, 0)
+	fd, err := bindSocket(path, typ)
 	require.NoError(t, err)
 
 	t.Cleanup(func() {
 		unix.Close(fd) //nolint:errcheck // the result of the test does not depend on the close.
 	})
 
-	require.NoError(t, unix.Bind(fd, &unix.SockaddrUnix{Name: path}), path)
+	return fd
+}
 
-	if typ == unix.SOCK_STREAM {
-		require.NoError(t, unix.Listen(fd, 8), path)
+// bindSocket binds a socket of the type typ on path, and it returns
+// the socket. A stream socket also listens.
+func bindSocket(path string, typ int) (int, error) {
+	fd, err := unix.Socket(unix.AF_UNIX, typ|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return -1, fmt.Errorf("creating a socket: %w", err)
 	}
 
-	return fd
+	err = unix.Bind(fd, &unix.SockaddrUnix{Name: path})
+	if err == nil && typ == unix.SOCK_STREAM {
+		err = unix.Listen(fd, 8)
+	}
+
+	if err != nil {
+		unix.Close(fd) //nolint:errcheck // the socket did not bind or listen.
+
+		return -1, fmt.Errorf("binding a socket on %s: %w", path, err)
+	}
+
+	return fd, nil
+}
+
+// inCallerNamespace runs fn on another thread than the calling one,
+// and it returns the error of fn. A goroutine that [onNewThread]
+// started calls it to play a process of the host.
+//
+// OnNewThread locks its goroutine to a thread, and that thread is the
+// only one in the mount namespace of the workload. The Go runtime runs
+// every other goroutine on another thread, and it does not start a
+// thread from a locked one. So fn runs in the mount namespace of the
+// caller of the jail.
+func inCallerNamespace(fn func() error) error {
+	done := make(chan error, 1)
+
+	go func() { done <- fn() }()
+
+	return <-done
 }
 
 // receive returns the datagram that waits on the socket fd. It fails

@@ -385,9 +385,13 @@ func restoreDeviceNodes(ctx context.Context, d *driver) error {
 // journald.
 const journalDir = "/run/systemd/journal"
 
+// syslogDir is the directory of [syslogLink]. In the VM, it is the
+// root of a devtmpfs mount.
+const syslogDir = "/dev"
+
 // syslogLink is the path that syslog(3) sends to. In the VM, systemd
 // keeps a symbolic link to the dev-log socket of journald there.
-const syslogLink = "/dev/log"
+const syslogLink = syslogDir + "/log"
 
 // socketPathsRestoreScript puts the syslog link and the sockets of
 // journald back on their paths. It creates the link again when the
@@ -2867,7 +2871,10 @@ wait "$child"`
 		// jail` binds each of these nodes on itself, and the kernel
 		// does not remove a mount point. The binds are read-only, so
 		// the workload also cannot change the mode or the owner of
-		// a node.
+		// a node. The mount of /dev is read-only for the workload as
+		// well, and the kernel checks that flag before it looks for
+		// a mount point. So a removal or a rename of a node fails
+		// with EROFS.
 		name:     "vm-jail-device-nodes",
 		config:   ``,
 		teardown: restoreDeviceNodes,
@@ -2875,12 +2882,13 @@ wait "$child"`
 			t.Helper()
 
 			// AppArmor allows each removal, so the error comes from
-			// the kernel. A profile that denies the removal gives
-			// "Permission denied" instead.
+			// the kernel. A profile that denies the removal on a
+			// mount that is not read-only gives "Permission denied"
+			// instead.
 			for _, node := range []string{"/dev/null", "/dev/zero", "/dev/full"} {
 				out, err := d.shell(ctx, "sudo", "terrarium", "jail", "--", "rm", node)
 				require.Error(t, err, "jail-device-nodes: expected the removal of %s to fail: %s", node, out)
-				require.Contains(t, out, "cannot remove '"+node+"': Device or resource busy",
+				require.Contains(t, out, "cannot remove '"+node+"': Read-only file system",
 					"jail-device-nodes: removal of %s under the jail", node)
 			}
 
@@ -2889,7 +2897,7 @@ wait "$child"`
 			// `w` on both paths.
 			out, err := d.shell(ctx, "sudo", "terrarium", "jail", "--", "mv", "/dev/zero", "/dev/full")
 			require.Error(t, err, "jail-device-nodes: expected the rename of /dev/zero to fail: %s", out)
-			require.Contains(t, out, "Device or resource busy",
+			require.Contains(t, out, "Read-only file system",
 				"jail-device-nodes: rename of /dev/zero over /dev/full under the jail")
 
 			// The mounts are read-only, so the workload cannot change
@@ -2969,8 +2977,9 @@ wait "$child"`
 		// workload remove a socket path and bind a socket of its own
 		// on it. That socket then receives the log messages of the
 		// unconfined processes of the VM. So `terrarium jail` binds
-		// the directory of the journal and the syslog path on
-		// themselves, and it makes the binds read-only.
+		// the directory of the journal on itself, and it makes the
+		// bind read-only. It also makes the mount of /dev read-only,
+		// which holds the syslog path.
 		name:     "vm-jail-socket-paths",
 		config:   ``,
 		teardown: restoreSocketPaths,
@@ -3013,21 +3022,33 @@ wait "$child"`
 			require.Contains(t, out, "changing ownership of '"+sockets[0]+"': Read-only file system",
 				"jail-socket-paths: chown of %s under the jail", sockets[0])
 
-			// The syslog path is a mount point for the workload, and
-			// the kernel does not remove a mount point.
+			// The syslog path is in /dev, whose mount is read-only for
+			// the workload.
 			out, err = d.shell(ctx, "sudo", "terrarium", "jail", "--", "rm", syslogLink)
 			require.Error(t, err, "jail-socket-paths: expected the removal of %s to fail: %s", syslogLink, out)
-			require.Contains(t, out, "cannot remove '"+syslogLink+"': Device or resource busy",
+			require.Contains(t, out, "cannot remove '"+syslogLink+"': Read-only file system",
 				"jail-socket-paths: removal of %s under the jail", syslogLink)
+
+			// A bind of a socket creates its path, so the bind on a
+			// new path in /dev fails with EROFS as well. The kernel
+			// checks the read-only flag of the mount before AppArmor
+			// checks the bind. Without that flag, AppArmor refuses
+			// the bind on this path with EACCES, and it allows a bind
+			// on a syslog path that the host does not hold.
+			out, err = d.shell(ctx, "sudo", "terrarium", "jail", "--",
+				"timeout", "5", "socat", "-u", "UNIX-RECV:"+syslogDir+"/terrarium-jail-probe", "STDOUT")
+			require.Error(t, err, "jail-socket-paths: expected the bind of a socket in %s to fail: %s", syslogDir, out)
+			require.Contains(t, out, "Read-only file system",
+				"jail-socket-paths: bind of a socket in %s under the jail", syslogDir)
 
 			// Each line of the mounts file holds the mount point in
 			// its fifth field and the options of the mount in its
 			// sixth field. The script counts the read-only mounts on
-			// the two paths.
+			// the two directories.
 			out, err = d.shell(ctx, "sudo", "terrarium", "jail", "--", "grep", "-cE",
-				"^[0-9]+ [0-9]+ [0-9:]+ [^ ]+ ("+journalDir+"|"+syslogLink+") ro[, ]", "/proc/self/mountinfo")
+				"^[0-9]+ [0-9]+ [0-9:]+ [^ ]+ ("+journalDir+"|"+syslogDir+") ro[, ]", "/proc/self/mountinfo")
 			require.NoError(t, err, "jail-socket-paths: reading the mounts under the jail: %s", out)
-			require.Equal(t, "2", out, "jail-socket-paths: read-only mounts on the socket paths under the jail")
+			require.Equal(t, "2", out, "jail-socket-paths: read-only mounts on the socket directories under the jail")
 
 			// The workload still writes its logs. The logger command
 			// sends to the syslog path, and it exits nonzero with

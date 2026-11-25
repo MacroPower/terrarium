@@ -160,9 +160,13 @@ profile terrarium.workload flags=(attach_disconnected,mediate_deleted) {
   # through its mount, because a descriptor keeps the mount that it was
   # opened through. It does not open a descriptor of /dev/tty or
   # /dev/ptmx again, so a rule that allows a write of them lets the
-  # workload change the mode of the node through such a descriptor. A
-  # rule that allows a write of another device node lets the workload
-  # replace that node.
+  # workload change the mode of the node through such a descriptor.
+  #
+  # `terrarium jail` also makes the mount of /dev read-only, as the
+  # Unix sockets rules describe. So the workload cannot remove or
+  # replace another node of that mount either. A rule that allows a
+  # write of a device node of another mount, such as a node outside
+  # /dev, lets the workload replace that node.
   #
   # abstractions/base also allows a write of /dev/log, of the sockets of
   # journald in /run/systemd/journal, and of /run/uuidd/request. The
@@ -428,13 +432,19 @@ profile terrarium.workload flags=(attach_disconnected,mediate_deleted) {
   # there. A connect or a send does not write the file system, so the
   # workload still reaches each socket.
   #
-  # `terrarium jail` also binds /dev/log on itself, which is a symbolic
-  # link to the dev-log socket of the journal on a host that runs
-  # systemd. The kernel does not remove or rename a mount point, and
-  # the bind is read-only. `terrarium jail` cannot mount on a /dev/log
-  # that does not exist, so a root workload can create that path. A
-  # rule that grants `w` on another socket path lets the workload
-  # remove or replace that path.
+  # `terrarium jail` also makes the mount of /dev read-only, and it
+  # leaves the flags of each mount under /dev, such as /dev/pts and
+  # /dev/shm. On a host that runs systemd, /dev/log is a symbolic link
+  # to the dev-log socket of the journal. On other hosts, the syslog
+  # daemon binds its socket on that path. The workload cannot remove
+  # or replace either of them, and it cannot create a /dev/log that
+  # the host does not have. The kernel does not apply the read-only
+  # flag to the open of a device node, so the workload still writes to
+  # each device that a rule allows. The flag does apply to a regular
+  # file. So a rule that grants `w` on a regular file of the mount of
+  # /dev does not let the workload write, create, or remove that file.
+  # A rule that grants `w` on a socket path outside /dev and outside
+  # these directories lets the workload remove or replace that path.
   #
   # An unnamed or abstract socket does not have a path, so unix rules
   # decide it. abstractions/base lets the workload create unix sockets,

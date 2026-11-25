@@ -97,10 +97,10 @@ type config struct {
 	// calling thread.
 	protect func(procRoot string) error
 
-	// Called after protect to keep the workload from removing or
-	// changing the socket paths of the host services that it sends to.
-	// Tests override it, because production mounts in the mount
-	// namespace of the calling thread.
+	// Called after protect to keep the workload from creating,
+	// removing, or changing the socket paths of the host services that
+	// it sends to. Tests override it, because production mounts in the
+	// mount namespace of the calling thread.
 	protectSockets func() error
 
 	procRoot     string
@@ -129,10 +129,11 @@ func defaultConfig() *config {
 //     workload writes, so that the workload cannot remove, replace, or
 //     change the node. It opens each inherited descriptor of the null,
 //     zero, and full devices again through the new mounts.
-//  4. It makes a read-only mount point of the syslog socket path and
-//     of each directory that holds a socket of journald or of uuidd.
-//     The workload then cannot remove, replace, or change those socket
-//     paths.
+//  4. It gives the workload a read-only mount of /dev and of each
+//     directory that holds a socket of journald or of uuidd. The
+//     workload then cannot create, remove, replace, or change the
+//     syslog socket path /dev/log or the socket paths in those
+//     directories. The mounts under /dev keep their flags.
 //  5. It arms a deferred profile transition on the thread.
 //  6. It calls execve.
 //

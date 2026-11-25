@@ -545,8 +545,9 @@ func TestExecPreflight(t *testing.T) {
 
 		// The workload must not run before the mount namespace hides
 		// the terminals, and the profile denies the mount afterward.
-		// The device nodes and the socket paths become mount points
-		// in that mount namespace, so their protection follows the
+		// The device nodes become mount points in that mount
+		// namespace, and the directories of the socket paths get
+		// read-only mounts there. So their protection follows the
 		// isolation.
 		assert.Equal(t,
 			[]string{"isolate " + f.procRoot, "protect " + f.procRoot, "protect sockets", "arm", "execve"},

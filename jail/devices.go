@@ -67,6 +67,10 @@ const permissionBits = 0o7777
 // So the workload also cannot remove a node through another mount of
 // the file system that holds the node.
 //
+// [protectSockets] then makes the mount of /dev read-only. The kernel
+// checks that flag before it looks for a mount point. So a removal or
+// a rename of a node through /dev fails with EROFS.
+//
 // A write rule also lets a workload change the mode, the owner, and the
 // group of the node. The mount shares the node with the host. So each
 // mount is read-only, as [bindReadOnly] describes. A descriptor that the
@@ -76,8 +80,8 @@ const permissionBits = 0o7777
 //
 // ProtectDevices leaves each of these paths that does not name a
 // character device, such as a path that does not exist or a symbolic
-// link. A workload whose profile grants a write on such a path can
-// still create the path or replace it.
+// link. The read-only mount of /dev keeps the workload from creating
+// or replacing such a path.
 //
 // The calling thread must be in the mount namespace of
 // [isolateTerminals]. The mounts of that namespace do not propagate to
