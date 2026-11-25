@@ -137,6 +137,20 @@ const l7NginxConf = `server {
     }
 }`
 
+// swappedPortsNginxConf serves plain HTTP on port 443 and TLS on port
+// 80. So the TCP of port 443 is not TLS, and the TCP of port 80 is not
+// HTTP.
+const swappedPortsNginxConf = `server {
+    listen 443;
+    listen 80 ssl;
+    ssl_certificate /tmp/nginx-cert.pem;
+    ssl_certificate_key /tmp/nginx-key.pem;
+    location / {
+        return 200 "OK\n";
+        add_header Content-Type text/plain;
+    }
+}`
+
 // nginxConfOnPort returns an nginx config that serves "OK" on a single
 // TLS port.
 func nginxConfOnPort(port int) string {

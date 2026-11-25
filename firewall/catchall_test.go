@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"syscall"
 	"testing"
@@ -23,11 +24,11 @@ import (
 	"go.jacobcolvin.com/terrarium/firewall"
 )
 
-// envoyCatchAllReject returns the expressions of the rule that rejects
-// the TCP of Envoy to the catch-all TCP listener port of an address of
-// the host. In nft syntax, the rule is "meta skuid <envoy> tcp dport
-// 15001 fib daddr type local reject with tcp reset".
-func envoyCatchAllReject(envoyUID uint32) []expr.Any {
+// envoyOriginalDstReject returns the expressions of the rule that
+// rejects the TCP of Envoy to port of an address of the host. In nft
+// syntax, the rule is "meta skuid <envoy> tcp dport <port> fib daddr
+// type local reject with tcp reset".
+func envoyOriginalDstReject(envoyUID uint32, port uint16) []expr.Any {
 	return []expr.Any{
 		&expr.Meta{Key: expr.MetaKeySKUID, Register: 1},
 		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.NativeEndian.PutUint32(envoyUID)},
@@ -37,7 +38,7 @@ func envoyCatchAllReject(envoyUID uint32) []expr.Any {
 		&expr.Cmp{
 			Op:       expr.CmpOpEq,
 			Register: 1,
-			Data:     binaryutil.BigEndian.PutUint16(config.CatchAllProxyPort),
+			Data:     binaryutil.BigEndian.PutUint16(port),
 		},
 		&expr.Fib{Register: 1, FlagDADDR: true, ResultADDRTYPE: true},
 		&expr.Cmp{
@@ -48,6 +49,14 @@ func envoyCatchAllReject(envoyUID uint32) []expr.Any {
 		&expr.Reject{Type: unix.NFT_REJECT_TCP_RST},
 	}
 }
+
+// The ports of the listeners of Envoy for ports 80 and 443. Under an
+// unrestricted policy, those listeners forward a connection to its
+// original destination.
+const (
+	httpListenerPort = config.ProxyPortBase + 80
+	tlsListenerPort  = config.ProxyPortBase + 443
+)
 
 // ruleHasReject reports whether a rule rejects packets.
 func ruleHasReject(r *nftables.Rule) bool {
@@ -60,19 +69,21 @@ func ruleHasReject(r *nftables.Rule) bool {
 	return false
 }
 
-// TestApplyRules_EnvoyCatchAllReject checks the rule that keeps Envoy
-// from its own catch-all TCP listener under an unrestricted policy.
-// That listener forwards each connection to its original destination,
-// so a connection of Envoy to the listener makes Envoy connect to the
-// listener again.
+// TestApplyRules_EnvoyOriginalDstReject checks the rules that keep
+// Envoy from its own listeners under an unrestricted policy. The
+// catch-all TCP listener and the listeners of ports 80 and 443 forward
+// a connection to its original destination. So a connection of Envoy
+// to one of them makes Envoy connect to that listener again.
 //
-// The rule follows the guard mark and precedes every accept of the
+// The rules follow the guard mark and precede every accept of the
 // output chain. The chain accepts loopback traffic, and a connection
 // to an address of the host leaves on the loopback interface. Under a
-// blocked policy, the bootstrap does not hold the listener. Under a
-// filtered policy, the listener rejects every connection. So those
-// rule sets do not hold the rule.
-func TestApplyRules_EnvoyCatchAllReject(t *testing.T) {
+// blocked policy, the bootstrap does not hold the listeners. Under a
+// filtered policy, the catch-all TCP listener rejects every
+// connection. The firewall also keeps TCP to an address of the host
+// from each listener that forwards to the original destination. So
+// those rule sets do not hold the rules.
+func TestApplyRules_EnvoyOriginalDstReject(t *testing.T) {
 	t.Parallel()
 
 	for name, tc := range policyModeCases() {
@@ -98,18 +109,89 @@ func TestApplyRules_EnvoyCatchAllReject(t *testing.T) {
 				return
 			}
 
+			ports := []uint16{config.CatchAllProxyPort, httpListenerPort, tlsListenerPort}
+
 			outputRules := rec.rulesForChain("output")
-			require.Greater(t, len(outputRules), 2)
+			require.Greater(t, len(outputRules), len(ports)+1)
 
 			assert.True(t, ruleWritesMark(outputRules[0]), "the guard mark is the first rule")
-			assert.Equal(t, envoyCatchAllReject(tc.uids.Envoy), outputRules[1].Exprs)
 
-			verdict, _ := ruleVerdict(outputRules[2])
-			assert.Equal(t, expr.VerdictAccept, verdict, "the loopback accepts follow the reject rule")
+			require.Len(t, rejects, len(ports))
 
-			require.Len(t, rejects, 1)
-			assert.Same(t, outputRules[1], rejects[0])
+			for i, port := range ports {
+				assert.Equal(t, envoyOriginalDstReject(tc.uids.Envoy, port), outputRules[i+1].Exprs)
+				assert.Same(t, outputRules[i+1], rejects[i])
+			}
+
+			verdict, _ := ruleVerdict(outputRules[len(ports)+1])
+			assert.Equal(t, expr.VerdictAccept, verdict, "the loopback accepts follow the reject rules")
 		})
+	}
+}
+
+// TestApplyRules_EnvoyOriginalDstRejectTCPForward checks the reject
+// rules of an unrestricted policy with a TCP forward on port 80 or on
+// port 443. The listener of the forward takes the place of the
+// listener of that port, and it forwards each connection to the host
+// of the forward. A connection of Envoy to it ends at that host, so
+// the rule set does not hold a reject rule for its port.
+func TestApplyRules_EnvoyOriginalDstRejectTCPForward(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		forwards []config.TCPForward
+		want     []uint16
+	}{
+		"forward on port 80": {
+			forwards: []config.TCPForward{{Port: 80, Host: "web.example.com"}},
+			want:     []uint16{config.CatchAllProxyPort, tlsListenerPort},
+		},
+		"forward on port 443": {
+			forwards: []config.TCPForward{{Port: 443, Host: "web.example.com"}},
+			want:     []uint16{config.CatchAllProxyPort, httpListenerPort},
+		},
+		"forwards on ports 80 and 443": {
+			forwards: []config.TCPForward{
+				{Port: 80, Host: "web.example.com"},
+				{Port: 443, Host: "web.example.com"},
+			},
+			want: []uint16{config.CatchAllProxyPort},
+		},
+		"forward on another port": {
+			forwards: []config.TCPForward{{Port: 22, Host: "git.example.com"}},
+			want:     []uint16{config.CatchAllProxyPort, httpListenerPort, tlsListenerPort},
+		},
+	}
+
+	for name, tc := range tests {
+		for mode, uids := range map[string]firewall.UIDs{"container": testUIDs, "vm": testVMUIDs} {
+			t.Run(name+", "+mode, func(t *testing.T) {
+				t.Parallel()
+
+				rec := &ruleRecorder{}
+
+				cfg := &config.Config{TCPForwards: tc.forwards}
+				require.True(t, cfg.IsEgressUnrestricted())
+
+				err := firewall.ApplyRules(t.Context(), rec, cfg, uids)
+				require.NoError(t, err)
+
+				var got [][]expr.Any
+
+				for _, r := range rec.rules {
+					if ruleHasReject(r) {
+						got = append(got, r.Exprs)
+					}
+				}
+
+				want := make([][]expr.Any, 0, len(tc.want))
+				for _, port := range tc.want {
+					want = append(want, envoyOriginalDstReject(uids.Envoy, port))
+				}
+
+				assert.Equal(t, want, got)
+			})
+		}
 	}
 }
 
@@ -213,48 +295,62 @@ func dialTCP(t *testing.T, addr string, port int) error {
 	return nil
 }
 
-// TestApplyRules_EnvoyCatchAllRejectInKernel loads the rules of an
+// TestApplyRules_EnvoyOriginalDstRejectInKernel loads the rules of an
 // unrestricted policy into the kernel. It then connects to a listener
-// on the catch-all TCP listener port. That listener stands for the
-// listener of Envoy.
+// on each port of a listener of Envoy that forwards a connection to
+// its original destination. Those listeners stand for the listeners
+// of Envoy.
 //
 // The process of the test has one user ID, and the rules tell Envoy
 // from the workload by that ID. With the ID of Envoy, the kernel
-// refuses each connection to the port of the listener on an address
-// of the host. So a connection that Envoy forwards to its own
+// refuses each connection to the port of such a listener on an
+// address of the host. So a connection that Envoy forwards to its own
 // listener fails, and Envoy does not forward it again. With the ID of
-// the workload, each connection reaches the listener. Connections to
+// the workload, each connection reaches a listener. Connections to
 // another port succeed with both IDs.
+//
+// The listener of a TCP forward on port 443 does not forward to the
+// original destination. So with that forward, the kernel accepts the
+// connections of Envoy to the port of that listener.
 //
 // The test skips when the process cannot create a network namespace
 // or cannot load nftables rules in it. Root in the user namespace of
 // `unshare -rn` can do both.
-func TestApplyRules_EnvoyCatchAllRejectInKernel(t *testing.T) {
+func TestApplyRules_EnvoyOriginalDstRejectInKernel(t *testing.T) {
 	t.Parallel()
 
 	// The numeric ID of the process, as the socket owner match of the
 	// rules sees it.
 	uid := uint32(os.Getuid())
 
+	everyPort := []int{config.CatchAllProxyPort, httpListenerPort, tlsListenerPort}
+
 	tests := map[string]struct {
-		uids firewall.UIDs
-		// refused states that the process connects as Envoy, so the
-		// rules refuse its connections to the listener port.
-		refused bool
+		forwards []config.TCPForward
+		// refused holds the ports of the listeners that refuse the
+		// connections of the process. It is empty when the process
+		// connects as the workload.
+		refused []int
+		uids    firewall.UIDs
 	}{
 		"container, as envoy": {
 			uids:    firewall.UIDs{Terrarium: uid + 1, Envoy: uid, Root: uid + 2},
-			refused: true,
+			refused: everyPort,
 		},
 		"container, as the workload": {
 			uids: firewall.UIDs{Terrarium: uid, Envoy: uid + 1, Root: uid + 2},
 		},
 		"vm, as envoy": {
 			uids:    firewall.UIDs{Envoy: uid, Root: uid + 2, VMMode: true},
-			refused: true,
+			refused: everyPort,
 		},
 		"vm, as the workload": {
 			uids: firewall.UIDs{Envoy: uid + 1, Root: uid + 2, VMMode: true},
+		},
+		"container, as envoy, forward on port 443": {
+			forwards: []config.TCPForward{{Port: 443, Host: "192.0.2.10"}},
+			uids:     firewall.UIDs{Terrarium: uid + 1, Envoy: uid, Root: uid + 2},
+			refused:  []int{config.CatchAllProxyPort, httpListenerPort},
 		},
 	}
 
@@ -267,28 +363,34 @@ func TestApplyRules_EnvoyCatchAllRejectInKernel(t *testing.T) {
 
 			addrs := addLoopbackAddresses(t)
 
-			listenTCP(t, config.CatchAllProxyPort)
+			for _, port := range everyPort {
+				listenTCP(t, port)
+			}
 
 			otherPort := listenTCP(t, 0)
 
-			// Without the rules, the listener accepts a connection
+			// Without the rules, each listener accepts a connection
 			// to each address.
 			for _, addr := range addrs {
-				require.NoError(t, dialTCP(t, addr, config.CatchAllProxyPort), "address %s", addr)
+				for _, port := range everyPort {
+					require.NoError(t, dialTCP(t, addr, port), "address %s, port %d", addr, port)
+				}
 			}
 
 			conn, err := nftables.New()
 			require.NoError(t, err)
 
-			err = firewall.ApplyRules(t.Context(), conn, &config.Config{}, tc.uids)
+			err = firewall.ApplyRules(t.Context(), conn, &config.Config{TCPForwards: tc.forwards}, tc.uids)
 			require.NoError(t, err)
 
 			for _, addr := range addrs {
-				err := dialTCP(t, addr, config.CatchAllProxyPort)
-				if tc.refused {
-					require.ErrorIs(t, err, syscall.ECONNREFUSED, "address %s", addr)
-				} else {
-					require.NoError(t, err, "address %s", addr)
+				for _, port := range everyPort {
+					err := dialTCP(t, addr, port)
+					if slices.Contains(tc.refused, port) {
+						require.ErrorIs(t, err, syscall.ECONNREFUSED, "address %s, port %d", addr, port)
+					} else {
+						require.NoError(t, err, "address %s, port %d", addr, port)
+					}
 				}
 
 				require.NoError(t, dialTCP(t, addr, otherPort), "address %s, another port", addr)

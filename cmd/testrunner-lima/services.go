@@ -42,8 +42,6 @@ func nginxService(hostname, conf string) serviceSpec {
 // CIDR catch-all listener of Envoy. That listener forwards the TCP of
 // CIDR rules and of FQDN rules without ports. So a case whose TCP
 // must reach the listener runs its services on the remote host.
-//
-//nolint:unparam // parameterized for consistency with nginxService.
 func remoteNginxService(hostname, conf string) serviceSpec {
 	return serviceSpec{hostname: hostname, nginxConf: conf, remoteAddress: remoteHostAddress}
 }

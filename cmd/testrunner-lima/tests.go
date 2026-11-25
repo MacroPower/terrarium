@@ -1208,18 +1208,26 @@ egress:
 			networkDenied("http://target-deny:80/", "multiple-rules: HTTP to target-deny (no rule)"),
 		},
 	},
+	// An unrestricted policy allows every TCP connection, so plain
+	// HTTP passes on port 443 and TLS passes on port 80. Envoy forwards
+	// those connections to their original destination. The nginx of
+	// the VM holds ports 80 and 443 of the VM, so the service with the
+	// swapped ports runs on the remote host.
 	{
 		name:   "vm-unrestricted",
 		config: ``,
 		services: []serviceSpec{
 			nginxService("target-allow", defaultNginxConf),
 			nginxService("target-deny", defaultNginxConf),
+			remoteNginxService("target-swapped", swappedPortsNginxConf),
 		},
 		assertions: []assertion{
 			httpAllowed("http://target-allow:80/", "unrestricted: HTTP to target-allow"),
 			httpAllowed("https://target-allow:443/", "unrestricted: HTTPS to target-allow"),
 			httpAllowed("http://target-deny:80/", "unrestricted: HTTP to target-deny"),
 			httpAllowed("https://target-deny:443/", "unrestricted: HTTPS to target-deny"),
+			httpAllowed("http://target-swapped:443/", "unrestricted: plain HTTP to port 443"),
+			httpAllowed("https://target-swapped:80/", "unrestricted: TLS to port 80"),
 		},
 	},
 	{

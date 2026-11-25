@@ -28,6 +28,11 @@ const (
 	chainFQDNNAT     = "fqdn_nat"
 )
 
+// tlsPort is the default port of TLS. Under an unrestricted policy,
+// the firewall redirects the TCP of this port to the listener of
+// Envoy on [config.ProxyPortBase] plus the port.
+const tlsPort = 443
+
 // ICMPv6 types of the messages that the kernel sends without a socket
 // owner and that conntrack does not track. The kernel_icmpv6 chain
 // accepts them. See [addKernelICMPv6Chain].
@@ -139,38 +144,70 @@ func addOutputGuardMark(conn Conn, table *nftables.Table, chain *nftables.Chain)
 	})
 }
 
-// addEnvoyCatchAllReject emits the rule that rejects the TCP of Envoy
-// to [config.CatchAllProxyPort] of an address of the host, with a TCP
-// reset. See [matchLocalDst] for those addresses. The rule goes
-// before the loopback accepts of [addOutputLoopbackAccepts], which
-// accept that TCP.
+// unrestrictedOriginalDstPorts returns the ports of the listeners of
+// Envoy that forward a connection to its original destination under
+// an unrestricted policy. They are the ports of these listeners:
 //
-// Under an unrestricted policy, the catch-all TCP listener of Envoy
-// on that port forwards each connection to its original destination.
-// A connection to the listener itself has the listener as its
-// original destination, and the NAT rules do not redirect the
-// connections of Envoy. So without the rule, Envoy forwards such a
-// connection to the listener again, and it repeats that step until it
+//   - The catch-all TCP listener on [config.CatchAllProxyPort].
+//   - The listener of port 80 on [config.ProxyPortBase] plus 80, whose
+//     default filter chain forwards each connection that is not HTTP.
+//   - The listener of port 443 on [config.ProxyPortBase] plus 443.
+//
+// The listener of a TCP forward on port 80 or on port 443 replaces the
+// listener of that port. It forwards each connection to the host of
+// the forward, so the result leaves out its port.
+func unrestrictedOriginalDstPorts(cfg *config.Config) []uint16 {
+	ports := []uint16{port16(config.CatchAllProxyPort)}
+
+	for _, port := range []int{config.PlainHTTPPort, tlsPort} {
+		forward := slices.ContainsFunc(cfg.TCPForwards, func(fwd config.TCPForward) bool {
+			return fwd.Port == port
+		})
+		if !forward {
+			ports = append(ports, port16(config.ProxyPortBase+port))
+		}
+	}
+
+	return ports
+}
+
+// addEnvoyOriginalDstReject emits one rule for each port of ports
+// that rejects the TCP of Envoy to that port of an address of the
+// host, with a TCP reset. See [matchLocalDst] for those addresses.
+// The rules go before the loopback accepts of
+// [addOutputLoopbackAccepts], which accept that TCP. The ports are
+// the result of [unrestrictedOriginalDstPorts].
+//
+// Under an unrestricted policy, the listener of Envoy on each of
+// those ports forwards a connection to its original destination. A
+// connection to the listener itself has the listener as its original
+// destination, and the NAT rules do not redirect the connections of
+// Envoy. So without the rule of the port, Envoy forwards such a
+// connection to the listener again. It repeats that step until it
 // reaches its limit of downstream connections. With the rule, the
 // first connection of Envoy to the listener fails, and Envoy closes
 // the connection that it forwarded.
 //
-// In VM mode, the listener holds the port on every address of the
-// host. In container mode, the listener holds the port on 127.0.0.1
+// In VM mode, each listener holds its port on every address of the
+// host. In container mode, each listener holds its port on 127.0.0.1
 // and on [::1]. A service of the workload can hold the port on
 // another address of the container, and the rule keeps Envoy from
 // that service too.
-func addEnvoyCatchAllReject(conn Conn, table *nftables.Table, chain *nftables.Chain, uids UIDs) {
-	conn.AddRule(&nftables.Rule{
-		Table: table, Chain: chain,
-		Exprs: flatExprs(
-			matchUID(uids.Envoy),
-			matchL4Proto(unix.IPPROTO_TCP),
-			matchDstPort(port16(config.CatchAllProxyPort)),
-			matchLocalDst(),
-			rejectWithTCPReset(),
-		),
-	})
+func addEnvoyOriginalDstReject(
+	conn Conn, table *nftables.Table, chain *nftables.Chain, uids UIDs, ports []uint16,
+) {
+	for _, port := range ports {
+		conn.AddRule(&nftables.Rule{
+			Table: table, Chain: chain,
+			Exprs: flatExprs(
+				matchUID(uids.Envoy),
+				matchL4Proto(unix.IPPROTO_TCP),
+				matchDstPort(port),
+				matchLocalDst(),
+				rejectWithTCPReset(),
+			),
+		})
+	}
 }
 
 // addOutputLoopbackAccepts emits the loopback CIDR accepts
@@ -851,7 +888,11 @@ func addNATRules(
 
 // addUnrestrictedNAT creates a NAT chain for unrestricted mode that
 // redirects port 80, 443, TCPForward, and catch-all TCP traffic
-// through Envoy for centralized access logging.
+// through Envoy for centralized access logging. The listeners of
+// Envoy for ports 80 and 443 forward each connection that they do not
+// read as HTTP or as TLS to its original destination. So the rules of
+// those ports match TCP to every address, and that includes each
+// address of the host.
 func addUnrestrictedNAT(conn Conn, table *nftables.Table, cfg *config.Config, uids UIDs) {
 	natChain := conn.AddChain(&nftables.Chain{
 		Name:     chainNATOutput,
@@ -879,27 +920,28 @@ func addUnrestrictedNAT(conn Conn, table *nftables.Table, cfg *config.Config, ui
 	// policy-evaluated traffic and send it to the local DNS proxy.
 	addDNSRedirect(conn, table, natChain, uids)
 
-	// 1. Port 80 -> HTTP forward proxy, or the listener of a
-	// TCPForward on port 80, which listens on the same port.
+	// 1. Port 80 -> the listener that reads HTTP, or the listener of
+	// a TCPForward on port 80, which listens on the same port.
 	conn.AddRule(&nftables.Rule{
 		Table: table, Chain: natChain,
 		Exprs: flatExprs(
 			matchFilteredTraffic(uids),
 			matchL4Proto(unix.IPPROTO_TCP),
-			matchDstPort(80),
-			redirectToPort(15080),
+			matchDstPort(config.PlainHTTPPort),
+			redirectToPort(port16(config.ProxyPortBase+config.PlainHTTPPort)),
 		),
 	})
 
-	// 2. Port 443 -> TLS passthrough, or the listener of a
-	// TCPForward on port 443, which listens on the same port.
+	// 2. Port 443 -> the listener that reads the TLS server name,
+	// or the listener of a TCPForward on port 443, which listens on
+	// the same port.
 	conn.AddRule(&nftables.Rule{
 		Table: table, Chain: natChain,
 		Exprs: flatExprs(
 			matchFilteredTraffic(uids),
 			matchL4Proto(unix.IPPROTO_TCP),
-			matchDstPort(443),
-			redirectToPort(15443),
+			matchDstPort(tlsPort),
+			redirectToPort(port16(config.ProxyPortBase+tlsPort)),
 		),
 	})
 

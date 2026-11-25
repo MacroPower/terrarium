@@ -886,23 +886,51 @@ catch-all TCP proxy does with a connection:
 | Filtered     | Rejects the connection via a blackhole cluster      |
 | Unrestricted | Forwards the connection to its original destination |
 
-Under an unrestricted policy, the original destination of a connection to port
-15001 of an address of the host is the catch-all TCP proxy itself. The firewall
-does not redirect the connections of Envoy. So the `output` chain rejects the
-TCP of Envoy to port 15001 of such an address with a TCP reset. Envoy then
-closes the connection that it tried to forward, after one connection attempt.
-Without the rule, Envoy connects to its own listener again for each connection
-that it forwards, until it reaches its limit of downstream connections.
+Unrestricted policies allow every TCP connection, so their listeners of ports
+443 and 80 do not reject the TCP that is not TLS or not HTTP. This table lists
+how Envoy handles the TCP of those ports under an unrestricted policy:
 
-In container mode, the catch-all TCP proxy holds port 15001 only on `127.0.0.1`
-and on `::1`. The rule covers every address of the container. So under an
-unrestricted policy, the user process cannot reach a service of its own on port
-15001 of another address of the container.
+| Port | Envoy listener                                  | Envoy forwards                                                                                           |
+| ---- | ----------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| 443  | The listener of an open TCP port, on port 15443 | Each connection, to its original destination                                                             |
+| 80   | HTTP forward, on port 15080                     | Each HTTP request, to the server of its Host header. Every other connection, to its original destination |
+
+The listener of port 443 is the listener of an [open TCP port](#open-tcp-ports).
+The firewall sends the TCP of both ports to those listeners for every
+destination address, and that includes each address of the host. The listeners
+read the first bytes that the client sends:
+
+- The listener of port 443 reads the server name of a TLS connection for the
+  access log. It does not resolve that name.
+- The listener of port 80 reads a connection as HTTP when its first bytes start
+  an HTTP/1.0 request, an HTTP/1.1 request, or an HTTP/2 connection without
+  TLS.
+- Each of the two listeners waits at most one second for those bytes. So in a
+  protocol where the server sends first, such as SMTP, Envoy connects to the
+  server one second after the client connects to Envoy.
+
+Under an unrestricted policy, the listeners on ports 15001, 15080, and 15443
+forward a connection to its original destination. The original destination of
+a connection to one of those ports of an address of the host is the listener
+itself. The firewall does not redirect the connections of Envoy. So the
+`output` chain rejects the TCP of Envoy to those ports of such an address with
+a TCP reset. The reject rules have these effects:
+
+- Envoy closes the connection that it tried to forward, after one connection
+  attempt. Without the rules, Envoy connects to its own listener again for each
+  connection that it forwards, until it reaches its limit of downstream
+  connections.
+- The user process cannot reach a service of its own on one of those ports of
+  an address of the container other than `127.0.0.1` and `::1`. In container
+  mode, Envoy holds those ports only on `127.0.0.1` and on `::1`, and the
+  rules cover every address of the container.
 
 Each `tcpForwards` entry gets a listener at ProxyPortBase (15000) + port that
 forwards every connection to the host of the entry. The listener of an entry on
-port 443 replaces the TLS passthrough listener on port 15443. The listener of an
-entry on port 80 replaces the HTTP forward listener on port 15080.
+port 443 replaces the listener of port 443 on port 15443. The listener of an
+entry on port 80 replaces the HTTP forward listener on port 15080. The `output`
+chain of an unrestricted policy does not reject the TCP of Envoy to the port of
+a listener that an entry replaced.
 
 The CIDR catch-all listener forwards the TCP of CIDR rules and of FQDN rules
 without ports via the `original_dst` cluster. It also runs a TLS inspector for
@@ -1720,8 +1748,8 @@ The `forward` chain does not evaluate two kinds of forwarded TCP:
   forwards each connection to its original destination, such as port 15003.
   The `forward` chain evaluates that TCP, as the paragraph about the CIDR
   catch-all listener says. Under an unrestricted policy, the chain marks TCP to
-  the port of every transparent listener. It includes port 15001, whose
-  listener forwards each connection to its original destination.
+  the port of every transparent listener. Those ports include 15001, 15080, and
+  15443, whose listeners forward a connection to its original destination.
 
 When `br_netfilter` is loaded (required for
 bridge-networked containers), bridged frames traverse netfilter inet hooks so

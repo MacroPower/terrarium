@@ -185,6 +185,9 @@ func policyListeners() map[string]envoy.Listener {
 			443, restricted, false, nil, nil, "/certs", nil,
 		),
 		"container HTTP listener": envoy.BuildHTTPForwardListener(plain, false, nil, false),
+		"container HTTP listener of an unrestricted policy": envoy.BuildUnrestrictedHTTPListener(
+			nil, nil, false,
+		),
 		"container TLS listener with a MITM chain": envoy.BuildTLSListener(
 			"tls_443", 15443, 443, "tls_443", restricted, false, nil, nil, "/certs", false,
 		),

@@ -320,16 +320,127 @@ func BuildHTTPForwardListener(
 	rules []config.ResolvedRule, open bool, accessLog []AccessLog, transparent bool,
 ) Listener {
 	hcm := buildHTTPForwardHCM(
-		"http_forward", rules, nil, open, false, accessLog, sharedDNSCacheConfig,
+		httpForwardName, rules, nil, open, false, accessLog, sharedDNSCacheConfig,
 	)
 
 	return Listener{
-		Name:                "http_forward",
-		Address:             &address{SocketAddress: listenSocketAddr(transparent, 15080)},
-		AdditionalAddresses: listenAdditionalAddrs(transparent, 15080),
+		Name:                httpForwardName,
+		Address:             &address{SocketAddress: listenSocketAddr(transparent, httpForwardPort)},
+		AdditionalAddresses: listenAdditionalAddrs(transparent, httpForwardPort),
 		Transparent:         transparent,
 		Freebind:            listenFreebind(transparent),
 		FilterChains:        []filterChain{{Filters: []filter{hcm}}},
+	}
+}
+
+// httpApplicationProtocols returns the application protocols that the
+// http_inspector listener filter detects. They name HTTP/1.0,
+// HTTP/1.1, and HTTP/2 without TLS.
+func httpApplicationProtocols() []string {
+	return []string{"http/1.0", "http/1.1", "h2c"}
+}
+
+// httpInspectorListenerFilter returns the http_inspector listener
+// filter, which reads the first bytes that the client of a connection
+// sends. When those bytes start an HTTP request, the filter sets the
+// application protocol of the connection to one of
+// [httpApplicationProtocols]. A filter chain match of a listener
+// selects a chain by that protocol.
+func httpInspectorListenerFilter() NamedTyped {
+	return NamedTyped{
+		Name: "envoy.filters.listener.http_inspector",
+		TypedConfig: typeOnly{
+			AtType: "type.googleapis.com/envoy.extensions.filters.listener.http_inspector.v3.HttpInspector",
+		},
+	}
+}
+
+const (
+	// The name of the listener of [BuildUnrestrictedHTTPListener],
+	// and the stat prefix of its HTTP connection manager. It is also
+	// the name of the listener of [BuildHTTPForwardListener], which
+	// listens on the same port.
+	httpForwardName = "http_forward"
+
+	// The port of the listeners with the name [httpForwardName].
+	httpForwardPort = 15080
+
+	// The name of the filter chain of the listener of
+	// [BuildUnrestrictedHTTPListener] that serves HTTP.
+	httpChainName = "http"
+)
+
+// BuildUnrestrictedHTTPListener creates the listener for the TCP of
+// port 80 under an unrestricted policy. Such a policy allows every
+// TCP connection, whatever its protocol. The name of the listener is
+// "http_forward", and it listens on the port of the listener of
+// [BuildHTTPForwardListener].
+//
+// The http_inspector listener filter reads the first bytes that the
+// client sends, and the listener selects one of two filter chains:
+//
+//   - A connection that starts with an HTTP request uses the chain
+//     with the name "http". Its HTTP connection manager forwards each
+//     request to the server that the Host header names, as the
+//     listener of [BuildHTTPForwardListener] does when open is true.
+//     So each request has an HTTP access log entry.
+//   - Every other connection uses the default filter chain, which
+//     forwards the connection to its original destination via the
+//     original_dst cluster. The stat prefix of its TCP proxy is
+//     "http_forward_tcp".
+//
+// The http_inspector waits for the first bytes from the client. In a
+// protocol where the server sends first, such as SMTP, the client
+// sends nothing until the server greets it. So the listener stops the
+// wait after [originalDstListenerFiltersTimeout] and forwards the
+// connection with the default filter chain.
+//
+// The default filter chain forwards to every destination, and that
+// includes the listener itself. A connection that Envoy opens to the
+// listener makes Envoy forward that connection to the listener again.
+// The firewall must therefore reject the TCP of Envoy to the port of
+// the listener on each address of the host.
+//
+// The httpAL is the access log slice of the HTTP connection manager,
+// and tcpAL is the access log slice of the TCP proxy. When
+// transparent is true, the listener binds to [::] (dual-stack) with
+// IP_TRANSPARENT for VM mode. When transparent is false, the listener
+// binds to 127.0.0.1 and to [::1] for the traffic that nftables
+// redirects in container mode.
+func BuildUnrestrictedHTTPListener(httpAL, tcpAL []AccessLog, transparent bool) Listener {
+	hcm := buildHTTPForwardHCM(
+		httpForwardName, nil, nil, true, false, httpAL, sharedDNSCacheConfig,
+	)
+
+	return Listener{
+		Name:                             httpForwardName,
+		Address:                          &address{SocketAddress: listenSocketAddr(transparent, httpForwardPort)},
+		AdditionalAddresses:              listenAdditionalAddrs(transparent, httpForwardPort),
+		Transparent:                      transparent,
+		Freebind:                         listenFreebind(transparent),
+		ListenerFiltersTimeout:           originalDstListenerFiltersTimeout,
+		ContinueOnListenerFiltersTimeout: true,
+		ListenerFilters: []NamedTyped{
+			originalDstListenerFilter(),
+			httpInspectorListenerFilter(),
+		},
+		FilterChains: []filterChain{{
+			Name:             httpChainName,
+			FilterChainMatch: &filterChainMatch{ApplicationProtocols: httpApplicationProtocols()},
+			Filters:          []filter{hcm},
+		}},
+		DefaultFilterChain: &filterChain{
+			Name: originalDstChainName,
+			Filters: []filter{{
+				Name: tcpProxyFilterName,
+				TypedConfig: tcpProxyConfig{
+					AtType:     tcpProxyTypeURL,
+					StatPrefix: httpForwardName + "_tcp",
+					Cluster:    originalDstCluster,
+					AccessLog:  tcpAL,
+				},
+			}},
+		},
 	}
 }
 
@@ -437,6 +548,8 @@ const (
 	// The name of the filter chain that forwards each connection of
 	// one port of the listener of [BuildCIDRTLSListener] to its
 	// original destination. The name of the port comes before it.
+	// The default filter chain of the listener of
+	// [BuildUnrestrictedHTTPListener] has the name without a port.
 	originalDstChainName = "original_dst"
 
 	// The name of the filter chain of the listener of
@@ -804,10 +917,11 @@ func BuildCatchAllTCPListener(listenPort int, open bool, accessLog []AccessLog, 
 }
 
 // originalDstListenerFiltersTimeout is how long the listener filters
-// of the listeners of [BuildCIDRCatchAllListener] and
-// [BuildOpenPortListener] wait for the client to send data. A
-// connection in a protocol where the server sends first waits this
-// long before Envoy connects to the server.
+// of the listeners of [BuildCIDRCatchAllListener],
+// [BuildOpenPortListener], and [BuildUnrestrictedHTTPListener] wait
+// for the client to send data. A connection in a protocol where the
+// server sends first waits this long before Envoy connects to the
+// server.
 const originalDstListenerFiltersTimeout = "1s"
 
 // BuildCIDRCatchAllListener creates a TCP proxy [Listener] that
@@ -843,9 +957,16 @@ func BuildCIDRCatchAllListener(listenPort int, accessLog []AccessLog, transparen
 // of the listener and the stat prefix of its TCP proxy.
 //
 // The listener forwards to every destination, and that includes each
-// address of the host and each listener of Envoy. The firewall must
-// therefore send TCP to the listener only when its destination is an
-// address that the host does not own.
+// address of the host and each listener of Envoy. Under a filtered
+// policy, the firewall must therefore send TCP to the listener only
+// when its destination is an address that the host does not own.
+//
+// The listener also serves port 443 of an unrestricted policy, which
+// allows every TCP connection. The firewall then sends the TCP of the
+// port to the listener for every destination address. A connection
+// that Envoy opens to the listener makes Envoy forward that
+// connection to the listener again. So the firewall must reject the
+// TCP of Envoy to listenPort of each address of the host.
 //
 // The listener has the listener filters and the timeout of the
 // listener of [BuildCIDRCatchAllListener]. So it also forwards a

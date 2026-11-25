@@ -54,6 +54,19 @@ const (
         add_header Content-Type text/plain;
     }
 }`
+	// swappedPortsNginxConf serves plain HTTP on port 443 and TLS on
+	// port 80. So the TCP of port 443 is not TLS, and the TCP of port
+	// 80 is not HTTP.
+	swappedPortsNginxConf = `server {
+    listen 443;
+    listen 80 ssl;
+    ssl_certificate /etc/nginx/cert.pem;
+    ssl_certificate_key /etc/nginx/key.pem;
+    location / {
+        return 200 "OK\n";
+        add_header Content-Type text/plain;
+    }
+}`
 )
 
 // e2eTestFuncs registers all e2e test functions for dispatch by
@@ -858,19 +871,24 @@ func (m *Tests) TestEgressMultipleRules(ctx context.Context) error {
 }
 
 // TestEgressUnrestricted verifies that when no egress rules are present, all
-// traffic is unrestricted.
+// traffic is unrestricted. The policy allows every TCP connection, so plain
+// HTTP passes on port 443 and TLS passes on port 80. Envoy forwards those
+// connections to their original destination.
 //
 //	dagger call -m ci/tests test-egress-unrestricted
 func (m *Tests) TestEgressUnrestricted(ctx context.Context) error {
 	return newTestCase("unrestricted", `{}`,
 		targetService("target-allow", defaultNginxConf),
 		targetService("target-deny", defaultNginxConf),
+		targetService("target-swapped", swappedPortsNginxConf),
 		withoutEnvoy(),
 		withAssertions(
 			httpAllowed("http://target-allow:80/", "unrestricted: HTTP to target-allow"),
 			httpAllowed("https://target-allow:443/", "unrestricted: HTTPS to target-allow"),
 			httpAllowed("http://target-deny:80/", "unrestricted: HTTP to target-deny"),
 			httpAllowed("https://target-deny:443/", "unrestricted: HTTPS to target-deny"),
+			httpAllowed("http://target-swapped:443/", "unrestricted: plain HTTP to port 443"),
+			httpAllowed("https://target-swapped:80/", "unrestricted: TLS to port 80"),
 		),
 	).run(ctx)
 }

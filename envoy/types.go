@@ -185,14 +185,22 @@ type filterChain struct {
 }
 
 // filterChainMatch models the part of Envoy's FilterChainMatch that
-// selects a filter chain by the destination address of a connection.
+// selects a filter chain by the destination address of a connection
+// or by its application protocol.
+//
 // Of the chains of a listener, Envoy selects the chain that holds the
 // longest prefix of PrefixRanges that covers the address. After the
 // original_dst listener filter, the destination address is the address
 // that the client connected to, before a NAT rule sent the connection
 // to the listener.
+//
+// A chain with ApplicationProtocols takes only a connection for which
+// a listener filter detected one of those protocols. The
+// http_inspector listener filter detects the protocols of
+// [httpApplicationProtocols].
 type filterChainMatch struct {
-	PrefixRanges []cidrRange `yaml:"prefix_ranges"`
+	PrefixRanges         []cidrRange `yaml:"prefix_ranges,omitempty"`
+	ApplicationProtocols []string    `yaml:"application_protocols,omitempty"`
 }
 
 // cidrRange models Envoy's CidrRange message, which holds one IPv4 or

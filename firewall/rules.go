@@ -259,12 +259,12 @@ func addUnrestrictedRules(conn Conn, table *nftables.Table, cfg *config.Config, 
 		Policy:   &policy,
 	})
 
-	// The catch-all TCP listener of Envoy forwards each connection
-	// to its original destination. The reject rule keeps Envoy from
-	// that listener, and it goes before the rules that accept
-	// loopback traffic.
+	// The catch-all TCP listener of Envoy and its listeners of ports
+	// 80 and 443 forward a connection to its original destination.
+	// The reject rules keep Envoy from those listeners, and they go
+	// before the rules that accept loopback traffic.
 	addOutputGuardMark(conn, table, outputChain)
-	addEnvoyCatchAllReject(conn, table, outputChain, uids)
+	addEnvoyOriginalDstReject(conn, table, outputChain, uids, unrestrictedOriginalDstPorts(cfg))
 	addOutputLoopbackAccepts(conn, table, outputChain, 0)
 	addOutputEstablishedAndICMP(conn, table, outputChain, uids)
 
