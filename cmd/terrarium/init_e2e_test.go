@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -168,12 +169,15 @@ func TestContainerBootstrapHTTPRuleLargePatterns(t *testing.T) {
 	}
 }
 
-// unixSocketNames returns the name of each Unix domain socket of the
-// process pid that has a name, as /proc/net/unix prints it. That file
-// prints the path of a socket that a process bound to a path. It
-// prints the name of an abstract socket with an @ in place of each NUL
-// byte, so that name starts with an @.
-func unixSocketNames(t *testing.T, pid int) []string {
+// unixSocketInodes returns the inode of each Unix domain socket that
+// the process pid holds open.
+//
+// The link of a socket descriptor in /proc/<pid>/fd reads
+// socket:[inode] for a socket of every address family. The kernel
+// gives the name of the protocol of a socket in the extended attribute
+// system.sockprotoname of the descriptor. That name starts with UNIX
+// for each type of Unix domain socket, and only for those sockets.
+func unixSocketInodes(t *testing.T, pid int) map[string]bool {
 	t.Helper()
 
 	fdDir := "/proc/" + strconv.Itoa(pid) + "/fd"
@@ -181,38 +185,171 @@ func unixSocketNames(t *testing.T, pid int) []string {
 	entries, err := os.ReadDir(fdDir)
 	require.NoError(t, err)
 
-	// The link of a socket descriptor reads socket:[inode].
 	inodes := make(map[string]bool)
+	protocol := make([]byte, 64)
 
 	for _, entry := range entries {
-		link, err := os.Readlink(filepath.Join(fdDir, entry.Name()))
+		path := filepath.Join(fdDir, entry.Name())
+
+		link, err := os.Readlink(path)
 		if err != nil {
 			// The process closed the descriptor after the listing.
 			continue
 		}
 
 		inode, ok := strings.CutPrefix(link, "socket:[")
-		if ok {
+		if !ok {
+			continue
+		}
+
+		n, err := syscall.Getxattr(path, "system.sockprotoname", protocol)
+		if err != nil {
+			// The process closed the descriptor after the read of
+			// the link.
+			continue
+		}
+
+		if strings.HasPrefix(string(protocol[:n]), "UNIX") {
 			inodes[strings.TrimSuffix(inode, "]")] = true
 		}
 	}
 
-	data, err := os.ReadFile("/proc/net/unix")
-	require.NoError(t, err)
+	return inodes
+}
 
-	var names []string
+// unixSocketTableNames reads table, which is the content of
+// /proc/net/unix, for the sockets with the inodes of inodes. It
+// returns the name of each of those sockets that has a name. It also
+// returns each inode of inodes that table does not hold a line for, in
+// ascending order of the strings.
+//
+// The seventh field of each line of table is the inode of a socket.
+// The eighth field is the name of the socket, and the line of a socket
+// without a name does not have that field.
+func unixSocketTableNames(table string, inodes map[string]bool) ([]string, []string) {
+	var names, missing []string
 
-	// The seventh field of each line is the inode of a socket. The
-	// eighth field is the name of the socket, and a socket without a
-	// name does not have that field.
-	for line := range strings.Lines(string(data)) {
+	found := make(map[string]bool)
+
+	for line := range strings.Lines(table) {
 		fields := strings.Fields(line)
-		if len(fields) >= 8 && inodes[fields[6]] {
+		if len(fields) < 7 || !inodes[fields[6]] {
+			continue
+		}
+
+		found[fields[6]] = true
+
+		if len(fields) >= 8 {
 			names = append(names, fields[7])
 		}
 	}
 
-	return names
+	for inode := range inodes {
+		if !found[inode] {
+			missing = append(missing, inode)
+		}
+	}
+
+	slices.Sort(missing)
+
+	return names, missing
+}
+
+// unixSocketNames returns the name of each Unix domain socket of the
+// process pid that has a name, as /proc/net/unix prints it. That file
+// prints the path of a socket that a process bound to a path. It
+// prints the name of an abstract socket with an @ in place of each NUL
+// byte, so that name starts with an @.
+//
+// The kernel does not print /proc/net/unix from a snapshot of its
+// socket table. A program reads the file in several reads. When a
+// process closes a socket between two of those reads, the file can
+// lack the line of an open socket. The other tests close sockets at
+// any time. So unixSocketNames repeats the lookup until the file holds
+// a line for each Unix domain socket of the process. It fails the test
+// when the file still lacks a line after 10 seconds.
+//
+// The file lists only the sockets of the network namespace of the
+// test. Each Unix domain socket of the process must therefore be in
+// that namespace.
+func unixSocketNames(t *testing.T, pid int) []string {
+	t.Helper()
+
+	deadline := time.Now().Add(10 * time.Second)
+
+	for {
+		inodes := unixSocketInodes(t, pid)
+
+		table, err := os.ReadFile("/proc/net/unix")
+		require.NoError(t, err)
+
+		names, missing := unixSocketTableNames(string(table), inodes)
+		if len(missing) == 0 {
+			return names
+		}
+
+		// The file also lacks the line of a socket that the process
+		// closed after the read of its descriptors. The next attempt
+		// does not look for that socket.
+		require.Falsef(t, time.Now().After(deadline),
+			"/proc/net/unix does not list the sockets of process %d with the inodes %v", pid, missing)
+
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestUnixSocketTableNames checks that [unixSocketTableNames] reports
+// each socket that a table of /proc/net/unix does not hold a line for.
+// The file can lack the line of a socket that a process holds open, so
+// [unixSocketNames] reads the file again after such a report.
+func TestUnixSocketTableNames(t *testing.T) {
+	t.Parallel()
+
+	const (
+		header   = "Num       RefCount Protocol Flags    Type St Inode Path\n"
+		path     = "0000000000000000: 00000002 00000000 00010000 0001 01 101 /tmp/ready/ready.sock\n"
+		abstract = "0000000000000000: 00000002 00000000 00010000 0001 01 102 @envoy_domain_socket_parent_0\n"
+		unnamed  = "0000000000000000: 00000003 00000000 00000000 0001 03 103\n"
+		other    = "0000000000000000: 00000002 00000000 00010000 0001 01 104 /tmp/other.sock\n"
+	)
+
+	inodes := map[string]bool{"101": true, "102": true, "103": true}
+
+	tcs := map[string]struct {
+		table       string
+		wantNames   []string
+		wantMissing []string
+	}{
+		"a line for each socket": {
+			table:     header + other + path + unnamed + abstract,
+			wantNames: []string{"/tmp/ready/ready.sock", "@envoy_domain_socket_parent_0"},
+		},
+		"no line for a socket with a name": {
+			table:       header + other + path + unnamed,
+			wantNames:   []string{"/tmp/ready/ready.sock"},
+			wantMissing: []string{"102"},
+		},
+		"no line for a socket without a name": {
+			table:       header + path + abstract,
+			wantNames:   []string{"/tmp/ready/ready.sock", "@envoy_domain_socket_parent_0"},
+			wantMissing: []string{"103"},
+		},
+		"no line for any socket": {
+			table:       header + other,
+			wantMissing: []string{"101", "102", "103"},
+		},
+	}
+
+	for name, tc := range tcs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			names, missing := unixSocketTableNames(tc.table, inodes)
+
+			assert.Equal(t, tc.wantNames, names)
+			assert.Equal(t, tc.wantMissing, missing)
+		})
+	}
 }
 
 // TestInitE2EEnvoyHoldsNoAbstractSocket checks that a real Envoy with
