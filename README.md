@@ -1946,6 +1946,27 @@ certificate. Also restart each process that loaded `/etc/terrarium/ca.pem`
 before the replacement. To rotate the CA, delete the directory and run
 `terrarium daemon reload`.
 
+The daemon writes the CA certificate at the end of the system CA bundle of the
+host VM, between the lines `# BEGIN terrarium CA` and `# END terrarium CA`. On
+every start and on every reload, the daemon replaces those lines and removes
+each other copy of the certificate. The bundle therefore holds the CA
+certificate one time.
+
+A CA certificate that the daemon replaced leaves the bundle when the daemon
+wrote it between those lines. Terrarium v0.7.0 and earlier appended the CA
+certificate without the lines. A bundle that such a version wrote can therefore
+still hold the certificates of replaced CAs. To remove them, restore the bundle
+from the package of your distribution, or delete each `Terrarium CA`
+certificate outside the lines by hand.
+
+Terrarium replaces the bundle file with a new file. It writes into the bundle
+file in place instead when a bind mount covers the bundle file, or when
+terrarium cannot create a file in the directory of the bundle file. When a bind
+mount covers the bundle file, the source of the mount therefore also receives
+the CA certificate. For example, in container mode a container runtime can
+mount the bundle file from the host into the terrarium container. The file on
+the host then receives the CA certificate.
+
 MITM inspection also requires a system CA bundle on the host, which Envoy
 uses to verify upstream server certificates when it re-encrypts traffic.
 Generation fails closed with an error when none is found.

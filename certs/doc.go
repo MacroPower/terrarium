@@ -14,9 +14,15 @@
 // daemon. [GenerateLeaves] creates new leaves on every call. Only the
 // owner can read the CA key file.
 //
-// To make the generated CA trusted inside the container, the bundle
-// functions locate the system CA certificate file (checking SSL_CERT_FILE,
-// NIX_SSL_CERT_FILE, and well-known paths) and append the CA certificate.
-// On systems where the bundle is a read-only symlink (e.g. NixOS), the
-// symlink is replaced with a writable copy before appending.
+// To make the CA trusted inside the container, [InstallToBundle] finds
+// the system CA bundle through SSL_CERT_FILE, NIX_SSL_CERT_FILE, and
+// well-known paths. It writes the CA certificate at the end of the
+// bundle, in a section that two comment lines mark. Container mode and
+// VM mode call it on every start, and a daemon calls it on every reload
+// that has a CA. Each call replaces the section, so the bundle holds
+// the CA certificate one time. A replaced CA certificate leaves the
+// bundle when an earlier call wrote it in the section. A certificate
+// that terrarium v0.7.0 or earlier appended without the section stays.
+// On systems where the bundle is a symlink to a read-only file, such as
+// NixOS, the call replaces the symlink with a writable file.
 package certs

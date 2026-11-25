@@ -936,7 +936,10 @@ func stopDNSProxy(ctx context.Context, proxy *dnsproxy.Proxy) {
 }
 
 // installCA copies terrarium CA certificate into the system trust
-// store at [caTrustStorePath] and appends it to the system CA bundle.
+// store at [caTrustStorePath] and installs it in the system CA bundle
+// with [certs.InstallToBundle]. Every start and every reload that has
+// a CA calls it. The bundle holds the certificate one time after each
+// call, without the CA certificate of an earlier call.
 func installCA(ctx context.Context, caCertPath string) error {
 	err := copyFile(caCertPath, caTrustStorePath)
 	if err != nil {
