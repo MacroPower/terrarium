@@ -3307,14 +3307,101 @@ func TestResolveDenyCIDRRules(t *testing.T) {
 				},
 			},
 		},
-		"deny CIDR with port 0 has no ports": {
+		"deny CIDR with a toPorts entry without ports denies every protocol": {
+			cfg: &config.Config{
+				EgressDeny: denyRules(config.EgressDenyRule{
+					ToCIDR:  []string{"10.0.0.0/8"},
+					ToPorts: []config.PortRule{{}},
+				}),
+			},
+			wantV4: []config.ResolvedCIDR{
+				{CIDR: "10.0.0.0/8", RuleIndex: 0},
+			},
+		},
+		"deny CIDR with port 0 for TCP denies only TCP": {
+			cfg: &config.Config{
+				EgressDeny: denyRules(config.EgressDenyRule{
+					ToCIDR:  []string{"10.0.0.0/8", "fd00::/8"},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "TCP"}}}},
+				}),
+			},
+			wantV4: []config.ResolvedCIDR{{
+				CIDR:  "10.0.0.0/8",
+				Ports: []config.ResolvedPortProto{{Port: 0, Protocol: "TCP"}},
+			}},
+			wantV6: []config.ResolvedCIDR{{
+				CIDR:  "fd00::/8",
+				Ports: []config.ResolvedPortProto{{Port: 0, Protocol: "TCP"}},
+			}},
+		},
+		"deny CIDR with port 0 for UDP denies only UDP": {
+			cfg: &config.Config{
+				EgressDeny: denyRules(config.EgressDenyRule{
+					ToCIDR:  []string{"10.0.0.0/8"},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "UDP"}}}},
+				}),
+			},
+			wantV4: []config.ResolvedCIDR{{
+				CIDR:  "10.0.0.0/8",
+				Ports: []config.ResolvedPortProto{{Port: 0, Protocol: "UDP"}},
+			}},
+		},
+		"deny CIDR with port 0 for ANY denies TCP and UDP": {
+			cfg: &config.Config{
+				EgressDeny: denyRules(config.EgressDenyRule{
+					ToCIDR:  []string{"10.0.0.0/8"},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "ANY"}}}},
+				}),
+			},
+			wantV4: []config.ResolvedCIDR{{
+				CIDR: "10.0.0.0/8",
+				Ports: []config.ResolvedPortProto{
+					{Port: 0, Protocol: "TCP"},
+					{Port: 0, Protocol: "UDP"},
+				},
+			}},
+		},
+		"deny CIDR with port 0 without a protocol denies TCP and UDP": {
+			cfg: &config.Config{
+				EgressDeny: denyRules(config.EgressDenyRule{
+					ToCIDR:  []string{"10.0.0.0/8"},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0"}}}},
+				}),
+			},
+			wantV4: []config.ResolvedCIDR{{
+				CIDR: "10.0.0.0/8",
+				Ports: []config.ResolvedPortProto{
+					{Port: 0, Protocol: "TCP"},
+					{Port: 0, Protocol: "UDP"},
+				},
+			}},
+		},
+		"deny CIDR with port 0 keeps the ports beside it": {
 			cfg: &config.Config{
 				EgressDeny: denyRules(config.EgressDenyRule{
 					ToCIDR: []string{"10.0.0.0/8"},
 					ToPorts: []config.PortRule{{Ports: []config.Port{
-						{Port: "443", Protocol: "TCP"},
+						{Port: "53", Protocol: "UDP"},
 						{Port: "0", Protocol: "TCP"},
 					}}},
+				}),
+			},
+			wantV4: []config.ResolvedCIDR{{
+				CIDR: "10.0.0.0/8",
+				Ports: []config.ResolvedPortProto{
+					{Port: 0, Protocol: "TCP"},
+					{Port: 53, Protocol: "UDP"},
+				},
+			}},
+		},
+		"deny CIDR with port 0 beside an entry without ports denies every protocol": {
+			cfg: &config.Config{
+				EgressDeny: denyRules(config.EgressDenyRule{
+					ToCIDR: []string{"10.0.0.0/8"},
+					ToPorts: []config.PortRule{
+						{Ports: []config.Port{{Port: "0", Protocol: "TCP"}}},
+						{},
+					},
 				}),
 			},
 			wantV4: []config.ResolvedCIDR{
@@ -3398,17 +3485,95 @@ func TestResolveDenyPortOnlyRules(t *testing.T) {
 				{},
 			},
 		},
-		"port 0 means wildcard": {
+		"port 0 for TCP denies only TCP": {
+			cfg: &config.Config{
+				EgressDeny: denyRules(config.EgressDenyRule{
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "TCP"}}}},
+				}),
+			},
+			want: []config.ResolvedDenyPort{
+				denyPort(0, "TCP", 0),
+			},
+		},
+		"port 0 for UDP denies only UDP": {
+			cfg: &config.Config{
+				EgressDeny: denyRules(config.EgressDenyRule{
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "UDP"}}}},
+				}),
+			},
+			want: []config.ResolvedDenyPort{
+				denyPort(0, "UDP", 0),
+			},
+		},
+		"port 0 for ANY denies TCP and UDP": {
+			cfg: &config.Config{
+				EgressDeny: denyRules(config.EgressDenyRule{
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "ANY"}}}},
+				}),
+			},
+			want: []config.ResolvedDenyPort{
+				denyPort(0, "TCP", 0),
+				denyPort(0, "UDP", 0),
+			},
+		},
+		"port 0 without a protocol denies TCP and UDP": {
+			cfg: &config.Config{
+				EgressDeny: denyRules(config.EgressDenyRule{
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0"}}}},
+				}),
+			},
+			want: []config.ResolvedDenyPort{
+				denyPort(0, "TCP", 0),
+				denyPort(0, "UDP", 0),
+			},
+		},
+		"port 0 keeps the ports beside it": {
 			cfg: &config.Config{
 				EgressDeny: denyRules(config.EgressDenyRule{
 					ToPorts: []config.PortRule{{Ports: []config.Port{
-						{Port: "6379", Protocol: "TCP"},
+						{Port: "53", Protocol: "UDP"},
 						{Port: "0", Protocol: "TCP"},
 					}}},
 				}),
 			},
 			want: []config.ResolvedDenyPort{
+				denyPort(0, "TCP", 0),
+				denyPort(53, "UDP", 0),
+			},
+		},
+		"port 0 beside an entry without ports denies every protocol": {
+			cfg: &config.Config{
+				EgressDeny: denyRules(config.EgressDenyRule{
+					ToPorts: []config.PortRule{
+						{Ports: []config.Port{{Port: "0", Protocol: "TCP"}}},
+						{},
+					},
+				}),
+			},
+			want: []config.ResolvedDenyPort{
 				{},
+			},
+		},
+		"port 0 holds the index of the first rule that denies its protocol": {
+			cfg: &config.Config{
+				EgressDeny: denyRules(
+					// 0: denies every TCP port.
+					config.EgressDenyRule{
+						ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0", Protocol: "TCP"}}}},
+					},
+					// 1: denies every TCP port again, and every UDP
+					// port for the first time.
+					config.EgressDenyRule{
+						ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "0"}}}},
+					},
+					// 2: denies every port of every protocol.
+					config.EgressDenyRule{ToPorts: []config.PortRule{{}}},
+				),
+			},
+			want: []config.ResolvedDenyPort{
+				{DenyIndex: 2},
+				denyPort(0, "TCP", 0),
+				denyPort(0, "UDP", 1),
 			},
 		},
 		"each port holds the index of the first rule that denies it": {

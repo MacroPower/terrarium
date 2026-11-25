@@ -1137,8 +1137,10 @@ type ResolvedCIDR struct {
 }
 
 // ResolvedDenyPort is a port that an egressDeny rule without an L3
-// selector denies to every destination. The zero
-// [ResolvedPortProto] denies every port of every protocol.
+// selector denies to every destination. A [ResolvedPortProto] with
+// Port 0 and a protocol denies every port of that protocol and no
+// other protocol. The zero [ResolvedPortProto] denies every port of
+// every protocol.
 type ResolvedDenyPort struct {
 	ResolvedPortProto
 

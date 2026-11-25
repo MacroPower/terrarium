@@ -1440,6 +1440,12 @@ func classifyCIDR(cidr CIDRRule, ports []ResolvedPortProto, ruleIndex int) (*Res
 // deny rules. ResolveDenyCIDRRules skips rules with icmps, because
 // they deny only ICMP to their CIDRs. [Config.ResolveDenyICMPRules]
 // resolves them.
+//
+// A rule without toPorts denies every protocol to its CIDRs, and so
+// does a rule with a toPorts entry without ports. Port 0 scopes the
+// rule to every port of the protocol of its toPorts entry, with one
+// [ResolvedPortProto] that has Port 0 for each such protocol. So a
+// rule with port 0 and the protocol TCP does not deny UDP or ICMP.
 func (c *Config) ResolveDenyCIDRRules(ctx context.Context) ([]ResolvedCIDR, []ResolvedCIDR) {
 	var ipv4, ipv6 []ResolvedCIDR
 
@@ -1457,7 +1463,7 @@ func (c *Config) ResolveDenyCIDRRules(ctx context.Context) ([]ResolvedCIDR, []Re
 			continue
 		}
 
-		ports := resolvePortsFromDenyRule(ctx, denyRules[ri])
+		ports := resolvePortsFromPortRules(ctx, denyRules[ri].ToPorts)
 
 		allCIDRs := make([]CIDRRule, 0, len(denyRules[ri].ToCIDR)+len(denyRules[ri].ToCIDRSet))
 		for _, cidr := range denyRules[ri].ToCIDR {
@@ -1479,23 +1485,6 @@ func (c *Config) ResolveDenyCIDRRules(ctx context.Context) ([]ResolvedCIDR, []Re
 	}
 
 	return ipv4, ipv6
-}
-
-// resolvePortsFromDenyRule extracts resolved port-protocol pairs from
-// a deny rule's toPorts with [resolvePortsFromPortRules]. It returns
-// nil for a rule that holds port 0, whatever the protocol of that
-// port is. Such a rule denies every port of every protocol.
-func resolvePortsFromDenyRule(ctx context.Context, rule EgressDenyRule) []ResolvedPortProto {
-	ports := resolvePortsFromPortRules(ctx, rule.ToPorts)
-
-	wildcard := slices.ContainsFunc(ports, func(pp ResolvedPortProto) bool {
-		return pp.Port == 0
-	})
-	if wildcard {
-		return nil
-	}
-
-	return ports
 }
 
 // ResolveICMPRules flattens all ICMPRule entries across egress allow
@@ -1717,6 +1706,13 @@ func resolveICMPs(rules []EgressRule) []ResolvedICMP {
 // separate from [Config.ResolveDenyCIDRRules], which handles deny
 // rules with CIDR selectors.
 //
+// Port 0 denies every port of the protocol of its toPorts entry and
+// no other protocol. It resolves to one pair with Port 0 for each such
+// protocol, beside the pairs of the other ports of the rule. A toPorts
+// entry without ports denies every port of every protocol. A rule
+// with such an entry resolves to one pair that is the zero
+// [ResolvedPortProto].
+//
 // Each pair appears one time, with the index in the egressDeny list
 // of the first rule that denies it.
 func (c *Config) ResolveDenyPortOnlyRules(ctx context.Context) []ResolvedDenyPort {
@@ -1737,11 +1733,11 @@ func (c *Config) ResolveDenyPortOnlyRules(ctx context.Context) []ResolvedDenyPor
 			continue
 		}
 
-		ports := resolvePortsFromDenyRule(ctx, denyRules[ri])
+		ports := resolvePortsFromPortRules(ctx, denyRules[ri].ToPorts)
 		if ports == nil {
-			// A nil slice means wildcard (all ports). Emit a single
-			// zero-port entry so the firewall can generate a
-			// blanket DROP without port matching.
+			// A nil slice means every port of every protocol. Emit
+			// the zero pair, so that the firewall adds a DROP
+			// without a protocol match.
 			ports = []ResolvedPortProto{{}}
 		}
 

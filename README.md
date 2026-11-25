@@ -1009,6 +1009,25 @@ FQDN rules whose `toPorts` entries all hold ports do not allow ICMP. So ping to
 their domains works only when another rule allows it, such as a rule with
 `icmps`. An FQDN rule with `icmps` allows only its ICMP types to its domains.
 
+`egressDeny` rules with `toPorts` deny the traffic of this table. A rule with
+CIDRs denies that traffic to the addresses of its CIDRs, and a rule without a
+destination denies it to every destination:
+
+| Ports of the `egressDeny` rule                       | Denied traffic                                       |
+| ---------------------------------------------------- | ---------------------------------------------------- |
+| A `toPorts` entry without `ports`                    | Every protocol, such as UDP and ICMP                 |
+| Port `0` with the protocol TCP                       | TCP on every port                                    |
+| Port `0` with the protocol UDP                       | UDP on every port                                    |
+| Port `0` with the protocol ANY or without a protocol | TCP and UDP on every port                            |
+| A port other than `0`                                | The protocol of the port, on that port or port range |
+
+Rules whose `toPorts` entries match several rows deny the traffic of each of
+those rows. An `egressDeny` rule with CIDRs and without `toPorts` and `icmps`
+denies every protocol to its CIDRs. `egressDeny` rules whose `toPorts` entries
+all hold ports do not deny ICMP. So ping to their destinations still works
+when an `egress` rule allows it. An `egressDeny` rule with `icmps` denies only
+its ICMP types.
+
 #### Open TCP ports
 
 A rule with `toPorts` and no L3 selector opens each TCP port that it lists as

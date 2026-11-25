@@ -119,6 +119,7 @@ var e2eTestFuncs = []struct {
 	{"udp-logging", (*Tests).TestEgressUdpLogging},
 	{"egress-deny", (*Tests).TestEgressDenyAllViaEgressDeny},
 	{"egress-deny-port", (*Tests).TestEgressDenyPortOnly},
+	{"egress-deny-cidr-port-zero-tcp", (*Tests).TestEgressDenyCidrPortZeroTcp},
 	{"entity-world-ipv4", (*Tests).TestEgressEntityWorldIpv4},
 	{"icmp-fqdn", (*Tests).TestEgressIcmpFqdn},
 	{"icmp-cidr", (*Tests).TestEgressIcmpCidr},
@@ -1646,6 +1647,51 @@ egressDeny:
 		withAssertions(
 			httpAllowed("http://target-allow:80/", "egress-deny-port: HTTP port 80 allowed"),
 			networkDenied("https://target-allow:443/", "egress-deny-port: HTTPS port 443 denied by egressDeny"),
+		),
+	).run(ctx)
+}
+
+// TestEgressDenyCidrPortZeroTcp verifies that an egressDeny rule with port 0
+// and the protocol TCP denies only TCP to its CIDR. The egress rule has no
+// toPorts, so it allows every protocol to target-deny and to target-b. HTTP
+// to target-deny fails on a port that no rule names, and ping to target-deny
+// passes. HTTP to target-b passes. The passed request shows that the
+// egressDeny rule, not the network of the test, stops the HTTP to
+// target-deny. The terrarium container resolves each placeholder to the
+// address of its target.
+//
+// The HTTP assertions run as UID 1000, because the firewall of a container
+// applies the policy only to that UID. The ping assertion runs as root, and
+// terrarium exec switches the ping to UID 1000.
+//
+//	dagger call -m ci/tests test-egress-deny-cidr-port-zero-tcp
+func (m *Tests) TestEgressDenyCidrPortZeroTcp(ctx context.Context) error {
+	return newTestCase("egress-deny-cidr-port-zero-tcp", `egress:
+  - toCIDR:
+      - "__TARGET_DENY_IP__/32"
+      - "__TARGET_B_IP__/32"
+egressDeny:
+  - toCIDR:
+      - "__TARGET_DENY_IP__/32"
+    toPorts:
+      - ports:
+          - port: "0"
+            protocol: TCP
+`,
+		targetService("target-deny", defaultNginxConf),
+		targetService("target-b", defaultNginxConf),
+		withConfigReplacements(map[string]string{
+			"__TARGET_DENY_IP__": "target-deny",
+			"__TARGET_B_IP__":    "target-b",
+		}),
+		withPackages("iputils-ping"),
+		withAssertions(
+			httpAllowed("http://target-b:80/", "egress-deny-cidr-port-zero-tcp: HTTP to target-b"),
+			networkDenied("http://target-deny:80/",
+				"egress-deny-cidr-port-zero-tcp: HTTP to target-deny denied by egressDeny"),
+		),
+		withRootAssertions(
+			pingAllowed("target-deny", "egress-deny-cidr-port-zero-tcp: ping to target-deny"),
 		),
 	).run(ctx)
 }

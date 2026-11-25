@@ -1538,6 +1538,39 @@ egressDeny:
 			networkDenied("https://target-allow:443/", "egress-deny-port: HTTPS port 443 denied by egressDeny"),
 		},
 	},
+	// An egressDeny rule with port 0 and the protocol TCP denies only
+	// TCP to its CIDR. The egress rule has no toPorts, so it allows
+	// every protocol to every IPv4 address. HTTP to target-deny fails
+	// on a port that no rule names, and ping to target-deny passes.
+	// HTTP to target-b on the second address of the remote host
+	// passes. The passed request shows that the egressDeny rule, not
+	// the network of the test, stops the HTTP to target-deny.
+	{
+		name: "vm-egress-deny-cidr-port-zero-tcp",
+		config: `egress:
+  - toCIDR:
+      - "0.0.0.0/0"
+egressDeny:
+  - toCIDR:
+      - "` + remoteHostAddress + `/32"
+    toPorts:
+      - ports:
+          - port: "0"
+            protocol: TCP
+`,
+		services: []serviceSpec{
+			remoteNginxService("target-deny", defaultNginxConf),
+			remoteNginxServiceOnSecondAddress("target-b", defaultNginxConf),
+		},
+		assertions: []assertion{
+			httpAllowed("http://target-b:80/", "egress-deny-cidr-port-zero-tcp: HTTP to target-b"),
+			networkDenied("http://target-deny:80/",
+				"egress-deny-cidr-port-zero-tcp: HTTP to target-deny denied by egressDeny"),
+		},
+		rootAssertions: []assertion{
+			pingAllowed("target-deny", "egress-deny-cidr-port-zero-tcp: ping to target-deny"),
+		},
+	},
 	{
 		name: "vm-entity-world-ipv4",
 		config: `egress:

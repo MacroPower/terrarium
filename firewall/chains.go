@@ -547,10 +547,12 @@ func addDenyCIDRChainsWithVerdict(
 // addDenyPortRules emits DROP rules on the parent chain for port-only
 // deny rules (no L3 selector). Under Cilium semantics, a deny rule
 // with only toPorts means "deny traffic to any destination on these
-// ports." A zero-value [config.ResolvedPortProto] (port 0, empty
-// protocol) means wildcard: deny all ports/protocols. The emitter
-// logs the first packet of each new flow that a DROP matches, with
-// the DenyIndex of its port.
+// ports." A [config.ResolvedPortProto] with port 0 and a protocol
+// denies every port of that protocol and no other protocol. A
+// zero-value [config.ResolvedPortProto] (port 0, empty protocol)
+// means wildcard: deny all ports/protocols. The emitter logs the
+// first packet of each new flow that a DROP matches, with the
+// DenyIndex of its port.
 func addDenyPortRules(
 	conn Conn, table *nftables.Table, parentChain *nftables.Chain,
 	ports []config.ResolvedDenyPort, uids UIDs, emitter logEmitter,
@@ -1182,8 +1184,10 @@ func addDenyPortNATAccept(
 
 // denyPortNATMatches returns the match expressions of one NAT ACCEPT
 // rule for each TCP port of the given port-only deny rules. The zero
-// [config.ResolvedPortProto] matches every TCP port. UDP ports add no
-// match, because the NAT chains send only TCP to Envoy.
+// [config.ResolvedPortProto] matches every TCP port, and so does a
+// [config.ResolvedPortProto] with port 0 and the protocol TCP. UDP
+// ports do not add a match, because the NAT chains send only TCP to
+// Envoy.
 func denyPortNATMatches(ports []config.ResolvedDenyPort) [][]expr.Any {
 	var matches [][]expr.Any
 
@@ -1193,8 +1197,8 @@ func denyPortNATMatches(ports []config.ResolvedDenyPort) [][]expr.Any {
 		var port []expr.Any
 
 		switch {
-		case pp.Port == 0 && pp.Protocol == "":
-			// Wildcard: every TCP port.
+		case pp.Port == 0 && (pp.Protocol == "" || pp.Protocol == config.ProtoTCP):
+			// Every TCP port: the zero pair, or port 0 for TCP.
 		case pp.Protocol == config.ProtoTCP:
 			port = matchDstPortOrRange(port16(pp.Port), port16(pp.EndPort))
 		default:

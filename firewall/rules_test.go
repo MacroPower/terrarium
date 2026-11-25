@@ -1395,6 +1395,23 @@ func TestApplyRules_DenyPortOnly_SkipsNAT(t *testing.T) {
 			deny:   []config.Port{{Port: "0"}},
 			want:   []string{""},
 		},
+		"every TCP port": {
+			egress: []config.EgressRule{fqdn443},
+			deny:   []config.Port{{Port: "0", Protocol: "TCP"}},
+			want:   []string{""},
+		},
+		"every UDP port": {
+			egress: []config.EgressRule{fqdn443},
+			deny:   []config.Port{{Port: "0", Protocol: "UDP"}},
+		},
+		"every UDP port beside a TCP port": {
+			egress: []config.EgressRule{fqdn443},
+			deny: []config.Port{
+				{Port: "0", Protocol: "UDP"},
+				{Port: "443", Protocol: "TCP"},
+			},
+			want: []string{"443"},
+		},
 	}
 
 	modes := map[string]struct {
@@ -3752,6 +3769,272 @@ func TestApplyRules_CIDR_FilterProtocols(t *testing.T) {
 
 				assert.ElementsMatch(t, slices.Collect(maps.Keys(tc.want)), jumps,
 					"jumps of terrarium_output to the %sN chains", chainPrefix)
+			})
+		}
+	}
+}
+
+// denyRuleDesc describes rule i of a chain that holds the rules of
+// egressDeny rules. The description holds "deny" for a rule with the
+// deny verdict and "return" for a RETURN rule. It also holds the
+// transport protocol that the rule matches, its destination CIDR when
+// it matches one, and its destination port when it matches one. See
+// [ruleL4ProtoDesc] for the protocol. Another verdict fails the test.
+func denyRuleDesc(t *testing.T, chain string, i int, r *nftables.Rule, deny expr.VerdictKind) string {
+	t.Helper()
+
+	verdict, _ := ruleVerdict(r)
+
+	var kind string
+
+	switch verdict {
+	case deny:
+		kind = "deny"
+	case expr.VerdictReturn:
+		kind = "return"
+	default:
+		require.Failf(t, "unexpected verdict", "%s: rule %d has verdict %v", chain, i, verdict)
+	}
+
+	desc := kind + " " + ruleL4ProtoDesc(r)
+	if cidr := ruleDstCIDR(r); cidr != "" {
+		desc += " " + cidr
+	}
+
+	if ports := ruleDstPorts(r); ports != "" {
+		desc += " " + ports
+	}
+
+	return desc
+}
+
+func TestApplyRules_DenyCIDR_Protocols(t *testing.T) {
+	t.Parallel()
+
+	const cidr = "10.1.0.0/16"
+
+	toCIDR := func(toPorts ...config.PortRule) config.EgressDenyRule {
+		return config.EgressDenyRule{ToCIDR: []string{cidr}, ToPorts: toPorts}
+	}
+
+	ports := func(ports ...config.Port) config.PortRule {
+		return config.PortRule{Ports: ports}
+	}
+
+	// The rules that open each chain that nat_output jumps to.
+	loopback := []string{"return any 127.0.0.0/8", "return any ::1/128"}
+
+	tests := map[string]struct {
+		deny config.EgressDenyRule
+		// want holds the rules of each chain of the deny rule, in
+		// rule order. See denyRuleDesc.
+		want []string
+	}{
+		"rule without toPorts": {
+			deny: toCIDR(),
+			want: []string{"deny any " + cidr},
+		},
+		"toPorts entry without ports": {
+			deny: toCIDR(config.PortRule{}),
+			want: []string{"deny any " + cidr},
+		},
+		"TCP port": {
+			deny: toCIDR(ports(config.Port{Port: "443", Protocol: "TCP"})),
+			want: []string{"deny TCP " + cidr + " 443"},
+		},
+		"wildcard TCP port": {
+			deny: toCIDR(ports(config.Port{Port: "0", Protocol: "TCP"})),
+			want: []string{"deny TCP " + cidr},
+		},
+		"wildcard UDP port": {
+			deny: toCIDR(ports(config.Port{Port: "0", Protocol: "UDP"})),
+			want: []string{"deny UDP " + cidr},
+		},
+		"wildcard ANY port": {
+			deny: toCIDR(ports(config.Port{Port: "0", Protocol: "ANY"})),
+			want: []string{"deny TCP " + cidr, "deny UDP " + cidr},
+		},
+		"wildcard port without a protocol": {
+			deny: toCIDR(ports(config.Port{Port: "0"})),
+			want: []string{"deny TCP " + cidr, "deny UDP " + cidr},
+		},
+		"wildcard TCP port beside a UDP port": {
+			deny: toCIDR(ports(
+				config.Port{Port: "53", Protocol: "UDP"},
+				config.Port{Port: "0", Protocol: "TCP"},
+			)),
+			want: []string{"deny TCP " + cidr, "deny UDP " + cidr + " 53"},
+		},
+		"wildcard TCP port before an entry without ports": {
+			deny: toCIDR(ports(config.Port{Port: "0", Protocol: "TCP"}), config.PortRule{}),
+			want: []string{"deny any " + cidr},
+		},
+		"wildcard TCP port with except": {
+			deny: config.EgressDenyRule{
+				ToCIDRSet: []config.CIDRRule{{CIDR: cidr, Except: []string{"10.1.128.0/17"}}},
+				ToPorts:   []config.PortRule{ports(config.Port{Port: "0", Protocol: "TCP"})},
+			},
+			want: []string{"return TCP 10.1.128.0/17", "deny TCP " + cidr},
+		},
+	}
+
+	modes := map[string]struct {
+		uids firewall.UIDs
+		// chains holds the chains that the firewall creates for the
+		// first deny rule with an IPv4 CIDR.
+		chains []string
+	}{
+		"container": {
+			uids:   testUIDs,
+			chains: []string{"deny_cidr_0", "deny_cidr_nat_0"},
+		},
+		"VM": {
+			uids:   testVMUIDs,
+			chains: []string{"deny_cidr_0", "deny_cidr_nat_0", "deny_cidr_nat_pre_0", "deny_cidr_tproxy4_0"},
+		},
+	}
+
+	for name, tc := range tests {
+		for modeName, mode := range modes {
+			t.Run(name+"/"+modeName, func(t *testing.T) {
+				t.Parallel()
+
+				// The allow rule opens every protocol to every IPv4
+				// address, so only the deny rule stops a packet.
+				cfg := &config.Config{
+					Egress:     egressRules(config.EgressRule{ToCIDR: []string{"0.0.0.0/0"}}),
+					EgressDeny: &[]config.EgressDenyRule{tc.deny},
+				}
+
+				rec := &ruleRecorder{}
+
+				err := firewall.ApplyRules(t.Context(), rec, cfg, mode.uids)
+				require.NoError(t, err)
+
+				var chains []string
+
+				for _, chain := range rec.chainNames() {
+					if strings.HasPrefix(chain, "deny_cidr_") {
+						chains = append(chains, chain)
+					}
+				}
+
+				assert.ElementsMatch(t, mode.chains, chains, "chains of the deny rule")
+
+				for _, chain := range chains {
+					// The filter chain drops the denied packets. Each
+					// other chain accepts them, so that they keep
+					// their destination and reach the filter chain.
+					deny := expr.VerdictAccept
+					if chain == "deny_cidr_0" {
+						deny = expr.VerdictDrop
+					}
+
+					var got []string
+
+					for i, r := range rec.rulesForChain(chain) {
+						got = append(got, denyRuleDesc(t, chain, i, r, deny))
+					}
+
+					want := tc.want
+					if chain == "deny_cidr_nat_0" {
+						want = slices.Concat(loopback, tc.want)
+					}
+
+					assert.Equal(t, want, got, "rules of %s", chain)
+				}
+			})
+		}
+	}
+}
+
+func TestApplyRules_DenyPortOnly_Protocols(t *testing.T) {
+	t.Parallel()
+
+	ports := func(ports ...config.Port) config.PortRule {
+		return config.PortRule{Ports: ports}
+	}
+
+	tests := map[string]struct {
+		toPorts []config.PortRule
+		// want holds the DROP rules that terrarium_output holds for
+		// the deny rule, in rule order. See denyRuleDesc.
+		want []string
+	}{
+		"toPorts entry without ports": {
+			toPorts: []config.PortRule{{}},
+			want:    []string{"deny any"},
+		},
+		"TCP port": {
+			toPorts: []config.PortRule{ports(config.Port{Port: "443", Protocol: "TCP"})},
+			want:    []string{"deny TCP 443"},
+		},
+		"wildcard TCP port": {
+			toPorts: []config.PortRule{ports(config.Port{Port: "0", Protocol: "TCP"})},
+			want:    []string{"deny TCP"},
+		},
+		"wildcard UDP port": {
+			toPorts: []config.PortRule{ports(config.Port{Port: "0", Protocol: "UDP"})},
+			want:    []string{"deny UDP"},
+		},
+		"wildcard ANY port": {
+			toPorts: []config.PortRule{ports(config.Port{Port: "0", Protocol: "ANY"})},
+			want:    []string{"deny TCP", "deny UDP"},
+		},
+		"wildcard port without a protocol": {
+			toPorts: []config.PortRule{ports(config.Port{Port: "0"})},
+			want:    []string{"deny TCP", "deny UDP"},
+		},
+		"wildcard TCP port beside a UDP port": {
+			toPorts: []config.PortRule{ports(
+				config.Port{Port: "53", Protocol: "UDP"},
+				config.Port{Port: "0", Protocol: "TCP"},
+			)},
+			want: []string{"deny TCP", "deny UDP 53"},
+		},
+		"wildcard TCP port before an entry without ports": {
+			toPorts: []config.PortRule{ports(config.Port{Port: "0", Protocol: "TCP"}), {}},
+			want:    []string{"deny any"},
+		},
+	}
+
+	modes := map[string]firewall.UIDs{
+		"container": testUIDs,
+		"VM":        testVMUIDs,
+	}
+
+	for name, tc := range tests {
+		for modeName, uids := range modes {
+			t.Run(name+"/"+modeName, func(t *testing.T) {
+				t.Parallel()
+
+				// The allow rule opens every protocol to every IPv4
+				// address, so only the deny rule stops a packet.
+				cfg := &config.Config{
+					Egress:     egressRules(config.EgressRule{ToCIDR: []string{"0.0.0.0/0"}}),
+					EgressDeny: &[]config.EgressDenyRule{{ToPorts: tc.toPorts}},
+				}
+
+				rec := &ruleRecorder{}
+
+				err := firewall.ApplyRules(t.Context(), rec, cfg, uids)
+				require.NoError(t, err)
+
+				var got []string
+
+				rules := rec.rulesForChain("terrarium_output")
+				for i, r := range rules {
+					if verdict, _ := ruleVerdict(r); verdict != expr.VerdictDrop {
+						continue
+					}
+
+					got = append(got, denyRuleDesc(t, "terrarium_output", i, r, expr.VerdictDrop))
+				}
+
+				// The last DROP of the chain is the terminal DROP for
+				// the packets that no rule allows.
+				require.NotEmpty(t, got, "terrarium_output must hold the terminal DROP")
+				assert.Equal(t, tc.want, got[:len(got)-1], "DROP rules of the deny rule in terrarium_output")
 			})
 		}
 	}
