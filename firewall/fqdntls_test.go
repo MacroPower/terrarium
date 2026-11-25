@@ -448,8 +448,6 @@ func TestApplyRules_FQDNTLSPreRoutingOtherRules(t *testing.T) {
 func TestApplyRules_FQDNServerNamesPortFilter(t *testing.T) {
 	t.Parallel()
 
-	const chainName = "terrarium_output"
-
 	fqdn := func(toPorts ...config.PortRule) config.EgressRule {
 		return config.EgressRule{
 			ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
@@ -461,25 +459,7 @@ func TestApplyRules_FQDNServerNamesPortFilter(t *testing.T) {
 		return config.PortRule{Ports: ports, ServerNames: []string{"allowed.example.com"}}
 	}
 
-	// udp returns the descriptions of the rules that accept UDP on a
-	// port to the first ipset pair.
-	udp := func(port string) []string {
-		return []string{
-			"UDP " + port + " established",
-			"UDP " + port + " " + config.FQDNSetName(0, false),
-			"UDP " + port + " " + config.FQDNSetName(0, true),
-		}
-	}
-
-	tcs := map[string]struct {
-		egress []config.EgressRule
-		// want describes each accept rule of terrarium_output, in
-		// rule order. A description holds the protocol and the port
-		// of the rule. It ends with "established" for a rule that
-		// matches the conntrack state, and with the set of every
-		// other rule.
-		want []string
-	}{
+	runFQDNPortFilterCases(t, map[string]fqdnPortFilterCase{
 		"port without a protocol": {
 			egress: []config.EgressRule{fqdn(sni(config.Port{Port: "443"}))},
 		},
@@ -498,7 +478,7 @@ func TestApplyRules_FQDNServerNamesPortFilter(t *testing.T) {
 				sni(config.Port{Port: "443"}, config.Port{Port: "8443"}),
 				config.PortRule{Ports: []config.Port{{Port: "443", Protocol: "UDP"}}},
 			)},
-			want: udp("443"),
+			want: fqdnUDPAccepts("443"),
 		},
 		// The rule with serverNames does not get an ipset pair, so
 		// the other rule has the first pair.
@@ -510,9 +490,41 @@ func TestApplyRules_FQDNServerNamesPortFilter(t *testing.T) {
 					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "8443"}}}},
 				},
 			},
-			want: udp("8443"),
+			want: fqdnUDPAccepts("8443"),
 		},
+	})
+}
+
+// fqdnPortFilterCase is one policy of [runFQDNPortFilterCases].
+type fqdnPortFilterCase struct {
+	egress []config.EgressRule
+	// want describes each accept rule of terrarium_output, in rule
+	// order. A description holds the protocol and the port of the
+	// rule. It ends with "established" for a rule that matches the
+	// conntrack state, and with the set of every other rule.
+	want []string
+}
+
+// fqdnUDPAccepts returns the descriptions of the rules that accept
+// UDP on a port to the first ipset pair, as the want field of
+// [fqdnPortFilterCase] holds them.
+func fqdnUDPAccepts(port string) []string {
+	return []string{
+		"UDP " + port + " established",
+		"UDP " + port + " " + config.FQDNSetName(0, false),
+		"UDP " + port + " " + config.FQDNSetName(0, true),
 	}
+}
+
+// runFQDNPortFilterCases applies the policy of each case in container
+// mode and in VM mode. It checks that terrarium_output holds only the
+// accept rules that the case describes, before the DROP that ends the
+// chain. It also checks that the table holds the first ipset pair
+// only when the case describes an accept rule.
+func runFQDNPortFilterCases(t *testing.T, tcs map[string]fqdnPortFilterCase) {
+	t.Helper()
+
+	const chainName = "terrarium_output"
 
 	modes := map[string]firewall.UIDs{
 		"container": testUIDs,

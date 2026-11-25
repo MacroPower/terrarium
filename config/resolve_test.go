@@ -1865,6 +1865,101 @@ func TestResolveFQDNNonTCPPorts(t *testing.T) {
 				}},
 			},
 		},
+		// An entry with HTTP rules allows only HTTP requests over TCP,
+		// so its port without a protocol does not expand to UDP.
+		"HTTP port without a protocol returns nil": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{{
+					Ports: []config.Port{{Port: "443"}},
+					Rules: &config.L7Rules{HTTP: []config.HTTPRule{{Method: "GET"}}},
+				}},
+			})},
+		},
+		"HTTP port with TCP returns nil": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{{
+					Ports: []config.Port{{Port: "443", Protocol: "TCP"}},
+					Rules: &config.L7Rules{HTTP: []config.HTTPRule{{Method: "GET"}}},
+				}},
+			})},
+		},
+		"HTTP port range without a protocol returns nil": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{{
+					Ports: []config.Port{{Port: "8000", EndPort: 8010}},
+					Rules: &config.L7Rules{HTTP: []config.HTTPRule{{Method: "GET"}}},
+				}},
+			})},
+		},
+		// An entry with an empty list of HTTP rules has no HTTP
+		// rules, so its port without a protocol stands for ANY.
+		"port without a protocol beside an empty HTTP list": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{{
+					Ports: []config.Port{{Port: "443"}},
+					Rules: &config.L7Rules{},
+				}},
+			})},
+			want: []config.FQDNRulePorts{
+				{RuleIndex: 0, Ports: []config.ResolvedOpenPort{{Port: 443, Protocol: "UDP"}}},
+			},
+		},
+		"HTTP port beside a UDP entry of the same rule": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{
+					{
+						Ports: []config.Port{{Port: "443"}, {Port: "8443"}},
+						Rules: &config.L7Rules{HTTP: []config.HTTPRule{{Method: "GET"}}},
+					},
+					{Ports: []config.Port{{Port: "443", Protocol: "UDP"}}},
+				},
+			})},
+			want: []config.FQDNRulePorts{
+				{RuleIndex: 0, Ports: []config.ResolvedOpenPort{{Port: 443, Protocol: "UDP"}}},
+			},
+		},
+		"HTTP port beside the same port without HTTP rules": {
+			cfg: &config.Config{Egress: egressRules(config.EgressRule{
+				ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+				ToPorts: []config.PortRule{
+					{
+						Ports: []config.Port{{Port: "443"}},
+						Rules: &config.L7Rules{HTTP: []config.HTTPRule{{Method: "GET"}}},
+					},
+					{Ports: []config.Port{{Port: "443"}}},
+				},
+			})},
+			want: []config.FQDNRulePorts{
+				{RuleIndex: 0, Ports: []config.ResolvedOpenPort{{Port: 443, Protocol: "UDP"}}},
+			},
+		},
+		// The rule with HTTP rules does not get an ipset pair, so the
+		// rule after it has the first pair.
+		"rule index skips a rule with HTTP rules on each port": {
+			cfg: &config.Config{Egress: egressRules(
+				config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "a.example.com"}},
+					ToPorts: []config.PortRule{{
+						Ports: []config.Port{{Port: "443"}},
+						Rules: &config.L7Rules{HTTP: []config.HTTPRule{{Method: "GET"}}},
+					}},
+				},
+				config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "b.example.com"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "8080"}}}},
+				},
+			)},
+			want: []config.FQDNRulePorts{
+				{RuleIndex: 0, EgressIndex: 1, Ports: []config.ResolvedOpenPort{
+					{Port: 8080, Protocol: "UDP", EgressIndex: 1},
+				}},
+			},
+		},
 	}
 
 	for name, tt := range tests {
@@ -2749,6 +2844,43 @@ func TestCompileFQDNPatterns(t *testing.T) {
 						{
 							Ports:       []config.Port{{Port: "443"}},
 							ServerNames: []string{"allowed.example.com"},
+						},
+						{Ports: []config.Port{{Port: "443", Protocol: "UDP"}}},
+					},
+				}),
+			},
+			want:        []string{"both.example.com"},
+			wantIndices: []int{0},
+		},
+		// The port of an entry with HTTP rules stands for TCP, so the
+		// rule does not get an ipset pair.
+		"skips FQDN rules with HTTP rules on each port": {
+			cfg: config.Config{
+				Egress: egressRules(
+					config.EgressRule{
+						ToFQDNs: []config.FQDNSelector{{MatchName: "http.example.com"}},
+						ToPorts: []config.PortRule{{
+							Ports: []config.Port{{Port: "443"}},
+							Rules: &config.L7Rules{HTTP: []config.HTTPRule{{Method: "GET"}}},
+						}},
+					},
+					config.EgressRule{
+						ToFQDNs: []config.FQDNSelector{{MatchName: "udp.example.com"}},
+						ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "5353"}}}},
+					},
+				),
+			},
+			want:        []string{"udp.example.com"},
+			wantIndices: []int{0},
+		},
+		"keeps an FQDN rule with a UDP entry beside HTTP rules": {
+			cfg: config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "both.example.com"}},
+					ToPorts: []config.PortRule{
+						{
+							Ports: []config.Port{{Port: "443"}},
+							Rules: &config.L7Rules{HTTP: []config.HTTPRule{{Method: "GET"}}},
 						},
 						{Ports: []config.Port{{Port: "443", Protocol: "UDP"}}},
 					},

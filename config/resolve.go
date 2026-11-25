@@ -908,12 +908,15 @@ func (c *Config) ResolveOpenPortListeners(ctx context.Context) []int {
 // ruleHasNonTCPPorts reports whether an egress rule has any ports with
 // a non-TCP protocol (UDP or ANY which expands to UDP).
 //
-// The ports of a toPorts entry with serverNames do not count. Such an
-// entry allows only TLS connections over TCP with a listed server
-// name, so the empty protocol of its ports stands for TCP. Validation
-// rejects every other protocol beside serverNames.
+// The ports of a toPorts entry with serverNames or with HTTP rules do
+// not count. An entry with serverNames allows only TLS connections
+// over TCP with a listed server name. An entry with HTTP rules allows
+// only the HTTP requests over TCP that match one of them. So the
+// empty protocol of the ports of such an entry stands for TCP.
+// Validation rejects every other protocol beside serverNames and
+// beside HTTP rules.
 func ruleHasNonTCPPorts(rule EgressRule) bool {
-	for _, pr := range portRulesWithoutServerNames(rule.ToPorts) {
+	for _, pr := range portRulesWithoutServerNamesOrHTTP(rule.ToPorts) {
 		for _, p := range pr.Ports {
 			proto := normalizeProtocol(p.Protocol)
 			if proto != ProtoTCP {
@@ -937,13 +940,15 @@ func ruleHasNonTCPPorts(rule EgressRule) bool {
 // [Config.ResolvePorts] + Envoy). Returns nil when egress is
 // unrestricted, blocked, or has no FQDN rules with non-TCP ports.
 //
-// The ports of a result come only from the toPorts entries without
-// serverNames. An entry with serverNames allows only the TLS
-// connections over TCP with a listed server name, and the firewall
-// cannot read the server name. So a port of such an entry without a
-// protocol does not expand into a UDP entry. A rule that lists a port
-// without the protocol TCP only in such entries gets no result, and
-// RuleIndex does not count the rule.
+// The ports of a result come only from the toPorts entries that have
+// neither serverNames nor HTTP rules. An entry with serverNames
+// allows only the TLS connections over TCP with a listed server name.
+// An entry with HTTP rules allows only the HTTP requests over TCP
+// that match one of them. The firewall cannot read a server name or
+// an HTTP request. So a port of such an entry without a protocol does
+// not expand into a UDP entry. A rule that lists a port without the
+// protocol TCP only in such entries does not get a result. RuleIndex
+// does not count the rule.
 func (c *Config) ResolveFQDNNonTCPPorts(ctx context.Context) []FQDNRulePorts {
 	if c.IsEgressUnrestricted() {
 		return nil
@@ -967,7 +972,7 @@ func (c *Config) ResolveFQDNNonTCPPorts(ctx context.Context) []FQDNRulePorts {
 
 		var ports []ResolvedOpenPort
 
-		for _, pr := range portRulesWithoutServerNames(rules[ri].ToPorts) {
+		for _, pr := range portRulesWithoutServerNamesOrHTTP(rules[ri].ToPorts) {
 			for _, p := range pr.Ports {
 				resolved, err := ResolvePort(ctx, p.Port)
 				if err != nil || resolved == 0 {
@@ -1221,6 +1226,20 @@ func portRulesWithoutServerNames(portRules []PortRule) []PortRule {
 
 	for _, pr := range portRules {
 		if len(pr.ServerNames) == 0 {
+			result = append(result, pr)
+		}
+	}
+
+	return result
+}
+
+// portRulesWithoutServerNamesOrHTTP returns the entries of portRules
+// that have neither serverNames nor HTTP rules, in their order.
+func portRulesWithoutServerNamesOrHTTP(portRules []PortRule) []PortRule {
+	var result []PortRule
+
+	for _, pr := range portRulesWithoutServerNames(portRules) {
+		if pr.Rules == nil || len(pr.Rules.HTTP) == 0 {
 			result = append(result, pr)
 		}
 	}

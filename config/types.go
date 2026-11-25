@@ -439,7 +439,10 @@ type PortRule struct {
 	// Terrarium manages its own Envoy config and does not support
 	// user-specified listeners.
 	Listener any `yaml:"listener,omitempty"`
-	// Rules specifies optional L7 inspection rules.
+	// Rules specifies optional L7 inspection rules. HTTP rules
+	// require each port to have the protocol TCP or no protocol.
+	// With toFQDNs, a port without a protocol stands for TCP beside
+	// HTTP rules, so the entry does not allow UDP to the port.
 	Rules *L7Rules `yaml:"rules,omitempty"`
 	// Ports lists allowed destination ports.
 	Ports []Port `yaml:"ports,omitempty"`
