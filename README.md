@@ -1458,6 +1458,12 @@ both cases, their Envoy runs without access loggers, so Envoy does not connect
 to the socket. `terrarium proxy` starts Envoy a second time for that purpose,
 see [Use as a Claude Code proxy](#use-as-a-claude-code-proxy).
 
+Without the database, `terrarium init` and `terrarium daemon` also do not
+start the nflog reader. Their firewall rules then write the firewall log to
+the kernel log, as they do with `enabled: false`. With
+`logging.firewall.enabled: true`, they log a second warning, which says that
+they do not record the firewall log.
+
 A reload of the daemon does not open the database or bind the socket. To
 record the events again, remove the cause of the warning and restart the
 daemon or the proxy.
@@ -1482,12 +1488,12 @@ is true in the config of the start and in the new config.
 | `enabled` from `false` to `true`        | Not recorded, because no database runs | Written to the kernel log and not recorded |
 
 The daemon starts the nflog reader only when the config of its start sets both
-`enabled: true` and `logging.firewall.enabled: true`. Reloads do not start the
-reader. So a reload can set `logging.firewall.enabled: true` for a daemon
-without the reader. The firewall rules then write the firewall log to the
-kernel log, and the daemon does not record firewall events. The daemon logs a
-warning when the new config also sets `enabled: true`. To record the firewall
-events, restart the daemon.
+`enabled: true` and `logging.firewall.enabled: true`, and the database opens.
+Reloads do not start the reader. So a reload can set
+`logging.firewall.enabled: true` for a daemon without the reader. The firewall
+rules then write the firewall log to the kernel log, and the daemon does not
+record firewall events. The daemon logs a warning when the new config also
+sets `enabled: true`. To record the firewall events, restart the daemon.
 
 Envoy sends its events one time in each `flushIntervalMs`, and it does not
 send the events that it still holds when it stops. Terrarium therefore keeps

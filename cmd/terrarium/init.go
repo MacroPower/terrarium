@@ -354,7 +354,8 @@ func setupInfrastructure(ctx context.Context, usr *config.User, uids firewall.UI
 	// rules go live. Without it, early packets are silently
 	// dropped. Bind failure is fatal in daemon mode (vmMode=true)
 	// and tolerated in init mode. Without a reader, the log rules
-	// write to the kernel log.
+	// write to the kernel log. A start whose event store did not
+	// open does not bind a reader.
 	nflogReader, nflogCancel, err := openNflog(ctx, cfg, store, dnsCache, uids.VMMode)
 	if err != nil {
 		return nil, fmt.Errorf("opening nflog reader: %w", err)
@@ -607,10 +608,16 @@ func (inf *infra) heartbeatCounters(h *eventstore.Heartbeat) {
 // logs and returns (nil, nil, nil) so the per-container workload
 // still starts when CAP_NET_ADMIN is flaky.
 //
+// A nil store means that [openEventStore] did not open the event
+// store. A reader with a nil store discards each entry that the kernel
+// sends to its group. So openNflog does not bind a reader then. It
+// logs a warning and returns (nil, nil, nil) in both modes.
+//
 // The firewall rules of the caller follow the reader, see
-// [firewallLogOptions]. After a bind failure in init mode, the log
-// rules therefore write to the kernel log, and the store does not
-// receive firewall events.
+// [firewallLogOptions]. The function returns a nil reader without the
+// store and after a bind failure in init mode. The log rules then
+// write to the kernel log, and the store does not receive firewall
+// events.
 //
 // The returned [context.CancelFunc] stops the goroutine running
 // [Reader.Run].
@@ -619,6 +626,13 @@ func openNflog(
 	resolver nflog.Resolver, vmMode bool,
 ) (*nflog.Reader, context.CancelFunc, error) {
 	if !cfg.StatsEnabled() || !cfg.FirewallLoggingEnabled() {
+		return nil, nil, nil
+	}
+
+	if store == nil {
+		slog.WarnContext(ctx,
+			"stats: event store not open, firewall log written to the kernel log and not recorded")
+
 		return nil, nil, nil
 	}
 

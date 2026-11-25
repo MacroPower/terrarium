@@ -731,12 +731,12 @@ func warnStartupOnlyStatsChanges(ctx context.Context, bound boundStats, cfg *con
 }
 
 // warnFirewallLogNotRecorded logs a warning when cfg enables stats and
-// the firewall log, and the daemon records events without an nflog
-// reader. The daemon starts the reader only when the config of its
-// start enables both, and a reload does not start one. The rules of
-// the reload then write the firewall log to the kernel log, as
-// [infra.applyRules] describes. The store does not receive firewall
-// events until a restart.
+// the firewall log, the config of the daemon's start enabled stats,
+// and no nflog reader runs. The daemon starts the reader only when the
+// config of its start enables both and its event store opens. A reload
+// does not start one. The rules of the reload then write the firewall
+// log to the kernel log, as [infra.applyRules] describes. The store
+// does not receive firewall events until a restart.
 //
 // When stats was disabled at the start, [warnStartupOnlyStatsChanges]
 // logs the warning for a cfg that enables it.

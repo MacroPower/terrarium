@@ -19,10 +19,12 @@ import (
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"go.jacobcolvin.com/terrarium/accesslog"
 	"go.jacobcolvin.com/terrarium/certs"
 	"go.jacobcolvin.com/terrarium/config"
+	"go.jacobcolvin.com/terrarium/dnscache"
 	"go.jacobcolvin.com/terrarium/dnstest"
 	"go.jacobcolvin.com/terrarium/eventstore"
 	"go.jacobcolvin.com/terrarium/firewall"
@@ -860,6 +862,100 @@ func TestOpenStartAccessLog(t *testing.T) {
 
 			assert.Equal(t, accessLogMarkers, accessLogMarkersIn(t, usr.EnvoyConfigPath))
 			assert.Contains(t, string(bootstrap), "path: "+socket)
+		})
+	}
+}
+
+// TestOpenNflogWithoutEventStore replaces the default logger, which is
+// incompatible with t.Parallel().
+//
+// A start whose event store did not open must not bind the nflog
+// reader. Such a reader discards each entry that the kernel sends to
+// its group, and the log rules name the group whenever a reader runs.
+// The log rules of the start must therefore write to the kernel log,
+// where the firewall log stays readable.
+//
+//nolint:paralleltest // see comment above.
+func TestOpenNflogWithoutEventStore(t *testing.T) {
+	const warning = "firewall log written to the kernel log and not recorded"
+
+	tests := map[string]struct {
+		cfg    *config.Config
+		vmMode bool
+		// wantWarn is true when the config asks for firewall events in
+		// the store.
+		wantWarn bool
+	}{
+		"init": {
+			cfg:      reloadStatsConfig(true, true),
+			wantWarn: true,
+		},
+		// A daemon that binds the group returns a reader, or an error
+		// when the bind fails. This case therefore does not depend on
+		// the privileges of the test process.
+		"daemon": {
+			cfg:      reloadStatsConfig(true, true),
+			vmMode:   true,
+			wantWarn: true,
+		},
+		"stats disabled": {
+			cfg:    reloadStatsConfig(false, true),
+			vmMode: true,
+		},
+		"firewall log disabled": {
+			cfg:    reloadStatsConfig(true, false),
+			vmMode: true,
+		},
+	}
+
+	for name, tt := range tests {
+		//nolint:paralleltest // the subtests share the default logger.
+		t.Run(name, func(t *testing.T) {
+			logs := captureLogs(t)
+
+			cache := dnscache.New()
+			t.Cleanup(cache.Close)
+
+			reader, cancel, err := openNflog(t.Context(), tt.cfg, nil, cache, tt.vmMode)
+
+			t.Cleanup(func() {
+				if cancel != nil {
+					cancel()
+				}
+
+				if reader != nil {
+					assert.NoError(t, reader.Close())
+				}
+			})
+
+			require.NoError(t, err)
+			assert.Nil(t, reader)
+			assert.Nil(t, cancel)
+
+			if tt.wantWarn {
+				assert.Contains(t, logs.String(), "level=WARN")
+				assert.Contains(t, logs.String(), warning)
+			} else {
+				assert.NotContains(t, logs.String(), warning)
+			}
+
+			rec := &logRecorder{}
+
+			require.NoError(t, firewall.ApplyRules(t.Context(), rec, tt.cfg, firewall.UIDs{VMMode: tt.vmMode},
+				firewallLogOptions(reader, tt.cfg.StatsFirewallNFLogGroup())...))
+
+			if !tt.cfg.FirewallLoggingEnabled() {
+				assert.Empty(t, rec.logs)
+
+				return
+			}
+
+			require.NotEmpty(t, rec.logs)
+
+			for _, l := range rec.logs {
+				assert.Zero(t, l.Key&(1<<unix.NFTA_LOG_GROUP), "the log rule must write to the kernel log")
+				assert.Zero(t, l.Group)
+			}
 		})
 	}
 }
