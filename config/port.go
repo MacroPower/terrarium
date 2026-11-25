@@ -41,8 +41,9 @@ const CIDRCatchAllPort = 15003
 // PlainHTTPPort is the only port on which Envoy reads plain HTTP. It
 // handles every other port with a TLS listener, or with a listener
 // that forwards every connection. A port that a rule opens has such a
-// listener, see [Config.ResolveOpenPortListeners]. So has port 443 of
-// an unrestricted policy.
+// listener, see [Config.ResolveOpenPortListeners]. So have ports 443
+// and 80 of an unrestricted policy, under which Envoy does not read
+// plain HTTP on any port.
 const PlainHTTPPort = 80
 
 // CIDRHTTPPort is the Envoy listener port that handles the plain HTTP

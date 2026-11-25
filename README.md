@@ -895,35 +895,31 @@ catch-all TCP proxy does with a connection:
 
 Unrestricted policies allow every TCP connection, so their listeners of ports
 443 and 80 forward each connection to its original destination. That
-destination is the address that the client connected to. This table lists how
-Envoy handles the TCP of those ports under an unrestricted policy:
-
-| Port | Envoy listener                                  | Envoy reads for the access log                     |
-| ---- | ----------------------------------------------- | -------------------------------------------------- |
-| 443  | The listener of an open TCP port, on port 15443 | The server name of a TLS connection                |
-| 80   | HTTP forward, on port 15080                     | Each request of HTTP/1.1 and of HTTP/2 without TLS |
-
-The listener of port 443 is the listener of an [open TCP port](#open-tcp-ports).
+destination is the address that the client connected to. The listener of port
+443 listens on port 15443, and the listener of port 80 listens on port 15080.
 The firewall sends the TCP of both ports to those listeners for every
-destination address, and that includes each address of the host. The listeners
-read the first bytes that the client sends:
+destination address, and that includes each address of the host.
 
-- The listener of port 443 reads the server name of a TLS connection for the
-  access log. It does not resolve that name.
-- The listener of port 80 reads a connection as HTTP when its first bytes start
-  an HTTP/1.1 request or an HTTP/2 connection without TLS. Envoy then records
-  one HTTP event for each request of the connection. It sends each request to
-  the original destination of the connection and does not resolve the Host
-  header. So a request passes when its Host header names a host that DNS does
-  not resolve, such as a name from `/etc/hosts`. Envoy answers a request
-  without a Host header on such a connection with status 400.
-- The listener of port 80 forwards the bytes of every other connection and
-  records one TCP event for it. Those connections include each connection whose
-  first bytes start an HTTP/1.0 request. So an HTTP/1.0 request without a Host
-  header reaches the server.
-- Each of the two listeners waits at most one second for those bytes. So in a
-  protocol where the server sends first, such as SMTP, Envoy connects to the
-  server one second after the client connects to Envoy.
+Each of the two listeners works like the listener of an
+[open TCP port](#open-tcp-ports) other than 80. It forwards each connection via
+the `original_dst` cluster, whether or not the connection is TLS. So port 80 of
+an unrestricted policy does not get the HTTP forward listener that an open TCP
+port 80 of a filtered policy gets.
+
+The two listeners forward the bytes of each connection and do not change them:
+
+- Envoy does not read HTTP on either port. So an HTTP request on port 80
+  reaches the server as the client sent it, as it does on every other port.
+  Envoy does not change the path, the header fields, or the HTTP version of the
+  request, and Envoy does not answer the request itself.
+- Envoy records one TCP event for each connection. It does not record an HTTP
+  event for a request on port 80. So the event store does not hold the host,
+  the path, or the status of that request.
+- Each listener reads the server name of a TLS connection for the access log.
+  It does not resolve that name.
+- Each listener waits at most one second for the first bytes that the client
+  sends. So in a protocol where the server sends first, such as SMTP, Envoy
+  connects to the server one second after the client connects to Envoy.
 
 Under an unrestricted policy, the listeners on ports 15001, 15080, and 15443
 forward a connection to its original destination. The original destination of
@@ -944,7 +940,7 @@ a TCP reset. The reject rules have these effects:
 Each `tcpForwards` entry gets a listener at ProxyPortBase (15000) + port that
 forwards every connection to the host of the entry. The listener of an entry on
 port 443 replaces the listener of port 443 on port 15443. The listener of an
-entry on port 80 replaces the HTTP forward listener on port 15080. The `output`
+entry on port 80 replaces the listener of port 80 on port 15080. The `output`
 chain of an unrestricted policy does not reject the TCP of Envoy to the port of
 a listener that an entry replaced.
 

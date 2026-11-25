@@ -920,8 +920,10 @@ func (m *Tests) TestEgressMultipleRules(ctx context.Context) error {
 // traffic is unrestricted. The policy allows every TCP connection, so plain
 // HTTP passes on port 443 and TLS passes on port 80. Envoy forwards those
 // connections to their original destination. Envoy also forwards the HTTP of
-// port 80 to the original destination of its connection. So a request passes
-// when its Host header names a host that DNS does not resolve.
+// port 80 to the original destination of its connection, and it does not
+// read the requests. So a request passes when its Host header names a host
+// that DNS does not resolve. A request whose path holds an escaped slash
+// reaches the server, and an HTTP proxy that normalizes paths redirects it.
 //
 //	dagger call -m ci/tests test-egress-unrestricted
 func (m *Tests) TestEgressUnrestricted(ctx context.Context) error {
@@ -939,6 +941,8 @@ func (m *Tests) TestEgressUnrestricted(ctx context.Context) error {
 			httpAllowed("https://target-swapped:80/", "unrestricted: TLS to port 80"),
 			l7BodyWithHeader("http://target-allow:80/", "GET", "Host: unresolved.invalid", "OK",
 				"unrestricted: HTTP with a Host header that DNS does not resolve reaches target-allow"),
+			l7Allowed("http://target-allow:80/x%2Fy", "GET", "OK",
+				"unrestricted: HTTP with an escaped slash in its path reaches target-allow"),
 		),
 	).run(ctx)
 }

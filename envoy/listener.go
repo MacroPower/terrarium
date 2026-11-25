@@ -320,7 +320,7 @@ func BuildHTTPForwardListener(
 	rules []config.ResolvedRule, open bool, accessLog []AccessLog, transparent bool,
 ) Listener {
 	hcm := buildHTTPForwardHCM(
-		httpForwardName, rules, nil, hostOpenCluster(open), false, accessLog, sharedDNSCacheConfig,
+		httpForwardName, rules, nil, open, false, accessLog, sharedDNSCacheConfig,
 	)
 
 	return Listener{
@@ -333,144 +333,14 @@ func BuildHTTPForwardListener(
 	}
 }
 
-// hostOpenCluster returns the openCluster argument of
-// [buildHTTPForwardHCM] for a listener that forwards each request to
-// the server that its Host header names. The result is empty when open
-// is false, so the connection manager then allows only the requests
-// that its rules allow.
-func hostOpenCluster(open bool) string {
-	if open {
-		return dynamicForwardProxyCluster
-	}
-
-	return ""
-}
-
-// connectionManagerProtocols returns the application protocols of the
-// connections that the HTTP connection manager of the listener of
-// [BuildUnrestrictedHTTPListener] serves. They name HTTP/1.1 and
-// HTTP/2 without TLS.
-//
-// The result leaves out "http/1.0". An HTTP connection manager answers
-// an HTTP/1.0 request without a Host header with status 400, and an
-// unrestricted policy allows that request.
-func connectionManagerProtocols() []string {
-	return []string{"http/1.1", "h2c"}
-}
-
-// httpInspectorListenerFilter returns the http_inspector listener
-// filter, which reads the first bytes that the client of a connection
-// sends. When those bytes start an HTTP request, the filter sets the
-// application protocol of the connection. The protocol is "http/1.0"
-// for HTTP/1.0, "http/1.1" for HTTP/1.1, and "h2c" for HTTP/2 without
-// TLS. A filter chain match of a listener selects a chain by that
-// protocol.
-func httpInspectorListenerFilter() NamedTyped {
-	return NamedTyped{
-		Name: "envoy.filters.listener.http_inspector",
-		TypedConfig: typeOnly{
-			AtType: "type.googleapis.com/envoy.extensions.filters.listener.http_inspector.v3.HttpInspector",
-		},
-	}
-}
-
 const (
-	// The name of the listener of [BuildUnrestrictedHTTPListener],
-	// and the stat prefix of its HTTP connection manager. It is also
-	// the name of the listener of [BuildHTTPForwardListener], which
-	// listens on the same port.
+	// The name of the listener of [BuildHTTPForwardListener], and the
+	// stat prefix of its HTTP connection manager.
 	httpForwardName = "http_forward"
 
-	// The port of the listeners with the name [httpForwardName].
+	// The port of the listener of [BuildHTTPForwardListener].
 	httpForwardPort = 15080
-
-	// The name of the filter chain of the listener of
-	// [BuildUnrestrictedHTTPListener] that serves HTTP.
-	httpChainName = "http"
 )
-
-// BuildUnrestrictedHTTPListener creates the listener for the TCP of
-// port 80 under an unrestricted policy. Such a policy allows every
-// TCP connection, whatever its protocol. So the listener forwards
-// each connection to its original destination, which is the address
-// that the client connected to. The name of the listener is
-// "http_forward", and it listens on the port of the listener of
-// [BuildHTTPForwardListener].
-//
-// The http_inspector listener filter reads the first bytes that the
-// client sends, and the listener selects one of two filter chains:
-//
-//   - A connection that starts with an HTTP/1.1 request or with the
-//     preface of HTTP/2 without TLS uses the chain with the name
-//     "http". Its HTTP connection manager forwards each request via
-//     the original_dst cluster, so each request has an HTTP access log
-//     entry. The connection manager does not read the Host header to
-//     find the upstream. So a request passes when no DNS server
-//     resolves the host of that header.
-//   - Every other connection uses the default filter chain, which
-//     forwards the bytes of the connection via the original_dst
-//     cluster. The stat prefix of its TCP proxy is "http_forward_tcp".
-//
-// A connection that starts with an HTTP/1.0 request uses the default
-// filter chain, see [connectionManagerProtocols]. So an HTTP/1.0
-// request without a Host header reaches the server. On a connection
-// that starts with an HTTP/1.1 request, the connection manager answers
-// each request without a Host header with status 400.
-//
-// The http_inspector waits for the first bytes from the client. In a
-// protocol where the server sends first, such as SMTP, the client
-// sends nothing until the server greets it. So the listener stops the
-// wait after [originalDstListenerFiltersTimeout] and forwards the
-// connection with the default filter chain.
-//
-// Both chains forward to every destination, and that includes the
-// listener itself. A connection that Envoy opens to the listener makes
-// Envoy forward that connection to the listener again. The firewall
-// must therefore reject the TCP of Envoy to the port of the listener
-// on each address of the host.
-//
-// The httpAL is the access log slice of the HTTP connection manager,
-// and tcpAL is the access log slice of the TCP proxy. When
-// transparent is true, the listener binds to [::] (dual-stack) with
-// IP_TRANSPARENT for VM mode. When transparent is false, the listener
-// binds to 127.0.0.1 and to [::1] for the traffic that nftables
-// redirects in container mode.
-func BuildUnrestrictedHTTPListener(httpAL, tcpAL []AccessLog, transparent bool) Listener {
-	hcm := buildHTTPForwardHCM(
-		httpForwardName, nil, nil, originalDstCluster, false, httpAL, sharedDNSCacheConfig,
-	)
-
-	return Listener{
-		Name:                             httpForwardName,
-		Address:                          &address{SocketAddress: listenSocketAddr(transparent, httpForwardPort)},
-		AdditionalAddresses:              listenAdditionalAddrs(transparent, httpForwardPort),
-		Transparent:                      transparent,
-		Freebind:                         listenFreebind(transparent),
-		ListenerFiltersTimeout:           originalDstListenerFiltersTimeout,
-		ContinueOnListenerFiltersTimeout: true,
-		ListenerFilters: []NamedTyped{
-			originalDstListenerFilter(),
-			httpInspectorListenerFilter(),
-		},
-		FilterChains: []filterChain{{
-			Name:             httpChainName,
-			FilterChainMatch: &filterChainMatch{ApplicationProtocols: connectionManagerProtocols()},
-			Filters:          []filter{hcm},
-		}},
-		DefaultFilterChain: &filterChain{
-			Name: originalDstChainName,
-			Filters: []filter{{
-				Name: tcpProxyFilterName,
-				TypedConfig: tcpProxyConfig{
-					AtType:     tcpProxyTypeURL,
-					StatPrefix: httpForwardName + "_tcp",
-					Cluster:    originalDstCluster,
-					AccessLog:  tcpAL,
-				},
-			}},
-		},
-	}
-}
 
 // BuildCIDRHTTPListener creates the HTTP listener that applies the
 // HTTP rules of the rules with toCIDR or toCIDRSet to the plain HTTP
@@ -532,7 +402,7 @@ func BuildCIDRHTTPListener(
 		chains = append(chains, filterChain{
 			FilterChainMatch: &filterChainMatch{PrefixRanges: ranges},
 			Filters: []filter{buildHTTPForwardHCM(
-				name, rules, &regions[i], "", false, accessLog, sharedDNSCacheConfig,
+				name, rules, &regions[i], false, false, accessLog, sharedDNSCacheConfig,
 			)},
 		})
 	}
@@ -576,8 +446,6 @@ const (
 	// The name of the filter chain that forwards each connection of
 	// one port of the listener of [BuildCIDRTLSListener] to its
 	// original destination. The name of the port comes before it.
-	// The default filter chain of the listener of
-	// [BuildUnrestrictedHTTPListener] has the name without a port.
 	originalDstChainName = "original_dst"
 
 	// The name of the filter chain of the listener of
@@ -789,30 +657,25 @@ func BuildFQDNTLSListener(
 
 // buildHTTPForwardHCM builds the host-header-routed HTTP connection
 // manager shared by the container-mode HTTP listeners
-// ([BuildHTTPForwardListener], [BuildUnrestrictedHTTPListener], and
-// [BuildCIDRHTTPListener]) and the proxy-mode internal HTTP listener
-// ([BuildInternalHTTPListener]).
+// ([BuildHTTPForwardListener] and [BuildCIDRHTTPListener]) and the
+// proxy-mode internal HTTP listener ([BuildInternalHTTPListener]).
 // When denyUnmatched is true, hosts outside the allowlist receive an
 // explicit 403 instead of Envoy's default 404; proxy mode uses this so
 // denied plain-HTTP requests are distinguishable from missing routes.
 //
-// When openCluster is not empty, the connection manager allows every
-// request. Its virtual host with the name "open" takes each request
-// whose Host header does not match a domain of rules. It forwards the
-// request to the cluster with the name openCluster. With
-// [dynamicForwardProxyCluster], the request goes to the server that its
-// Host header names. With [originalDstCluster], the request goes to
-// the original destination of its connection, whatever its Host header
-// names. The connection manager leaves the virtual host out when a
-// rule of rules has the domain "*". The virtual host of that rule then
-// takes each of those requests.
+// When open is true, the connection manager allows every request. Its
+// virtual host with the name "open" takes each request whose Host
+// header does not match a domain of rules. It forwards the request to
+// the server that the Host header names. The connection manager leaves
+// the virtual host out when a rule of rules has the domain "*". The
+// virtual host of that rule then takes each of those requests.
 //
 // When cidr is not nil and has HTTP rules or the AllowAll field, the
 // connection manager has one more virtual host, see
 // [buildCIDRVirtualHost]. That virtual host takes each request whose
 // Host header does not match a domain of rules. The connection manager
-// leaves it out when openCluster is not empty, and when a rule of rules
-// has the domain "*", because every request then passes.
+// leaves it out when open is true, and when a rule of rules has the
+// domain "*", because every request then passes.
 //
 // The connection manager removes the port and the trailing dot of the
 // host from the Host header of each request before it matches the
@@ -840,8 +703,7 @@ func buildHTTPForwardHCM(
 	statPrefix string,
 	rules []config.ResolvedRule,
 	cidr *config.CIDRHTTPRegion,
-	openCluster string,
-	denyUnmatched bool,
+	open, denyUnmatched bool,
 	accessLog []AccessLog,
 	dnsCache dnsCacheConfig,
 ) filter {
@@ -854,8 +716,6 @@ func buildHTTPForwardHCM(
 	hasCatchAll := slices.ContainsFunc(vhosts, func(vh virtualHost) bool {
 		return slices.Contains(vh.Domains, "*")
 	})
-
-	open := openCluster != ""
 
 	// The connection manager needs the RBAC filter that enforces the
 	// label depth of the wildcard domains of rules. It does not need
@@ -876,7 +736,7 @@ func buildHTTPForwardHCM(
 		openRoute := route{
 			Match: routeMatch{Prefix: "/"},
 			Route: &routeAction{
-				Cluster: openCluster,
+				Cluster: dynamicForwardProxyCluster,
 				Timeout: routeTimeout1h,
 			},
 		}
@@ -1040,11 +900,10 @@ func BuildCatchAllTCPListener(listenPort int, open bool, accessLog []AccessLog, 
 }
 
 // originalDstListenerFiltersTimeout is how long the listener filters
-// of the listeners of [BuildCIDRCatchAllListener],
-// [BuildOpenPortListener], and [BuildUnrestrictedHTTPListener] wait
-// for the client to send data. A connection in a protocol where the
-// server sends first waits this long before Envoy connects to the
-// server.
+// of the listeners of [BuildCIDRCatchAllListener] and
+// [BuildOpenPortListener] wait for the client to send data. A
+// connection in a protocol where the server sends first waits this
+// long before Envoy connects to the server.
 const originalDstListenerFiltersTimeout = "1s"
 
 // BuildCIDRCatchAllListener creates a TCP proxy [Listener] that
@@ -1084,12 +943,17 @@ func BuildCIDRCatchAllListener(listenPort int, accessLog []AccessLog, transparen
 // policy, the firewall must therefore send TCP to the listener only
 // when its destination is an address that the host does not own.
 //
-// The listener also serves port 443 of an unrestricted policy, which
-// allows every TCP connection. The firewall then sends the TCP of the
-// port to the listener for every destination address. A connection
-// that Envoy opens to the listener makes Envoy forward that
-// connection to the listener again. So the firewall must reject the
-// TCP of Envoy to listenPort of each address of the host.
+// The listener also serves ports 443 and 80 of an unrestricted policy,
+// which allows every TCP connection. The firewall then sends the TCP
+// of the port to the listener for every destination address. A
+// connection that Envoy opens to the listener makes Envoy forward
+// that connection to the listener again. So the firewall must reject
+// the TCP of Envoy to listenPort of each address of the host.
+//
+// The listener does not read HTTP. It forwards the bytes of an HTTP
+// connection as it forwards the bytes of every other connection. So
+// each request reaches the server as the client sent it, and the
+// access log holds one TCP entry for the connection.
 //
 // The listener has the listener filters and the timeout of the
 // listener of [BuildCIDRCatchAllListener]. So it also forwards a

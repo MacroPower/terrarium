@@ -149,8 +149,7 @@ func addOutputGuardMark(conn Conn, table *nftables.Table, chain *nftables.Chain)
 // an unrestricted policy. They are the ports of these listeners:
 //
 //   - The catch-all TCP listener on [config.CatchAllProxyPort].
-//   - The listener of port 80 on [config.ProxyPortBase] plus 80, whose
-//     default filter chain forwards each connection that is not HTTP.
+//   - The listener of port 80 on [config.ProxyPortBase] plus 80.
 //   - The listener of port 443 on [config.ProxyPortBase] plus 443.
 //
 // The listener of a TCP forward on port 80 or on port 443 replaces the
@@ -956,10 +955,10 @@ func fqdnTLSRedirectMatches(rules []config.CatchAllFQDNRule, sets map[int]setRef
 // addUnrestrictedNAT creates a NAT chain for unrestricted mode that
 // redirects port 80, 443, TCPForward, and catch-all TCP traffic
 // through Envoy for centralized access logging. The listeners of
-// Envoy for ports 80 and 443 forward each connection that they do not
-// read as HTTP or as TLS to its original destination. So the rules of
-// those ports match TCP to every address, and that includes each
-// address of the host.
+// Envoy for ports 80 and 443 forward each connection to its original
+// destination, whatever its protocol. So the rules of those ports
+// match TCP to every address, and that includes each address of the
+// host.
 func addUnrestrictedNAT(conn Conn, table *nftables.Table, cfg *config.Config, uids UIDs) {
 	natChain := conn.AddChain(&nftables.Chain{
 		Name:     chainNATOutput,
@@ -987,8 +986,9 @@ func addUnrestrictedNAT(conn Conn, table *nftables.Table, cfg *config.Config, ui
 	// policy-evaluated traffic and send it to the local DNS proxy.
 	addDNSRedirect(conn, table, natChain, uids)
 
-	// 1. Port 80 -> the listener that reads HTTP, or the listener of
-	// a TCPForward on port 80, which listens on the same port.
+	// 1. Port 80 -> the listener that forwards each connection to its
+	// original destination, or the listener of a TCPForward on port
+	// 80, which listens on the same port.
 	conn.AddRule(&nftables.Rule{
 		Table: table, Chain: natChain,
 		Exprs: flatExprs(

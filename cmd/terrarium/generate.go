@@ -360,9 +360,8 @@ func (a alsConfig) tcpListenerLog(logName string) []envoy.AccessLog {
 // SNI, port 80 by HTTP Host header. Domains with path restrictions
 // are MITM'd via TLS termination using certs from certsDir. Each
 // [config.TCPForward] entry creates a plain TCP proxy listener with a
-// STRICT_DNS cluster. The listener of a TCP forward on port 443
-// replaces the listener of port 443. The listener of a TCP forward on
-// port 80 replaces the HTTP forward listener. The firewall redirects
+// STRICT_DNS cluster. The listener of a TCP forward on port 443 or on
+// port 80 replaces the listener of that port. The firewall redirects
 // the TCP of each of those ports to one listener port. Envoy rejects
 // a bootstrap that holds two listeners on one address.
 //
@@ -377,17 +376,14 @@ func (a alsConfig) tcpListenerLog(logName string) []envoy.AccessLog {
 // the server that its Host header names.
 //
 // An unrestricted policy allows every TCP connection, so its bootstrap
-// does not hold a listener that reads only TLS or only HTTP. The
-// listener of port 443 is the listener of an open port, which forwards
-// every connection to its original destination. The listener of port
-// 80 is the listener of [envoy.BuildUnrestrictedHTTPListener], which
-// also forwards every connection to its original destination. Its
-// HTTP connection manager serves HTTP/1.1 and HTTP/2 without TLS, so
-// each of those requests has an HTTP access log entry. The Host
-// header of a request does not select the server there. The firewall
-// sends the TCP of both ports to those listeners for every destination
-// address. It rejects the TCP of Envoy to their ports on each address
-// of the host.
+// does not hold a listener that reads TLS or HTTP to select the
+// server or to apply a rule. The listeners of ports 443 and 80 are
+// listeners of an open port, which forward the bytes of every
+// connection to its original destination. So an HTTP request on port
+// 80 reaches the server as the client sent it, and the access log
+// holds one TCP entry for its connection. The firewall sends the TCP
+// of both ports to those listeners for every destination address. It
+// rejects the TCP of Envoy to their ports on each address of the host.
 //
 // When a rule with toCIDR or toCIDRSet applies HTTP rules on port 80,
 // the bootstrap holds the listener of [envoy.BuildCIDRHTTPListener] on
@@ -482,7 +478,9 @@ func generateEnvoyBootstrap(
 	// In non-blocked modes, build the listeners of ports 443 and 80
 	// and the catch-all TCP listener for centralized access logging.
 	// The listener of port 443 forwards every connection when a rule
-	// opens the port, and when the policy is unrestricted.
+	// opens the port, and when the policy is unrestricted. The
+	// listener of port 80 forwards every connection when the policy
+	// is unrestricted.
 	//
 	// A TCP forward on port 443 or on port 80 takes the place of the
 	// listener of that port. Its listener has the same port, which is
@@ -503,8 +501,7 @@ func generateEnvoyBootstrap(
 	}
 
 	if unrestricted && !forwardPortSet[80] {
-		listeners = append(listeners, envoy.BuildUnrestrictedHTTPListener(
-			als.httpListenerLog("http_forward"), als.tcpListenerLog("http_forward_tcp"), vmMode))
+		listeners = append(listeners, buildOpenPortListener(config.PlainHTTPPort, als, vmMode))
 	}
 
 	if !blocked && !unrestricted && !forwardPortSet[80] {
@@ -670,8 +667,8 @@ func needsCIDRCatchAllListener(cfg *config.Config) bool {
 }
 
 // buildOpenPortListener creates the listener of a TCP port of
-// [config.Config.ResolveOpenPortListeners], and the listener of port
-// 443 of an unrestricted policy. The listener forwards every
+// [config.Config.ResolveOpenPortListeners], and the listeners of ports
+// 443 and 80 of an unrestricted policy. The listener forwards every
 // connection to its original destination. It listens on
 // [config.ProxyPortBase] plus the port, where the firewall redirects
 // the TCP of the port.

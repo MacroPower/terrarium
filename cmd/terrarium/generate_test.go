@@ -1473,10 +1473,10 @@ func TestGenerateEnvoyFromConfig(t *testing.T) {
 		"nil egress produces open listeners": {
 			cfg: &config.Config{},
 			want: []string{
-				"open_port_443", "http_forward", "http_forward_tcp", "catch_all_tcp",
+				"open_port_443", "open_port_80", "catch_all_tcp",
 				"original_dst", "dynamic_forward_proxy_cluster",
 			},
-			notWant: []string{"tls_passthrough"},
+			notWant: []string{"tls_passthrough", "http_forward", "http_connection_manager"},
 		},
 		"empty egress produces blocked output": {
 			cfg: &config.Config{Egress: egressRules()},
@@ -1494,10 +1494,10 @@ func TestGenerateEnvoyFromConfig(t *testing.T) {
 			},
 			want: []string{
 				"tcp_forward_22", "github.com", "STRICT_DNS",
-				"open_port_443", "http_forward", "http_forward_tcp", "catch_all_tcp",
+				"open_port_443", "open_port_80", "catch_all_tcp",
 				"original_dst", "dynamic_forward_proxy_cluster",
 			},
-			notWant: []string{"tls_passthrough"},
+			notWant: []string{"tls_passthrough", "http_forward", "http_connection_manager"},
 		},
 		"empty rule with FQDN+L7 generates FQDN listeners": {
 			cfg: &config.Config{Egress: egressRules(
@@ -2310,10 +2310,6 @@ type bootstrapListener struct {
 	// Chains holds the first network filter of each filter chain of
 	// the listener, in the order of the chains.
 	Chains []bootstrapChain
-	// Default is the first network filter of the default filter
-	// chain of the listener. It is the zero value when the listener
-	// has no default filter chain.
-	Default bootstrapChain
 	// Port is the port of the address of the listener.
 	Port int
 	// DefaultChain reports whether the listener has a default filter
@@ -2378,15 +2374,6 @@ func bootstrapListeners(t *testing.T, conf string) map[string]bootstrapListener 
 				Filter:  fc.Filters[0].Name,
 				Cluster: fc.Filters[0].TypedConfig.Cluster,
 			})
-		}
-
-		if fc := l.DefaultFilterChain; fc != nil {
-			require.NotEmpty(t, fc.Filters, "filters of the default filter chain of listener %s", l.Name)
-
-			got.Default = bootstrapChain{
-				Filter:  fc.Filters[0].Name,
-				Cluster: fc.Filters[0].TypedConfig.Cluster,
-			}
 		}
 
 		listeners[l.Name] = got
@@ -2521,17 +2508,15 @@ func TestGenerateEnvoyFromConfigOpenPortListener(t *testing.T) {
 // TestGenerateEnvoyFromConfigUnrestrictedListeners checks the
 // listeners of ports 443 and 80 in the bootstrap of an unrestricted
 // policy. Such a policy allows every TCP connection. So each of the
-// two listeners forwards every connection to its original
-// destination.
+// two listeners is the listener of an open port, which forwards the
+// bytes of every connection to its original destination. Both
+// listeners stop the wait of their listener filters, so that a server
+// can send first.
 //
-// The listener of port 443 is the listener of an open port. The
-// listener of port 80 has a chain with an HTTP connection manager and
-// a default chain. The first chain takes the connections that the
-// http_inspector listener filter reads as HTTP/1.1 or as HTTP/2, and
-// the default chain takes every other connection. The routes of the
-// connection manager forward to the original destination, so the Host
-// header of a request does not select the server. Both listeners stop
-// the wait of their listener filters, so that a server can send first.
+// No listener of the bootstrap holds an HTTP connection manager. That
+// filter changes the requests that it forwards, and it answers some
+// requests itself. So an HTTP request on port 80 reaches the server
+// as the client sent it, as it does on every other port.
 func TestGenerateEnvoyFromConfigUnrestrictedListeners(t *testing.T) {
 	t.Parallel()
 
@@ -2550,55 +2535,34 @@ func TestGenerateEnvoyFromConfigUnrestrictedListeners(t *testing.T) {
 			got := bootstrapListeners(t, conf)
 
 			assert.NotContains(t, got, "tls_passthrough")
+			assert.NotContains(t, got, "http_forward")
 
 			tcpProxy := bootstrapChain{Filter: "envoy.filters.network.tcp_proxy", Cluster: "original_dst"}
 
-			require.Contains(t, got, "open_port_443")
-			assert.Equal(t, bootstrapListener{
-				Chains: []bootstrapChain{tcpProxy},
-				Port:   15443,
-			}, got["open_port_443"])
-
-			require.Contains(t, got, "http_forward")
-			assert.Equal(t, bootstrapListener{
-				Chains:       []bootstrapChain{{Filter: "envoy.filters.network.http_connection_manager"}},
-				Default:      tcpProxy,
-				Port:         15080,
-				DefaultChain: true,
-			}, got["http_forward"])
-
 			text := bootstrapListenerYAML(t, conf)
 
-			for name, want := range map[string][]string{
-				"open_port_443": {
+			for name, port := range map[string]int{
+				"open_port_443": 15443,
+				"open_port_80":  15080,
+			} {
+				require.Contains(t, got, name)
+				assert.Equal(t, bootstrapListener{
+					Chains: []bootstrapChain{tcpProxy},
+					Port:   port,
+				}, got[name])
+
+				for _, part := range []string{
 					"envoy.filters.listener.original_dst",
 					"envoy.filters.listener.tls_inspector",
-				},
-				"http_forward": {
-					"envoy.filters.listener.original_dst",
-					"envoy.filters.listener.http_inspector",
-					"application_protocols:\n",
-					"- http/1.1\n",
-					"- h2c\n",
-					"name: open\n",
-				},
-			} {
-				for _, part := range append(want,
 					"listener_filters_timeout: 1s\n",
 					"continue_on_listener_filters_timeout: true\n",
-				) {
+				} {
 					assert.Contains(t, text[name], part, "listener %s", name)
 				}
 			}
 
-			// The connection manager answers an HTTP/1.0 request
-			// without a Host header with status 400, so its chain
-			// does not take HTTP/1.0. No route of the listener
-			// resolves the Host header of a request.
-			assert.NotContains(t, text["http_forward"], "http/1.0")
-			assert.NotContains(t, text["http_forward"], "dynamic_forward_proxy_cluster")
-			assert.Equal(t, 3, strings.Count(text["http_forward"], "cluster: original_dst\n"),
-				"the two routes of the connection manager and the TCP proxy")
+			assert.NotContains(t, conf, "http_connection_manager")
+			assert.NotContains(t, conf, "http_inspector")
 		})
 	}
 }
@@ -3343,9 +3307,6 @@ func TestGenerateEnvoyFromConfigOriginalDstListenersLoad(t *testing.T) {
 		},
 	)}
 
-	// The listener of port 80 of an unrestricted policy holds the
-	// http_inspector listener filter and a filter chain match on the
-	// application protocol. No other listener holds them.
 	unrestricted := &config.Config{}
 
 	// The subtests share the policies and run in parallel, and the
@@ -3408,11 +3369,11 @@ func TestGenerateEnvoyFromConfigOriginalDstListenersLoad(t *testing.T) {
 		},
 		"unrestricted listeners in container mode": {
 			cfg:  unrestricted,
-			want: []string{"open_port_443", "http_forward", "catch_all_tcp"},
+			want: []string{"open_port_443", "open_port_80", "catch_all_tcp"},
 		},
 		"unrestricted listeners in VM mode": {
 			cfg:    unrestricted,
-			want:   []string{"open_port_443", "http_forward", "catch_all_tcp"},
+			want:   []string{"open_port_443", "open_port_80", "catch_all_tcp"},
 			vmMode: true,
 		},
 	}
@@ -3443,10 +3404,10 @@ func TestGenerateEnvoyFromConfigOriginalDstListenersLoad(t *testing.T) {
 
 // TestGenerateEnvoyFromConfigTCPForwardOnBuiltInPort checks the
 // bootstrap of a policy with a TCP forward on port 443 or on port 80.
-// The listener of the forward listens on the port of the TLS listener
-// or of the HTTP forward listener. So it takes the place of that
-// listener. Envoy does not load a bootstrap that holds two listeners
-// on one address.
+// The listener of the forward listens on the port of the listener of
+// port 443 or of port 80. So it takes the place of that listener.
+// Envoy does not load a bootstrap that holds two listeners on one
+// address.
 func TestGenerateEnvoyFromConfigTCPForwardOnBuiltInPort(t *testing.T) {
 	t.Parallel()
 
@@ -3496,18 +3457,18 @@ func TestGenerateEnvoyFromConfigTCPForwardOnBuiltInPort(t *testing.T) {
 		},
 		"port 443 without egress rules": {
 			policy:  "tcpForwards:\n" + forward(443),
-			want:    map[string]int{"tcp_forward_443": 15443, "http_forward": 15080},
-			notWant: []string{"tls_passthrough", "open_port_443"},
+			want:    map[string]int{"tcp_forward_443": 15443, "open_port_80": 15080},
+			notWant: []string{"tls_passthrough", "open_port_443", "http_forward"},
 		},
 		"port 80 without egress rules": {
 			policy:  "tcpForwards:\n" + forward(80),
 			want:    map[string]int{"tcp_forward_80": 15080, "open_port_443": 15443},
-			notWant: []string{"http_forward", "tls_passthrough"},
+			notWant: []string{"http_forward", "open_port_80", "tls_passthrough"},
 		},
 		"ports 443 and 80 without egress rules": {
 			policy:  "tcpForwards:\n" + forward(443) + forward(80),
 			want:    map[string]int{"tcp_forward_443": 15443, "tcp_forward_80": 15080},
-			notWant: []string{"tls_passthrough", "open_port_443", "http_forward"},
+			notWant: []string{"tls_passthrough", "open_port_443", "http_forward", "open_port_80"},
 		},
 		"ports 443 and 80": {
 			policy:  fqdnRule("8080") + "tcpForwards:\n" + forward(443) + forward(80),

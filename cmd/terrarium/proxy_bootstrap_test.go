@@ -57,7 +57,6 @@ var (
 func containerOnlyExtensionTypes() []string {
 	return []string{
 		"type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute",
-		"type.googleapis.com/envoy.extensions.filters.listener.http_inspector.v3.HttpInspector",
 		"type.googleapis.com/envoy.extensions.filters.listener.original_dst.v3.OriginalDst",
 		"type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.v3.Route",
 		"type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.v3.UdpProxyConfig",

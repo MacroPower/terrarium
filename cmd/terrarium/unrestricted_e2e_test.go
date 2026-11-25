@@ -3,16 +3,17 @@
 package main
 
 import (
-	"bufio"
+	"bytes"
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -103,11 +104,43 @@ func redirectTCPFrom(t *testing.T, source netip.Addr, port uint16) {
 	}
 }
 
-// serveHTTPOn starts an HTTP server on port 80 of addr in the network
-// namespace of the test. The server answers each request with name,
-// the protocol version of the request, and the Host header of the
-// request in quotes.
-func serveHTTPOn(t *testing.T, addr netip.Addr, name string) {
+// http2Preface is the connection preface of HTTP/2, which a client
+// sends first on a connection that speaks HTTP/2 without TLS.
+const http2Preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+// echoRequestComplete reports whether data holds a whole request of
+// [TestUnrestrictedHTTPReachesServerUnchanged]. Each of those requests
+// ends with an empty line and has no other empty line. The connection
+// preface of HTTP/2 is the exception, because it holds two empty
+// lines.
+func echoRequestComplete(data []byte) bool {
+	// The part of the preface that ends with its first empty line.
+	prefaceStart := strings.TrimSuffix(http2Preface, "SM\r\n\r\n")
+
+	return bytes.HasSuffix(data, []byte("\r\n\r\n")) && string(data) != prefaceStart
+}
+
+// echoResponse returns the bytes with which the server of
+// [serveEchoOn] with the name name answers the bytes request. The body
+// of the response holds name and request. The names of the header
+// fields have capital letters, and an HTTP proxy such as the HTTP
+// connection manager of Envoy writes them in lowercase.
+func echoResponse(name, request string) string {
+	body := name + " " + request
+
+	return fmt.Sprintf("HTTP/1.1 200 OK\r\nServer: echo\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+}
+
+// serveEchoOn starts a TCP server on port 80 of addr in the network
+// namespace of the test. The server does not parse HTTP. It reads the
+// bytes of one request from each connection, see
+// [echoRequestComplete]. It answers them with the bytes of
+// [echoResponse] and closes the connection. So a test can compare the
+// bytes that the server received with the bytes that the client sent.
+//
+// The server closes a connection without an answer when the request
+// does not end within 10 seconds.
+func serveEchoOn(t *testing.T, addr netip.Addr, name string) {
 	t.Helper()
 
 	lc := net.ListenConfig{}
@@ -115,31 +148,69 @@ func serveHTTPOn(t *testing.T, addr netip.Addr, name string) {
 	ln, err := lc.Listen(t.Context(), "tcp4", netip.AddrPortFrom(addr, 80).String())
 	require.NoError(t, err)
 
-	srv := &http.Server{
-		ReadHeaderTimeout: 10 * time.Second,
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, writeErr := fmt.Fprintf(w, "%s %s %q", name, r.Proto, r.Host)
-			assert.NoError(t, writeErr)
-		}),
+	var conns sync.WaitGroup
+
+	serve := func(conn net.Conn) {
+		defer func() {
+			assert.NoError(t, conn.Close())
+		}()
+
+		deadlineErr := conn.SetDeadline(time.Now().Add(10 * time.Second))
+		if deadlineErr != nil {
+			t.Errorf("server %s cannot set the deadline of a connection: %v", name, deadlineErr)
+
+			return
+		}
+
+		var request []byte
+
+		buf := make([]byte, 4096)
+
+		for !echoRequestComplete(request) {
+			n, readErr := conn.Read(buf)
+			if readErr != nil {
+				t.Logf("server %s read %q and then got: %v", name, request, readErr)
+
+				return
+			}
+
+			request = append(request, buf[:n]...)
+		}
+
+		_, writeErr := io.WriteString(conn, echoResponse(name, string(request)))
+		assert.NoError(t, writeErr)
 	}
 
-	done := make(chan error, 1)
+	done := make(chan struct{})
 
-	go func() { done <- srv.Serve(ln) }()
+	go func() {
+		defer close(done)
+
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+
+			conns.Go(func() { serve(conn) })
+		}
+	}()
 
 	t.Cleanup(func() {
-		assert.NoError(t, srv.Close())
-		assert.ErrorIs(t, <-done, http.ErrServerClosed)
+		assert.NoError(t, ln.Close())
+		<-done
+		conns.Wait()
 	})
 }
 
-// httpResponseFrom opens a TCP connection from the address source to
-// port 80 of the address server, and it sends request on that
-// connection. It returns the status code and the body of the response.
+// exchangeFrom opens a TCP connection from the address source to port
+// 80 of the address server, and it sends request on that connection.
+// It returns the bytes that it reads until the server closes the
+// connection.
 //
 // The function creates the socket on the goroutine of the test, so the
 // connection belongs to the network namespace of the test.
-func httpResponseFrom(t *testing.T, source, server netip.Addr, request string) (int, string) {
+func exchangeFrom(t *testing.T, source, server netip.Addr, request string) string {
 	t.Helper()
 
 	dialer := net.Dialer{
@@ -154,37 +225,48 @@ func httpResponseFrom(t *testing.T, source, server netip.Addr, request string) (
 		assert.NoError(t, conn.Close())
 	}()
 
-	require.NoError(t, conn.SetDeadline(time.Now().Add(30*time.Second)))
+	require.NoError(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
 
 	_, err = io.WriteString(conn, request)
 	require.NoError(t, err)
 
-	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
-	require.NoError(t, err)
+	response, err := io.ReadAll(conn)
+	require.NoError(t, err, "the client read %q before the error", response)
 
-	body, err := io.ReadAll(resp.Body)
-	require.NoError(t, err)
-	require.NoError(t, resp.Body.Close())
-
-	return resp.StatusCode, string(body)
+	return string(response)
 }
 
-// TestUnrestrictedHTTPReachesOriginalDestination checks, in a real
-// Envoy, where the listener of port 80 of an unrestricted policy sends
+// TestUnrestrictedHTTPReachesServerUnchanged checks, in a real Envoy,
+// what the listener of port 80 of an unrestricted policy does with
 // HTTP. Such a policy allows every TCP connection. So each request
 // must reach the server at the address that the client connected to,
-// whatever the Host header of the request names.
+// with the bytes that the client sent. The response must reach the
+// client with the bytes that the server sent. The same requests pass
+// that way on a port that Envoy handles with its catch-all listener,
+// such as 8080.
+//
+// An HTTP proxy does not pass these requests unchanged. The HTTP
+// connection manager of Envoy changes them in these ways:
+//
+//   - It merges the slashes of a path, and it removes the port of a
+//     Host header.
+//   - It answers a path with an escaped slash with a redirect.
+//   - It answers an HTTP/1.1 request without a Host header with
+//     status 400.
+//   - It adds header fields to each request and to each response.
+//   - It sends the requests of an HTTP/2 connection to the server in
+//     HTTP/1.1.
 //
 // The test runs Envoy with the container-mode bootstrap of the policy
 // in a new network namespace. A NAT rule redirects the connections of
 // the client to the listener, as the firewall does for the TCP of
 // port 80. Two servers listen on port 80. The client connects to one
-// of them, and the Host header of one request names the other one.
+// of them, and the Host header of some requests names the other one.
 //
 // The test skips when PATH does not hold `envoy`, and when the process
 // cannot create a network namespace or cannot load nftables rules in
 // it. Root in the user namespace of `unshare -rn` can do both.
-func TestUnrestrictedHTTPReachesOriginalDestination(t *testing.T) {
+func TestUnrestrictedHTTPReachesServerUnchanged(t *testing.T) {
 	t.Parallel()
 
 	requireEnvoy(t)
@@ -204,8 +286,8 @@ func TestUnrestrictedHTTPReachesOriginalDestination(t *testing.T) {
 
 	redirectTCPFrom(t, client, config.ProxyPortBase+80)
 
-	serveHTTPOn(t, connected, "connected")
-	serveHTTPOn(t, named, "named")
+	serveEchoOn(t, connected, "connected")
+	serveEchoOn(t, named, "named")
 
 	ctx := t.Context()
 
@@ -250,34 +332,25 @@ func TestUnrestrictedHTTPReachesOriginalDestination(t *testing.T) {
 
 	require.NoError(t, waitForEnvoy(ctx, socket, nil, 30*time.Second))
 
-	tests := map[string]struct {
-		request string
-		want    string
-	}{
-		"Host header that names another server": {
-			request: "GET / HTTP/1.1\r\nHost: " + named.String() + "\r\nConnection: close\r\n\r\n",
-			want:    `connected HTTP/1.1 "127.0.0.3"`,
-		},
-		"Host header that no DNS server resolves": {
-			request: "GET / HTTP/1.1\r\nHost: unresolved.invalid\r\nConnection: close\r\n\r\n",
-			want:    `connected HTTP/1.1 "unresolved.invalid"`,
-		},
-		"HTTP/1.0 request with a Host header": {
-			request: "GET / HTTP/1.0\r\nHost: " + named.String() + "\r\n\r\n",
-			want:    `connected HTTP/1.0 "127.0.0.3"`,
-		},
-		"HTTP/1.0 request without a Host header": {
-			request: "GET / HTTP/1.0\r\n\r\n",
-			want:    `connected HTTP/1.0 ""`,
-		},
+	// Each request ends with an empty line, see [echoRequestComplete].
+	tests := map[string]string{
+		"Host header that names another server":   "GET / HTTP/1.1\r\nHost: " + named.String() + "\r\n\r\n",
+		"Host header that no DNS server resolves": "GET / HTTP/1.1\r\nHost: unresolved.invalid\r\n\r\n",
+		"Host header with a port":                 "GET / HTTP/1.1\r\nHost: " + named.String() + ":8080\r\n\r\n",
+		"Host header with a trailing dot":         "GET / HTTP/1.1\r\nHost: unresolved.invalid.\r\n\r\n",
+		"path with two slashes in a row":          "GET /a//b HTTP/1.1\r\nHost: unresolved.invalid\r\n\r\n",
+		"path with an escaped slash":              "GET /x%2Fy HTTP/1.1\r\nHost: unresolved.invalid\r\n\r\n",
+		"path with a dot segment":                 "GET /a/../b HTTP/1.1\r\nHost: unresolved.invalid\r\n\r\n",
+		"request target in absolute form":         "GET http://unresolved.invalid/a HTTP/1.1\r\nHost: unresolved.invalid\r\n\r\n",
+		"HTTP/1.1 request without a Host header":  "GET / HTTP/1.1\r\nConnection: close\r\n\r\n",
+		"HTTP/1.0 request with a Host header":     "GET / HTTP/1.0\r\nHost: " + named.String() + "\r\n\r\n",
+		"HTTP/1.0 request without a Host header":  "GET / HTTP/1.0\r\n\r\n",
+		"connection preface of HTTP/2":            http2Preface,
 	}
 
 	// A subtest runs on another goroutine, which is not in the network
 	// namespace of the test. So the cases run on this goroutine.
-	for name, tt := range tests {
-		status, body := httpResponseFrom(t, client, connected, tt.request)
-
-		assert.Equal(t, http.StatusOK, status, name)
-		assert.Equal(t, tt.want, body, name)
+	for name, request := range tests {
+		assert.Equal(t, echoResponse("connected", request), exchangeFrom(t, client, connected, request), name)
 	}
 }

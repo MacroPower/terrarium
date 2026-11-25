@@ -2,7 +2,6 @@ package envoy_test
 
 import (
 	"net/netip"
-	"strings"
 	"testing"
 	"time"
 
@@ -180,12 +179,6 @@ func TestTCPListenerAddresses(t *testing.T) {
 			port: 15080,
 			build: func(transparent bool) envoy.Listener {
 				return envoy.BuildHTTPForwardListener(nil, true, nil, transparent)
-			},
-		},
-		"unrestricted http": {
-			port: 15080,
-			build: func(transparent bool) envoy.Listener {
-				return envoy.BuildUnrestrictedHTTPListener(nil, nil, transparent)
 			},
 		},
 		"tcp forward": {
@@ -483,84 +476,6 @@ func TestBuildOpenPortListener(t *testing.T) {
 			assert.NotContains(t, y, "dynamic_forward_proxy")
 		})
 	}
-}
-
-// TestBuildUnrestrictedHTTPListener checks the listener for the TCP
-// of port 80 under an unrestricted policy. Such a policy allows every
-// TCP connection. So both chains of the listener forward to the
-// original destination of a connection. The connection manager serves
-// HTTP/1.1 and HTTP/2 without TLS, and the TCP proxy forwards every
-// other connection.
-func TestBuildUnrestrictedHTTPListener(t *testing.T) {
-	t.Parallel()
-
-	httpAL := envoy.BuildHTTPGrpcAccessLog("http_forward", 16384, 1000)
-	tcpAL := envoy.BuildTCPGrpcAccessLog("http_forward_tcp", 16384, 1000)
-
-	l := envoy.BuildUnrestrictedHTTPListener(httpAL, tcpAL, false)
-
-	assert.Equal(t, "http_forward", l.Name)
-	assert.Equal(t, 15080, l.Address.SocketAddress.PortValue)
-
-	// The original_dst filter gives the TCP proxy the destination
-	// that the client chose. The http_inspector detects HTTP for the
-	// filter chain match. The listener stops the wait of the
-	// http_inspector, so that a server can send first.
-	filters := make([]string, 0, len(l.ListenerFilters))
-	for _, f := range l.ListenerFilters {
-		filters = append(filters, f.Name)
-	}
-
-	assert.Equal(t, []string{
-		"envoy.filters.listener.original_dst",
-		"envoy.filters.listener.http_inspector",
-	}, filters)
-	assert.Equal(t, "1s", l.ListenerFiltersTimeout)
-	assert.True(t, l.ContinueOnListenerFiltersTimeout)
-
-	// The chain of the connection manager takes only the connections
-	// that start with an HTTP/1.1 request or with the preface of
-	// HTTP/2. The connection manager answers an HTTP/1.0 request
-	// without a Host header with status 400. So a connection that
-	// starts with an HTTP/1.0 request uses the default chain.
-	assert.Nil(t, l.FilterChainMatcher)
-	require.Len(t, l.FilterChains, 1)
-
-	httpChain := l.FilterChains[0]
-
-	require.NotNil(t, httpChain.FilterChainMatch)
-	assert.Equal(t, []string{"http/1.1", "h2c"}, httpChain.FilterChainMatch.ApplicationProtocols)
-	assert.Empty(t, httpChain.FilterChainMatch.PrefixRanges)
-
-	httpYAML := marshalYAML(t, httpChain)
-
-	assert.Contains(t, httpYAML, "envoy.filters.network.http_connection_manager\n")
-	assert.Contains(t, httpYAML, "stat_prefix: http_forward\n")
-	assert.Contains(t, httpYAML, "log_name: http_forward\n")
-	assert.NotContains(t, httpYAML, "prefix_ranges")
-	assert.NotContains(t, httpYAML, "status: 403")
-
-	// The virtual host forwards each request to the original
-	// destination of its connection. A route to the dynamic forward
-	// proxy cluster sends the request to the server that the Host
-	// header names.
-	assert.Contains(t, httpYAML, "name: open\n")
-	assert.Equal(t, 2, strings.Count(httpYAML, "cluster: original_dst\n"),
-		"the gRPC route and the route of every other request")
-	assert.NotContains(t, httpYAML, "dynamic_forward_proxy_cluster")
-
-	// The default chain takes every other connection, and its TCP
-	// proxy forwards through the original_dst cluster.
-	require.NotNil(t, l.DefaultFilterChain)
-
-	defaultYAML := marshalYAML(t, *l.DefaultFilterChain)
-
-	assert.Contains(t, defaultYAML, "envoy.filters.network.tcp_proxy\n")
-	assert.Contains(t, defaultYAML, "stat_prefix: http_forward_tcp\n")
-	assert.Contains(t, defaultYAML, "cluster: original_dst\n")
-	assert.Contains(t, defaultYAML, "log_name: http_forward_tcp\n")
-	assert.NotContains(t, defaultYAML, "http_connection_manager")
-	assert.NotContains(t, defaultYAML, "missing_sni_blackhole")
 }
 
 func TestBuildCatchAllUDPListener_Transparent(t *testing.T) {
