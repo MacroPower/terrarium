@@ -161,7 +161,8 @@ in
   # forwarded TCP between two networks. The VM kernel routes the
   # traffic from the default bridge (172.20.0.0/16) to this subnet at
   # L3. The NAT PREROUTING chain sends the TCP to Envoy on the ports
-  # that Envoy proxies, and the FORWARD chain evaluates the other TCP.
+  # that Envoy proxies, except the TCP that a CIDR rule or an FQDN rule
+  # without ports allows. The FORWARD chain evaluates the other TCP.
   environment.etc."cni/net.d/20-tproxy-test.conflist".text = builtins.toJSON {
     cniVersion = "1.0.0";
     name = "tproxy-test";

@@ -758,9 +758,13 @@ The containers of a VM in daemon mode send forwarded traffic. The firewall
 redirects forwarded TCP to Envoy only on the ports that
 [Forwarded TCP](#forwarded-tcp) names. On the ports that Envoy proxies for the
 policy, it redirects only IPv4 TCP. The VM forwards the other TCP that the
-firewall accepts to its destination without Envoy. Under an unrestricted policy,
-the firewall accepts all of that TCP. On the ports that Envoy does not proxy,
-that TCP includes the TCP of CIDR rules and of FQDN rules without ports.
+firewall accepts to its destination without Envoy.
+
+Under an unrestricted policy, the firewall accepts all of that TCP. Under a
+filtered policy, that TCP includes the TCP of FQDN rules without ports. It also
+includes the TCP of CIDR rules on their ports without HTTP rules and without
+`serverNames`. The firewall does not redirect the TCP of those rules on any
+port.
 
 Allow, deny, and error events from the DNS proxy and Envoy land in an embedded
 SQLite event store; query with `terrarium stats` (see below). Stats is opt-in;
@@ -1091,11 +1095,12 @@ This table lists how Envoy handles a request on port 80 of such a policy:
 | Another Host header, to another address                                                                           | Envoy answers with status 403 or 404                                          |
 
 A CIDR rule that allows port 80 without HTTP rules also selects its addresses
-for the listener. Every request to such an address passes. In container mode,
-the allow CIDR chains send that TCP to the CIDR catch-all listener before it
-reaches the rule of port 80. In VM mode, the NAT prerouting chain does not hold
-those chains, so the forwarded TCP of a container reaches the CIDR HTTP
-listener.
+for the listener. Every request to such an address passes. The firewall does
+not send that TCP to the listener. The allow CIDR chains of the NAT output
+chain send locally originated TCP to such an address to the CIDR catch-all
+listener before it reaches the rule of port 80. In VM mode, the NAT prerouting
+chain accepts the forwarded TCP of a container to such an address before its
+rules of port 80. The VM forwards that TCP without Envoy.
 
 A wildcard pattern of a `toFQDNs` rule takes a name at any depth under it. When
 the rule has no HTTP rules on port 80, a name deeper than the label depth of the
@@ -1172,12 +1177,15 @@ that fits the connection gives the result:
 | Another connection                                                               | Envoy closes the connection                                                         |
 
 A CIDR rule that allows the port without `serverNames` also selects its
-addresses for the listener. Every connection to such an address passes. In
-container mode, the allow CIDR chains send that TCP to the CIDR catch-all
-listener before it reaches the rule of the port. In VM mode, the NAT prerouting
-chain does not hold those chains, so the forwarded TCP of a container reaches
-the CIDR TLS listener. The listener waits for the first bytes of the client. So
-a connection in a protocol where the server sends first does not pass there.
+addresses for the listener. Every connection to such an address passes. The
+listener waits for the first bytes of the client. So a connection in a protocol
+where the server sends first does not pass there.
+
+The firewall does not send that TCP to the listener. The allow CIDR chains of
+the NAT output chain send locally originated TCP to such an address to the CIDR
+catch-all listener before it reaches the rule of the port. In VM mode, the NAT
+prerouting chain accepts the forwarded TCP of a container to such an address
+before its rules of the port. The VM forwards that TCP without Envoy.
 
 The addresses of the host include `127.0.0.0/8`, `::1`, and the addresses of
 the VM or of the container. TCP of the port to such an address goes to the
@@ -1313,14 +1321,27 @@ Under a filtered policy, Envoy proxies these ports:
 - Each [open TCP port](#open-tcp-ports).
 - The port of each `tcpForwards` entry.
 
-The rules of the `nat_prerouting` chain do not compare the destination with
-the CIDR rules or with the FQDN rules without ports. So on those ports,
-forwarded IPv4 TCP to an address of such a rule goes to the listener of the
-port. It does not go to the CIDR catch-all listener. On port 80, the chain
-sends forwarded IPv4 TCP to an address that the VM does not own to the
-[CIDR HTTP listener](#cidr-http-rules) when the bootstrap holds that listener.
-On each port on which a CIDR rule applies `serverNames`, the chain sends that
-TCP to the [CIDR TLS listener](#cidr-server-names).
+Egress rules allow the traffic that any one of them allows, as in Cilium. The
+listener of a port applies only the rules that name the port. So before its
+rules for those ports, the `nat_prerouting` chain accepts forwarded IPv4 TCP to
+an address that the VM does not own when one of these rules allows that TCP:
+
+- A CIDR rule, on each TCP port of the rule that has no HTTP rules. The ports of
+  a `toPorts` entry with `serverNames` do not count.
+- An FQDN rule without ports. The `toPorts` entries with `serverNames` do not
+  count.
+
+That TCP keeps its destination, so it goes neither to the listener of the port
+nor to the CIDR catch-all listener. The `forward` chain accepts it, and the VM
+forwards it without Envoy. The `egressDeny` rules override these rules. The
+chain accepts the TCP that an `egressDeny` rule denies first, and the `forward`
+chain drops that TCP.
+
+On port 80, the chain sends the other forwarded IPv4 TCP to an address that the
+VM does not own to the [CIDR HTTP listener](#cidr-http-rules) when the
+bootstrap holds that listener. On each port on which a CIDR rule applies
+`serverNames`, the chain sends that TCP to the
+[CIDR TLS listener](#cidr-server-names).
 
 An FQDN rule can apply `serverNames` on every port. On every other port, the
 chain then sends forwarded IPv4 TCP to an address of a domain of that rule to
@@ -1344,6 +1365,8 @@ listener, the rest is this TCP:
   the `nat_prerouting` chain sends to the FQDN TLS listener.
 - The IPv4 TCP that an `egressDeny` rule denies on the ports that Envoy
   proxies.
+- The IPv4 TCP that a CIDR rule or an FQDN rule without ports allows on the
+  ports that Envoy proxies.
 - The IPv6 TCP on every port.
 
 The VM forwards the TCP that the chain accepts to its destination. That TCP
@@ -1368,8 +1391,10 @@ container to the TCP ports of FQDN rules and to the open TCP ports, unless one
 of those rules also allows that TCP.
 
 For example, under the rule `toCIDR: ["10.9.9.9/32"]`, a container connects to
-port 8080 of `10.9.9.9` without Envoy. With `logging.firewall.enabled`, the
-firewall logs the first packet of each flow that those rules allow.
+port 8080 of `10.9.9.9` without Envoy. It also connects to port 443 of
+`10.9.9.9` without Envoy when an FQDN rule for port 443 gives that port a
+listener. With `logging.firewall.enabled`, the firewall logs the first packet
+of each flow that those rules allow.
 
 #### UDP (TPROXY)
 
@@ -2013,6 +2038,21 @@ That TCP keeps its destination, so the `forward` chain evaluates it and the
 deny rules drop it. TCP to an address of the VM never reaches the `forward`
 chain, so the ACCEPT rules leave that TCP to the DNAT rules. An ACCEPT for it
 opens a direct path from a container to the services of the VM.
+
+After those ACCEPT rules and before the DNAT rules, the chain accepts the
+forwarded TCP that an `egress` rule allows on every port without Envoy:
+
+- TCP to each IPv4 CIDR of a CIDR rule, on each TCP port of the rule that has
+  no HTTP rules. The ports of a `toPorts` entry with `serverNames` do not
+  count, and TCP to an `except` entry of the rule goes on to the next rule.
+- TCP to each IPv4 address of a domain of an FQDN rule without ports. The
+  `toPorts` entries with `serverNames` do not count.
+
+That TCP keeps its destination too, so the `forward` chain evaluates it and the
+`egress` rule accepts it. The listener of a port applies only the rules that
+name the port, so a DNAT to that listener denies TCP that the `egress` rule
+allows. These ACCEPT rules also leave TCP to an address of the VM to the DNAT
+rules.
 
 The listener of an [open TCP port](#open-tcp-ports) other than 80 forwards each
 connection to its original destination. So a DNAT of TCP to an address of the

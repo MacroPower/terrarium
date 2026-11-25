@@ -1987,130 +1987,34 @@ egressDeny:
           - port: "80"
             protocol: TCP
 `,
-		verify: func(ctx context.Context, t *testing.T, d *driver) {
-			t.Helper()
+		verify: verifyBridgeExternal,
+	},
 
-			// Write a minimal nginx config for the service.
-			confPath := "/tmp/bridge-svc-nginx.conf"
-			conf := "error_log /dev/null;\nevents {}\nhttp {\naccess_log /dev/null;\nserver { listen 80; location / { return 200 'ok'; } }\n}\n"
-
-			err := d.writeFile(ctx, confPath, conf)
-			require.NoError(t, err)
-
-			// Remove any stale container from a previous run.
-			_, err = d.shell(ctx, "sudo", "nerdctl", "rm", "-f", "bridge-svc")
-			if err != nil {
-				t.Logf("removing stale bridge-svc container: %v", err)
-			}
-
-			d.removeContainerOnCleanup(t, "bridge-svc")
-
-			// Remove stale 172.21.0.0/16 routes from interfaces
-			// other than br-tproxy. Previous nerdctl network
-			// operations can leave behind duplicate bridges
-			// (br-<hash>, cni1, etc.) with the same subnet,
-			// causing the kernel to route via a linkdown device.
-			_, err = d.shell(ctx, "sudo", "ip", "route", "flush", "172.21.0.0/16", "dev", "cni1")
-			if err != nil {
-				t.Logf("flushing cni1 routes: %v", err)
-			}
-
-			routeOut, err := d.shell(ctx, "ip", "route", "show", "172.21.0.0/16")
-			if err != nil {
-				t.Logf("listing routes for 172.21.0.0/16: %v", err)
-			}
-
-			for line := range strings.SplitSeq(routeOut, "\n") {
-				line = strings.TrimSpace(line)
-				if line == "" || strings.Contains(line, "br-tproxy") {
-					continue
-				}
-
-				// Extract "dev <name>" and flush that device's route.
-				parts := strings.Fields(line)
-				for i, p := range parts {
-					if p == "dev" && i+1 < len(parts) {
-						_, err = d.shell(
-							ctx, "sudo", "ip", "route", "flush",
-							"172.21.0.0/16", "dev", parts[i+1],
-						)
-						if err != nil {
-							t.Logf("flushing route for dev %s: %v", parts[i+1], err)
-						}
-					}
-				}
-			}
-
-			// Start nginx on the tproxy-test network (172.21.0.0/16,
-			// defined in configuration.nix). The VM kernel routes the
-			// traffic from the default bridge at L3, and the FORWARD
-			// chain evaluates the TCP.
-			_, err = d.shell(ctx, "sudo", "nerdctl", "run", "-d",
-				"--name", "bridge-svc",
-				"--network", "tproxy-test",
-				"-v", confPath+":/etc/nginx/nginx.conf:ro",
-				"terrarium-test:latest",
-				"nginx", "-c", "/etc/nginx/nginx.conf", "-g", "daemon off;")
-			require.NoError(t, err)
-
-			// Get the service container's IP on the second network.
-			ipOut, err := d.shell(ctx, "sudo", "nerdctl", "inspect",
-				"-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", "bridge-svc")
-			require.NoError(t, err)
-
-			ip := strings.TrimSpace(ipOut)
-			require.NotEmpty(t, ip, "bridge-svc container has no IP")
-
-			// Wait for nginx to be listening inside the
-			// container. Using nerdctl exec bypasses all host
-			// nftables chains, confirming the service is ready
-			// before testing the forwarded TCP.
-			var readyErr error
-
-			for range 10 {
-				_, readyErr = d.shell(ctx, "sudo", "nerdctl", "exec",
-					"bridge-svc", "curl", "-sf", "--max-time", "1",
-					"http://127.0.0.1:80/")
-				if readyErr == nil {
-					break
-				}
-
-				time.Sleep(500 * time.Millisecond)
-			}
-
-			require.NoError(t, readyErr, "nginx not listening in bridge-svc")
-
-			// Curl the service from a bridge container.
-			out, err := d.runInBridgeContainer(ctx,
-				"172.20.0.1",
-				"curl", "-sf", "--max-time", "10",
-				"http://"+net.JoinHostPort(ip, "80")+"/")
-			if err != nil {
-				// Collect diagnostics on failure.
-				nft, nftErr := d.shell(ctx, "sudo", "nft",
-					"list", "table", "inet", "terrarium")
-				routes, routesErr := d.shell(ctx, "ip", "route", "show", "table", "all")
-				ipRules, ipRulesErr := d.shell(ctx, "ip", "rule", "show")
-				ss, ssErr := d.shell(ctx, "sudo", "ss", "-tlnp")
-				ct, ctErr := d.shell(ctx, "sudo", "conntrack", "-L")
-				arp, arpErr := d.shell(ctx, "ip", "neigh", "show")
-
-				for name, derr := range map[string]error{
-					"nft": nftErr, "routes": routesErr, "ip rule": ipRulesErr,
-					"ss": ssErr, "conntrack": ctErr, "neigh": arpErr,
-				} {
-					if derr != nil {
-						t.Logf("diagnostic %s: %v", name, derr)
-					}
-				}
-
-				t.Errorf("bridge-external: curl failed: %v\noutput: %s"+
-					"\n\nnft terrarium:\n%s"+
-					"\nip route:\n%s\nip rule:\n%s\nss:\n%s"+
-					"\nconntrack:\n%s\nneigh:\n%s",
-					err, out, nft, routes, ipRules, ss, ct, arp)
-			}
-		},
+	// Bridge-to-external test beside an FQDN rule. The client, the
+	// service, and the CIDR rule are those of
+	// vm-container-bridge-external. The FQDN rule gives port 80 a DNAT
+	// rule in the NAT prerouting chain, and the HTTP forward listener
+	// of Envoy applies only the FQDN rule. The CIDR rule still allows
+	// the TCP of port 80 to its CIDR. So the NAT prerouting chain
+	// accepts that TCP before the DNAT rule, and the VM forwards it to
+	// the service without Envoy.
+	{
+		name: "vm-container-bridge-external-beside-fqdn",
+		config: `egress:
+  - toCIDR:
+      - "172.21.0.0/16"
+    toPorts:
+      - ports:
+          - port: "80"
+            protocol: TCP
+  - toFQDNs:
+      - matchName: "bridge-other"
+    toPorts:
+      - ports:
+          - port: "80"
+            protocol: TCP
+`,
+		verify: verifyBridgeExternal,
 	},
 
 	// Forwarded UDP policy test: verifies that the egress policy
@@ -3776,6 +3680,137 @@ func runDaemonReloadCliConfigACheck(ctx context.Context, d *driver) error {
 	}
 
 	return nil
+}
+
+// verifyBridgeExternal checks that a container on the default bridge
+// reaches a service on the tproxy-test network by its address on port
+// 80. It starts the service in the container bridge-svc and requests
+// it with curl from a bridge container. The VM kernel routes the TCP
+// of that request between the two networks.
+func verifyBridgeExternal(ctx context.Context, t *testing.T, d *driver) {
+	t.Helper()
+
+	// Write a minimal nginx config for the service.
+	confPath := "/tmp/bridge-svc-nginx.conf"
+	conf := "error_log /dev/null;\nevents {}\nhttp {\naccess_log /dev/null;\nserver { listen 80; location / { return 200 'ok'; } }\n}\n"
+
+	err := d.writeFile(ctx, confPath, conf)
+	require.NoError(t, err)
+
+	// Remove any stale container from a previous run.
+	_, err = d.shell(ctx, "sudo", "nerdctl", "rm", "-f", "bridge-svc")
+	if err != nil {
+		t.Logf("removing stale bridge-svc container: %v", err)
+	}
+
+	//nolint:contextcheck // a cleanup function must not use the context of its test, see onCleanup.
+	d.removeContainerOnCleanup(t, "bridge-svc")
+
+	// Remove stale 172.21.0.0/16 routes from interfaces
+	// other than br-tproxy. Previous nerdctl network
+	// operations can leave behind duplicate bridges
+	// (br-<hash>, cni1, etc.) with the same subnet,
+	// causing the kernel to route via a linkdown device.
+	_, err = d.shell(ctx, "sudo", "ip", "route", "flush", "172.21.0.0/16", "dev", "cni1")
+	if err != nil {
+		t.Logf("flushing cni1 routes: %v", err)
+	}
+
+	routeOut, err := d.shell(ctx, "ip", "route", "show", "172.21.0.0/16")
+	if err != nil {
+		t.Logf("listing routes for 172.21.0.0/16: %v", err)
+	}
+
+	for line := range strings.SplitSeq(routeOut, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.Contains(line, "br-tproxy") {
+			continue
+		}
+
+		// Extract "dev <name>" and flush that device's route.
+		parts := strings.Fields(line)
+		for i, p := range parts {
+			if p == "dev" && i+1 < len(parts) {
+				_, err = d.shell(
+					ctx, "sudo", "ip", "route", "flush",
+					"172.21.0.0/16", "dev", parts[i+1],
+				)
+				if err != nil {
+					t.Logf("flushing route for dev %s: %v", parts[i+1], err)
+				}
+			}
+		}
+	}
+
+	// Start nginx on the tproxy-test network (172.21.0.0/16,
+	// defined in configuration.nix). The VM kernel routes the
+	// traffic from the default bridge at L3, and the FORWARD
+	// chain evaluates the TCP.
+	_, err = d.shell(ctx, "sudo", "nerdctl", "run", "-d",
+		"--name", "bridge-svc",
+		"--network", "tproxy-test",
+		"-v", confPath+":/etc/nginx/nginx.conf:ro",
+		"terrarium-test:latest",
+		"nginx", "-c", "/etc/nginx/nginx.conf", "-g", "daemon off;")
+	require.NoError(t, err)
+
+	// Get the service container's IP on the second network.
+	ipOut, err := d.shell(ctx, "sudo", "nerdctl", "inspect",
+		"-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", "bridge-svc")
+	require.NoError(t, err)
+
+	ip := strings.TrimSpace(ipOut)
+	require.NotEmpty(t, ip, "bridge-svc container has no IP")
+
+	// Wait for nginx to be listening inside the
+	// container. Using nerdctl exec bypasses all host
+	// nftables chains, confirming the service is ready
+	// before testing the forwarded TCP.
+	var readyErr error
+
+	for range 10 {
+		_, readyErr = d.shell(ctx, "sudo", "nerdctl", "exec",
+			"bridge-svc", "curl", "-sf", "--max-time", "1",
+			"http://127.0.0.1:80/")
+		if readyErr == nil {
+			break
+		}
+
+		time.Sleep(500 * time.Millisecond)
+	}
+
+	require.NoError(t, readyErr, "nginx not listening in bridge-svc")
+
+	// Curl the service from a bridge container.
+	out, err := d.runInBridgeContainer(ctx,
+		"172.20.0.1",
+		"curl", "-sf", "--max-time", "10",
+		"http://"+net.JoinHostPort(ip, "80")+"/")
+	if err != nil {
+		// Collect diagnostics on failure.
+		nft, nftErr := d.shell(ctx, "sudo", "nft",
+			"list", "table", "inet", "terrarium")
+		routes, routesErr := d.shell(ctx, "ip", "route", "show", "table", "all")
+		ipRules, ipRulesErr := d.shell(ctx, "ip", "rule", "show")
+		ss, ssErr := d.shell(ctx, "sudo", "ss", "-tlnp")
+		ct, ctErr := d.shell(ctx, "sudo", "conntrack", "-L")
+		arp, arpErr := d.shell(ctx, "ip", "neigh", "show")
+
+		for name, derr := range map[string]error{
+			"nft": nftErr, "routes": routesErr, "ip rule": ipRulesErr,
+			"ss": ssErr, "conntrack": ctErr, "neigh": arpErr,
+		} {
+			if derr != nil {
+				t.Logf("diagnostic %s: %v", name, derr)
+			}
+		}
+
+		t.Errorf("bridge-external: curl failed: %v\noutput: %s"+
+			"\n\nnft terrarium:\n%s"+
+			"\nip route:\n%s\nip rule:\n%s\nss:\n%s"+
+			"\nconntrack:\n%s\nneigh:\n%s",
+			err, out, nft, routes, ipRules, ss, ct, arp)
+	}
 }
 
 // verifyVMStatsFirewallEvents queries `terrarium stats list --source

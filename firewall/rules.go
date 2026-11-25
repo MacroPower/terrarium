@@ -676,9 +676,9 @@ func addFilterRules(
 	// container traffic.
 	if uids.VMMode {
 		natPreRouting := addNATPreRouting(conn, table, resolvedPorts, openPortListeners, cidrHTTP, cidrTLSPorts,
-			cfg.TCPForwards, deny4, denyPortOnly, uids)
+			cfg.TCPForwards, deny4, denyPortOnly, cidr4, catchAllFQDNRules, catchAllSets, uids)
 		addFQDNTLSPreRouting(conn, table, natPreRouting, catchAllFQDNRules, catchAllSets,
-			cidr4, openPortRules, unrestricted)
+			openPortRules, unrestricted)
 		addForwardChain(conn, table, terrariumChain)
 		addInputChain(conn, table, terrariumChain, originalDstPorts)
 	}

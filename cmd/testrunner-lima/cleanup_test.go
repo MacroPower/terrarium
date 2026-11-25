@@ -148,6 +148,9 @@ func TestBridgeVerifyHooksRemoveContainer(t *testing.T) {
 		"vm-container-bridge-external": {
 			container: "bridge-svc",
 		},
+		"vm-container-bridge-external-beside-fqdn": {
+			container: "bridge-svc",
+		},
 		"vm-container-bridge-external-fqdn": {
 			container: "bridge-svc-fqdn",
 		},

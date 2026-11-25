@@ -2352,6 +2352,12 @@ func dnsGuardExprs() []expr.Any {
 // TCP keeps its destination, so the FORWARD chain evaluates it and
 // the deny rules DROP it.
 //
+// After the deny rules and before the per-port DNAT rules, the chain
+// accepts the forwarded TCP that a rule of cidr4 or a catch-all FQDN
+// rule allows ([addAllowNATPreRoutingAccept]). That TCP keeps its
+// destination, so the FORWARD chain evaluates it and the rule
+// ACCEPTs it.
+//
 // The ACCEPT rules match only TCP to an address that the host does
 // not own. The FORWARD chain never sees TCP to an address of the
 // host, so the ACCEPT rules leave that TCP to the DNAT rules. An
@@ -2364,7 +2370,10 @@ func addNATPreRouting(
 	conn Conn, table *nftables.Table,
 	resolvedPorts, openPortListeners []int, cidrHTTP bool, cidrTLSPorts []int,
 	tcpForwards []config.TCPForward,
-	denyCIDR4 []config.ResolvedCIDR, denyPorts []config.ResolvedDenyPort, uids UIDs,
+	denyCIDR4 []config.ResolvedCIDR, denyPorts []config.ResolvedDenyPort,
+	cidr4 []config.ResolvedCIDR,
+	catchAllFQDNRules []config.CatchAllFQDNRule, catchAllSets map[int]setRef,
+	uids UIDs,
 ) *nftables.Chain {
 	chain := conn.AddChain(&nftables.Chain{
 		Name:     "nat_prerouting",
@@ -2409,6 +2418,10 @@ func addNATPreRouting(
 			),
 		})
 	}
+
+	// Allow ACCEPT: forwarded TCP that a CIDR rule or a catch-all
+	// FQDN rule allows skips the DNAT rules below.
+	addAllowNATPreRoutingAccept(conn, table, chain, cidr4, catchAllFQDNRules, catchAllSets)
 
 	// Forwarded TCP DNAT: redirect bridge-container TCP to Envoy.
 	bridgeGuard := flatExprs(
@@ -2471,6 +2484,68 @@ func addNATPreRouting(
 	return chain
 }
 
+// addAllowNATPreRoutingAccept adds to the NAT prerouting chain of VM
+// mode the ACCEPT rules for the forwarded IPv4 TCP that the filter
+// chain accepts through one of these rules:
+//
+//   - A CIDR rule of cidr4, on each TCP port of the rule without HTTP
+//     rules. The parent chain jumps to one chain for each such rule.
+//     The except entries of a rule return their TCP to the parent
+//     chain. See [addCIDRChains] for the filter rules.
+//   - A catch-all FQDN rule with the TCP field set, by the IPv4 set of
+//     the rule. See [addCatchAllFQDNRules] for the filter rules.
+//
+// This mirrors [addCIDRNATRedirect] and [addCatchAllFQDNNATRedirect]
+// (NAT OUTPUT) for forwarded TCP. Those chains send local TCP to the
+// listener on [config.CIDRCatchAllPort], which does not serve
+// forwarded TCP. An ACCEPT ends the parent chain before its DNAT
+// rules instead. The packet keeps its destination, so the FORWARD
+// chain evaluates it and the filter rules ACCEPT it.
+//
+// Egress rules allow traffic when any of them allows it. Without the
+// ACCEPT rules, the DNAT rule of a port sends this TCP to the
+// listener of the port. That listener applies only the rules that
+// name the port. So it closes a connection that a CIDR rule or a
+// catch-all FQDN rule allows.
+//
+// The caller must add the rules after the deny ACCEPT rules of the
+// parent chain, because a deny rule overrides each allow rule.
+//
+// The rules match only TCP to an address that the host does not own.
+// The FORWARD chain never sees TCP to an address of the host, so that
+// TCP goes on to the DNAT rules. The rules log nothing. The filter
+// chain logs the packet when it accepts the packet.
+func addAllowNATPreRoutingAccept(
+	conn Conn, table *nftables.Table, parentChain *nftables.Chain,
+	cidr4 []config.ResolvedCIDR,
+	catchAllFQDNRules []config.CatchAllFQDNRule, catchAllSets map[int]setRef,
+) {
+	accept := verdictExprs(expr.VerdictAccept)
+
+	// CIDR ACCEPT: one chain for each CIDR rule.
+	addCIDRTCPChains(conn, table, parentChain, cidr4, "cidr_nat_pre",
+		flatExprs(matchNotIIFName("lo"), matchNFProto(unix.NFPROTO_IPV4)), accept)
+
+	// Catch-all FQDN ACCEPT.
+	for _, rule := range catchAllFQDNRules {
+		if !rule.TCP {
+			continue
+		}
+
+		conn.AddRule(&nftables.Rule{
+			Table: table, Chain: parentChain,
+			Exprs: flatExprs(
+				matchNotIIFName("lo"),
+				matchNFProto(unix.NFPROTO_IPV4),
+				matchL4Proto(unix.IPPROTO_TCP),
+				matchNotLocalDst(),
+				setLookupDst(catchAllSets[rule.RuleIndex].set4),
+				accept,
+			),
+		})
+	}
+}
+
 // addFQDNTLSPreRouting adds to the NAT prerouting chain of VM mode
 // the rules for the listener on [config.FQDNTLSPort]. The chain gets
 // one DNAT rule for the IPv4 set of each catch-all FQDN rule with the
@@ -2483,17 +2558,12 @@ func addNATPreRouting(
 //
 // Egress rules allow traffic when any of them allows it. The FORWARD
 // chain accepts forwarded TCP that another rule allows on every port
-// or on a port range, and that TCP keeps its destination. Before the
-// DNAT rules, the chain therefore ACCEPTs the forwarded IPv4 TCP that
-// the filter chain accepts through one of these rules:
-//
-//   - A catch-all FQDN rule with the TCP field set, by the IPv4 set of
-//     the rule. See [addCatchAllFQDNRules].
-//   - A CIDR rule of cidr4, on each TCP port of the rule without HTTP
-//     rules. Its except entries keep their TCP for the DNAT rules.
-//     See [addCIDRChains].
-//   - A rule without an L3 selector that lists a TCP port range. See
-//     [addOpenPortRule].
+// or on a port range, and that TCP keeps its destination. The ACCEPT
+// rules of [addAllowNATPreRoutingAccept] end the chain before the
+// DNAT rules for the TCP that a CIDR rule or a catch-all FQDN rule
+// with the TCP field set allows. Before the DNAT rules, the function
+// adds one more ACCEPT rule for each TCP port range that a rule
+// without an L3 selector lists. See [addOpenPortRule].
 //
 // When unrestricted is true, a rule without an L3 selector opens
 // every port, and the filter chain accepts all forwarded TCP. The
@@ -2508,7 +2578,7 @@ func addNATPreRouting(
 func addFQDNTLSPreRouting(
 	conn Conn, table *nftables.Table, chain *nftables.Chain,
 	catchAllFQDNRules []config.CatchAllFQDNRule, catchAllSets map[int]setRef,
-	cidr4 []config.ResolvedCIDR, openPorts []config.ResolvedOpenPort, unrestricted bool,
+	openPorts []config.ResolvedOpenPort, unrestricted bool,
 ) {
 	dnats := fqdnTLSRedirectMatches(catchAllFQDNRules, catchAllSets, false)
 	if len(dnats) == 0 || unrestricted {
@@ -2522,25 +2592,6 @@ func addFQDNTLSPreRouting(
 		matchNotLocalDst(),
 	)
 
-	accept := verdictExprs(expr.VerdictAccept)
-
-	// Catch-all FQDN ACCEPT: the CIDR catch-all listener does not
-	// serve forwarded TCP, so the FORWARD chain accepts that TCP.
-	for _, rule := range catchAllFQDNRules {
-		if !rule.TCP {
-			continue
-		}
-
-		conn.AddRule(&nftables.Rule{
-			Table: table, Chain: chain,
-			Exprs: flatExprs(guard, setLookupDst(catchAllSets[rule.RuleIndex].set4), accept),
-		})
-	}
-
-	// CIDR ACCEPT: one chain for each CIDR rule.
-	addCIDRTCPChains(conn, table, chain, cidr4, "fqdn_tls_cidr",
-		flatExprs(matchNotIIFName("lo"), matchNFProto(unix.NFPROTO_IPV4)), accept)
-
 	// Open TCP port range ACCEPT.
 	for _, op := range openPorts {
 		if op.Protocol != config.ProtoTCP || op.EndPort == 0 {
@@ -2549,7 +2600,11 @@ func addFQDNTLSPreRouting(
 
 		conn.AddRule(&nftables.Rule{
 			Table: table, Chain: chain,
-			Exprs: flatExprs(guard, matchDstPortOrRange(port16(op.Port), port16(op.EndPort)), accept),
+			Exprs: flatExprs(
+				guard,
+				matchDstPortOrRange(port16(op.Port), port16(op.EndPort)),
+				verdictExprs(expr.VerdictAccept),
+			),
 		})
 	}
 

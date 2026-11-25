@@ -1244,11 +1244,17 @@ func TestApplyRules_DenyICMPWithCIDR(t *testing.T) {
 }
 
 // natSendsTCPToEnvoy reports whether a rule of a NAT base chain sends
-// TCP to an Envoy listener. Such a rule is a REDIRECT or a DNAT that
-// does not match port 53, a jump to a per-rule CIDR chain, or a jump
-// to the fqdn_nat chain.
+// TCP to an Envoy listener. A REDIRECT or a DNAT that does not match
+// port 53 is such a rule. So is a jump to a per-rule CIDR chain of
+// the NAT output chain or to the fqdn_nat chain. A jump to a per-rule
+// CIDR chain of the NAT prerouting chain is not such a rule, because
+// that chain ACCEPTs its TCP.
 func natSendsTCPToEnvoy(r *nftables.Rule) bool {
 	if verdict, chain := ruleVerdict(r); verdict == expr.VerdictJump {
+		if strings.HasPrefix(chain, "cidr_nat_pre_") {
+			return false
+		}
+
 		return strings.HasPrefix(chain, "cidr_nat_") || chain == "fqdn_nat"
 	}
 
@@ -1498,9 +1504,23 @@ func TestApplyRules_DenyPortOnly_SkipsNAT(t *testing.T) {
 
 					var got []string
 
+					// The first ACCEPT of nat_prerouting for the TCP
+					// that an FQDN rule without ports allows. Every
+					// ACCEPT of a denied port must precede it, because
+					// a deny rule overrides each allow rule.
+					firstAllow := len(acceptRules)
+
 					for _, i := range tcpAccepts(acceptRules) {
 						r := acceptRules[i]
 
+						if chain == "nat_prerouting" && ruleLookupSet(r) != "" {
+							firstAllow = min(firstAllow, i)
+
+							continue
+						}
+
+						assert.Less(t, i, firstAllow,
+							"%s: ACCEPT %d must precede the ACCEPT rules of the allow rules", acceptChain, i)
 						assert.Less(t, i, firstToEnvoy,
 							"%s: ACCEPT %d must precede the rules that send TCP to Envoy", acceptChain, i)
 						assert.Greater(t, i, lastLoopback,
@@ -3160,7 +3180,10 @@ func cidrNATRuleDesc(t *testing.T, chain string, i int, r *nftables.Rule) string
 func TestApplyRules_CIDR_NATRedirect(t *testing.T) {
 	t.Parallel()
 
-	const chainPrefix = "cidr_nat_"
+	const (
+		chainPrefix    = "cidr_nat_"
+		preChainPrefix = "cidr_nat_pre_"
+	)
 
 	tcp := func(port string, endPort int) []config.PortRule {
 		return []config.PortRule{{Ports: []config.Port{{Port: port, EndPort: endPort, Protocol: "TCP"}}}}
@@ -3362,7 +3385,7 @@ func TestApplyRules_CIDR_NATRedirect(t *testing.T) {
 				got := map[string][]string{}
 
 				for _, chain := range rec.chainNames() {
-					if !strings.HasPrefix(chain, chainPrefix) {
+					if !strings.HasPrefix(chain, chainPrefix) || strings.HasPrefix(chain, preChainPrefix) {
 						continue
 					}
 
@@ -6722,7 +6745,8 @@ func denyLogIndices(t *testing.T, rules []*nftables.Rule) []int {
 //   - An ACCEPT of a per-rule allow chain (cidr_N or icmp_N) or a
 //     DROP of a per-rule deny chain (deny_cidr_N or deny_icmp_N) has
 //     no log rule in front of it.
-//   - A NAT chain of a deny rule (deny_cidr_nat_N) holds a log rule.
+//   - A NAT chain of a deny rule (deny_cidr_nat_N) or of an allow
+//     rule (cidr_nat_N) holds a log rule.
 func logIndicesByChain(t *testing.T, rec *ruleRecorder) (map[string][]int, map[string][]int) {
 	t.Helper()
 
@@ -6750,7 +6774,7 @@ func logIndicesByChain(t *testing.T, rec *ruleRecorder) (map[string][]int, map[s
 		var logged expr.VerdictKind
 
 		switch {
-		case strings.HasPrefix(c.Name, "deny_cidr_nat_"):
+		case strings.HasPrefix(c.Name, "deny_cidr_nat_"), strings.HasPrefix(c.Name, "cidr_nat_"):
 			for _, r := range rules {
 				assert.False(t, ruleHasLog(r), "NAT chain %s must not log", c.Name)
 			}

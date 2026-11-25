@@ -1181,10 +1181,9 @@ func isBareWildcard(pattern string) bool {
 // listener on [CIDRCatchAllPort] forwards the locally originated TCP
 // of that port to its original destination. In daemon mode, the VM
 // forwards the TCP of a container to the CIDR on that port without
-// Envoy. When another rule gives the port a listener of Envoy, the
-// forwarded IPv4 TCP of the port goes to Envoy instead. The firewall
-// sends the TCP of the ports in L7Ports to Envoy, which applies the
-// HTTP rules.
+// Envoy, also when another rule gives the port a listener of Envoy.
+// The firewall sends the TCP of the ports in L7Ports to Envoy, which
+// applies the HTTP rules.
 //
 // If the parent rule has toPorts, the CIDR is port-scoped (L3 AND L4);
 // otherwise the CIDR allows any port. Port 0 scopes the CIDR to
