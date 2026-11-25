@@ -232,9 +232,13 @@ func (g *envoyGuard) procAttr() *syscall.SysProcAttr {
 
 // removeOnDeath names the file at path to the guard process. When the
 // proxy dies without a shutdown, the guard process removes that file
-// before it kills its group. The guard process leaves a directory at
-// path in place, and it removes a symbolic link, not the target of the
-// link.
+// before it kills its group. The guard process removes the files in
+// the order of the calls, and it waits at most [envoyGuardRemoveWait]
+// for all of them together. It leaves the file when its removal
+// returns an error, or when it has not removed the file by the end of
+// that wait, for example because the removal of an earlier file did
+// not end. The guard process leaves a directory at path in place, and
+// it removes a symbolic link, not the target of the link.
 //
 // The guard process resolves a relative path against its working
 // directory, which is the working directory of the proxy at the start

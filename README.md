@@ -331,10 +331,18 @@ each other, see [Stats event store](#stats-event-store).
 
 A script that starts the proxy can wait for the ready file before it
 sends requests. The proxy removes a ready file from an earlier run at
-startup, and it removes its own ready file at its shutdown. On Linux,
-the file stays after a proxy that dies without the shutdown, and it then
-exists while no proxy listens. When `--ready-file` names a directory,
-the proxy exits with an error and leaves the directory in place.
+startup, and it removes its own ready file at its shutdown. When
+`--ready-file` names a directory, the proxy exits with an error and
+leaves the directory in place.
+
+The ready file can stay after a proxy that dies without the shutdown,
+and it then exists while no proxy listens. On Linux, the file always
+stays after such a death. On macOS, the file stays when the guard
+process of the proxy has died or stopped. It also stays when the removal
+of the file by the guard process returns an error. It stays as well when
+the guard process has not removed the file one second after the death of
+the proxy. A slow removal of the access log socket can cause that,
+because the guard process removes the socket first.
 
 At most one proxy serves an address. A proxy that does not serve its
 address exits with an error that names the address, and it does not
@@ -395,10 +403,10 @@ shutdown does not remove its ready file, and it does not remove its
 access log socket. The following table lists what happens on each system
 after the proxy dies.
 
-| System | Envoy                                                    | The ready file and the access log socket                    |
-| ------ | -------------------------------------------------------- | ----------------------------------------------------------- |
-| Linux  | The kernel kills Envoy.                                  | Both files stay.                                            |
-| macOS  | The guard process, `terrarium envoy-guard`, kills Envoy. | The guard process removes both files before it kills Envoy. |
+| System | Envoy                                                    | The ready file and the access log socket                                                                                                                              |
+| ------ | -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Linux  | The kernel kills Envoy.                                  | Both files stay.                                                                                                                                                      |
+| macOS  | The guard process, `terrarium envoy-guard`, kills Envoy. | The guard process removes both files before it kills Envoy. It leaves a file whose removal returns an error, and each file that it has not removed within one second. |
 
 On Linux, the next proxy that names the same ready file removes the file
 at startup. The next proxy that uses the same socket path replaces the
@@ -411,6 +419,18 @@ It therefore keeps running when you send one of those signals by process
 name, such as with `pkill -QUIT terrarium`. A SIGKILL or a SIGSTOP of
 the guard process leaves Envoy without a guard, and so does a SIGEMT.
 When the proxy then dies, Envoy keeps running, and both files stay.
+
+The guard process removes the access log socket and then the ready file.
+It waits at most one second for both removals together before it kills
+Envoy. The removal can take longer on a file system that does not
+answer, such as a network mount whose server is down. The guard process
+then kills Envoy and leaves each file that it has not removed. It also
+leaves each file whose removal returns an error, for example on a file
+system that became read-only.
+
+As on Linux, the next proxy that names the same ready file removes a
+ready file that stays. The next proxy that uses the same socket path
+replaces a socket that stays.
 
 The Envoy events of a request depend on the
 [security mode](#security-modes) of the policy and on the kind of the

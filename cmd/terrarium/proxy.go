@@ -990,8 +990,11 @@ func newProbeToken() (string, error) {
 // A proxy that dies without a shutdown removes neither usr.ReadyFile
 // nor its access log socket. On Linux, both files stay until the next
 // proxy that names them starts, so usr.ReadyFile can exist while no
-// proxy listens. On every other system, the guard process removes both
-// files before it kills Envoy. See [guardProxyFile].
+// proxy listens. On every other system, the guard process removes the
+// files one at a time before it kills Envoy. It kills Envoy at most
+// [envoyGuardRemoveWait] after the first removal starts, and it leaves
+// each file that it has not removed by then. It also leaves each file
+// whose removal returns an error. See [guardProxyFile].
 //
 // SIGINT, SIGTERM, and SIGHUP shut the proxy down. A hangup of the
 // terminal sends SIGHUP to the proxy and not to Envoy, so the proxy
