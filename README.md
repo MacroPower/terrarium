@@ -116,8 +116,7 @@ The workflow also confirms that each pinned binary accepts Envoy
 configurations of the proxy. Together, those configurations name every
 Envoy extension type and every format command that the proxy configures.
 The workflow runs that check on every pull request that changes the
-pinned version or the code that generates the Envoy configuration of the
-proxy.
+pinned version or the code of the `terrarium` command.
 
 Terrarium pins one build for each platform in the following table. The
 table names the source of each build and the check of its origin that

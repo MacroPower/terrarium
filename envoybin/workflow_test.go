@@ -509,9 +509,12 @@ func TestWorkflowChecksProvenanceForPinChanges(t *testing.T) {
 // the release step. A change to the pin of envoybin or to the workflow must
 // run every step. A change to the code that checks the pin must run the
 // provenance step. A change to a pin or to the release that internal/re2
-// ports must run the release step. A change to the code that generates the
-// proxy bootstraps or to internal/re2 must start the verify jobs, because
-// they load the bootstraps and compare internal/re2 with the pinned builds.
+// ports must run the release step.
+//
+// The verify jobs load the bootstraps that the terrarium command generates,
+// and they compare internal/re2 with the pinned builds. A change to the
+// command or to a package of the repository that the command imports must
+// therefore start the verify jobs. One of those packages is internal/re2.
 // Such a change must skip the provenance step and the release step, which
 // fail during an outage of a service that they read.
 func TestWorkflowFindsChanges(t *testing.T) {
@@ -525,6 +528,11 @@ func TestWorkflowFindsChanges(t *testing.T) {
 		readme    = "README.md"
 		manifest  = "envoybin/manifest.go"
 		generator = "envoy/route.go"
+
+		// testHelper and limaFlake are files that the terrarium command
+		// is not built from.
+		testHelper = "dnstest/dnstest.go"
+		limaFlake  = "lima/flake.nix"
 	)
 
 	// The outputs that the step writes for each kind of change.
@@ -604,7 +612,7 @@ func TestWorkflowFindsChanges(t *testing.T) {
 		},
 		"pull request changes the bootstrap generator and other files": {
 			event:   eventPullRequest,
-			commits: [][]string{{readme}, {generator, "firewall/rules.go"}},
+			commits: [][]string{{readme}, {generator, testHelper}},
 			want:    wantLoad,
 		},
 		"pull request changes the proxy command": {
@@ -659,7 +667,7 @@ func TestWorkflowFindsChanges(t *testing.T) {
 		},
 		"pull request changes other files": {
 			event:   eventPullRequest,
-			commits: [][]string{{readme}, {"firewall/rules.go", ".github/workflows/validate.yaml"}},
+			commits: [][]string{{readme}, {testHelper, ".github/workflows/validate.yaml"}},
 			want:    wantNone,
 		},
 		"base branch changes the manifest after the fork": {
@@ -693,7 +701,7 @@ func TestWorkflowFindsChanges(t *testing.T) {
 		},
 		"push changes other files": {
 			event:   eventPush,
-			commits: [][]string{{readme}, {"dnsproxy/proxy.go"}},
+			commits: [][]string{{readme}, {limaFlake}},
 			want:    wantNone,
 		},
 		"push creates the branch": {
@@ -715,14 +723,22 @@ func TestWorkflowFindsChanges(t *testing.T) {
 		},
 	}
 
-	// A package that the generator of the proxy bootstraps imports can
-	// change the bootstraps, so a change to it must start the verify jobs.
-	// No such package holds the pin or the code that checks it.
-	for _, dir := range bootstrapPackageDirs(t) {
+	// The terrarium command generates the proxy bootstraps, and the go
+	// command builds it from each package that it imports. A change to
+	// such a package can therefore change the bootstraps, so it must start
+	// the verify jobs. Among those packages, only envoybin holds the pin,
+	// so a change to it runs every step. None of them holds the code that
+	// checks the pin.
+	for _, dir := range commandPackageDirs(t) {
+		want := wantLoad
+		if dir == "envoybin" {
+			want = wantAll
+		}
+
 		tests["pull request changes the package in "+dir] = changeTest{
 			event:   eventPullRequest,
 			commits: [][]string{{dir + "/change.go"}},
-			want:    wantLoad,
+			want:    want,
 		}
 	}
 
@@ -781,40 +797,56 @@ func TestWorkflowFindsChanges(t *testing.T) {
 	}
 }
 
-// bootstrapPackageDirs returns the directory of each package of the
-// repository that the envoy and certs packages import, with those two
-// packages. The directories are relative to the root of the repository,
-// with forward slashes. The proxy command generates its bootstraps with
-// the envoy package and creates their certificates with the certs
-// package.
-func bootstrapPackageDirs(t *testing.T) []string {
+// commandPackageDirs returns the directory of each package of the
+// repository that the go command builds the terrarium command from. Those
+// packages are the command and each package of the repository that it
+// imports, directly or through another package. The directories are
+// relative to the root of the repository, with forward slashes.
+//
+// A build constraint can give the command another import on another
+// platform. The function therefore lists the packages for each platform
+// of [envoybin.DefaultManifest], because the envoy workflow has one verify
+// job for each of those platforms.
+func commandPackageDirs(t *testing.T) []string {
 	t.Helper()
 
 	root, err := filepath.Abs("..")
 	require.NoError(t, err)
 
-	cmd := exec.CommandContext(t.Context(), "go", "list", "-deps",
-		"-f", "{{if .Module}}{{if .Module.Main}}{{.Dir}}{{end}}{{end}}",
-		"./envoy", "./certs")
-	cmd.Dir = root
-
-	out, err := cmd.Output()
-	require.NoError(t, err)
-
 	var dirs []string
 
-	for line := range strings.Lines(string(out)) {
-		dir := strings.TrimSpace(line)
-		if dir == "" {
-			continue
+	for p := range envoybin.DefaultManifest().Builds {
+		cmd := exec.CommandContext(t.Context(), "go", "list", "-deps",
+			"-f", "{{if .Module}}{{if .Module.Main}}{{.Dir}}{{end}}{{end}}",
+			"./cmd/terrarium")
+		cmd.Dir = root
+
+		// The go command lists the packages of the platform that the
+		// two variables name.
+		cmd.Env = append(os.Environ(), "GOOS="+p.OS, "GOARCH="+p.Arch)
+
+		out, err := cmd.Output()
+		require.NoError(t, err, "go list for %s", p)
+
+		for line := range strings.Lines(string(out)) {
+			dir := strings.TrimSpace(line)
+			if dir == "" {
+				continue
+			}
+
+			rel, err := filepath.Rel(root, dir)
+			require.NoError(t, err)
+
+			rel = filepath.ToSlash(rel)
+			if !slices.Contains(dirs, rel) {
+				dirs = append(dirs, rel)
+			}
 		}
-
-		rel, err := filepath.Rel(root, dir)
-		require.NoError(t, err)
-
-		dirs = append(dirs, filepath.ToSlash(rel))
 	}
 
+	// The list must hold the command and the packages that generate the
+	// bootstraps and their certificates.
+	require.Contains(t, dirs, "cmd/terrarium")
 	require.Contains(t, dirs, "envoy")
 	require.Contains(t, dirs, "certs")
 

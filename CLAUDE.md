@@ -69,17 +69,28 @@ that step. The paths that a change touches therefore select the steps that run,
 as the following table shows. A change that touches the paths of more than one
 row runs the steps of each of those rows.
 
-| Paths that the change touches                                                                                                              | Steps of each verify job              |
-| ------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------- |
-| `envoybin` or `.github/workflows/envoy.yaml`                                                                                               | Every step                            |
-| `cmd/envoymanifest`, `go.work`, or `go.work.sum`                                                                                           | Every step except the release step    |
-| `ci/main.go`, `internal/re2/release.go`, or `internal/re2/release_test.go`                                                                 | Every step except the provenance step |
-| The code that generates the bootstraps or the RE2 port: `cmd/terrarium`, `envoy`, `config`, `internal/re2`, `certs`, `go.mod`, or `go.sum` | The load step and the compare step    |
-| None of those paths                                                                                                                        | No verify job runs                    |
+| Paths that the change touches                                                                                       | Steps of each verify job              |
+| ------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
+| `envoybin` or `.github/workflows/envoy.yaml`                                                                        | Every step                            |
+| `cmd/envoymanifest`, `go.work`, or `go.work.sum`                                                                    | Every step except the release step    |
+| `ci/main.go`, `internal/re2/release.go`, or `internal/re2/release_test.go`                                          | Every step except the provenance step |
+| `cmd/terrarium`, `go.mod`, `go.sum`, or a package of the repository that `cmd/terrarium` imports, except `envoybin` | The load step and the compare step    |
+| None of those paths                                                                                                 | No verify job runs                    |
 
 The `changes` job of the workflow holds the lists of paths, and
 `TestWorkflowFindsChanges` in `envoybin` runs the script of that job. Change the
 lists and the test together.
+
+The `terrarium` command generates the bootstraps, and the go command builds it
+from `cmd/terrarium` and from each package that `cmd/terrarium` imports. A
+change to one of those packages can therefore change the bootstraps. For
+example, `accesslog` decides whether a bootstrap holds the access loggers.
+
+`TestWorkflowFindsChanges` finds the packages of the repository that
+`cmd/terrarium` imports with `go list -deps ./cmd/terrarium`, for each platform
+of the manifest. It fails when the `changes` job does not start the verify jobs
+for a change to one of those packages. Add the directory of the package to the
+last list of the job then.
 
 `verify` moves the build that it checked into its `dir` argument, which is the
 directory of the load step. Each job therefore downloads its build one time.

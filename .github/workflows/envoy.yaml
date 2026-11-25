@@ -14,10 +14,11 @@ name: envoy
 #
 # The load step loads the proxy bootstraps of terrarium with the build. It
 # fails when the build rejects a bootstrap, for example because the build
-# lacks an Envoy extension that the bootstrap names. The verify jobs therefore
-# also run for a change to the code that generates the bootstraps. For such a
-# change, the jobs skip the provenance step, because the pin still names the
-# builds that passed it.
+# lacks an Envoy extension that the bootstrap names. The terrarium command
+# generates the bootstraps, and each package that the command imports can
+# change them. The verify jobs therefore also run for a change to the command
+# or to one of those packages. For such a change, the jobs skip the provenance
+# step, because the pin still names the builds that passed it.
 #
 # The compare step compares internal/re2 with the build. The config
 # validation accepts a regular expression only when internal/re2 parses it and
@@ -94,9 +95,16 @@ jobs:
       # group holds the pin of envoybin, the tool that checks it, the Go
       # workspace, and this workflow. The second group holds the pins of
       # envoybin and of ci/main.go, the release of RE2 that internal/re2
-      # ports, and its test. It also holds this workflow. The third group
-      # holds the code that generates the proxy bootstraps, the dependencies
-      # of that code, and internal/re2.
+      # ports, and its test. It also holds this workflow.
+      #
+      # The third group holds the terrarium command, which generates the
+      # proxy bootstraps. It also holds each package of the repository that
+      # the command imports on a platform of the verify jobs, except for
+      # envoybin. One of those packages is internal/re2. The group also
+      # holds go.mod and go.sum of the root module. When the command imports
+      # another package of the repository, add the directory of that package
+      # to the third group. TestWorkflowFindsChanges in envoybin fails until
+      # the group holds it.
       #
       # The provenance output is "true" when the change touches a path of
       # the first group. The verify jobs then run the provenance step. The
@@ -147,10 +155,22 @@ jobs:
             if [ "$provenance" = false ] && [ "$release" = false ] &&
               git diff --quiet "$base" HEAD -- \
                 cmd/terrarium \
-                envoy \
-                config \
-                internal/re2 \
+                accesslog \
                 certs \
+                config \
+                dnscache \
+                dnsproxy \
+                envoy \
+                eventstore \
+                firewall \
+                internal/lookpath \
+                internal/re2 \
+                jail \
+                mcpserver \
+                nflog \
+                privdrop \
+                status \
+                sysctl \
                 go.mod \
                 go.sum; then
               verify=false
