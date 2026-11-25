@@ -693,15 +693,28 @@ process can send PPPoE session frames past the policy.
 The firewall, DNS proxy, and Envoy all derive their behavior from the same parsed
 policy. Three modes:
 
-- Unrestricted (nil egress): all traffic allowed, routed through Envoy so access
-  events flow into the SQLite event store.
+- Unrestricted (nil egress): all traffic allowed. The firewall routes locally
+  originated TCP and UDP through Envoy, so access events flow into the SQLite
+  event store.
 - Blocked (`egress: [{}]`): all traffic denied, DNS returns REFUSED, no Envoy.
 - Filtered (rules with FQDN/CIDR/L7 matchers): per-rule chain isolation with
   OR semantics, FQDN IP sets with per-element TTLs, Envoy MITM for L7 inspection.
-  The firewall routes all TCP (FQDN and CIDR) through Envoy. The CIDR
-  catch-all listener of Envoy forwards the TCP of CIDR rules and of FQDN rules
-  without ports via original_dst. The firewall routes UDP through Envoy via
-  TPROXY.
+  The firewall routes locally originated TCP (FQDN and CIDR) through Envoy. The
+  CIDR catch-all listener of Envoy forwards the TCP of CIDR rules and of FQDN
+  rules without ports via original_dst. The firewall routes UDP through Envoy
+  via TPROXY.
+
+Locally originated traffic is the traffic of the user process in container
+mode. In [daemon mode](#daemon-mode), it is the traffic of each process of the
+VM except Envoy and the root processes.
+
+The containers of a VM in daemon mode send forwarded traffic. The firewall
+redirects forwarded TCP to Envoy only on the ports that
+[Forwarded TCP](#forwarded-tcp) names. On the ports that Envoy proxies for the
+policy, it redirects only IPv4 TCP. The VM forwards the other TCP that the
+firewall accepts to its destination without Envoy. Under an unrestricted policy,
+the firewall accepts all of that TCP. On the ports that Envoy does not proxy,
+that TCP includes the TCP of CIDR rules and of FQDN rules without ports.
 
 Allow, deny, and error events from the DNS proxy and Envoy land in an embedded
 SQLite event store; query with `terrarium stats` (see below). Stats is opt-in;
@@ -709,9 +722,18 @@ set `stats.enabled: true` in YAML.
 
 ### Traffic routing
 
-In non-blocked modes, all terrarium traffic passes through Envoy for access logging
-and policy enforcement. TCP and UDP use different interception mechanisms because
-of how the kernel recovers original destination addresses.
+In non-blocked modes, the firewall sends locally originated TCP and UDP to Envoy
+for access logging and policy enforcement. DNS goes to the DNS proxy, and the
+TCP that an `egressDeny` rule denies keeps its destination. TCP and UDP use
+different interception mechanisms because of how the kernel recovers original
+destination addresses.
+
+The NAT output chain and the mangle output chain redirect locally originated
+traffic. In container mode, they redirect the traffic of the user process. In
+[daemon mode](#daemon-mode), they redirect the traffic of each process of the
+VM except Envoy and the root processes. The forwarded TCP of a container in
+daemon mode does not pass the NAT output chain. The firewall redirects it to
+Envoy only on the ports that [Forwarded TCP](#forwarded-tcp) names.
 
 ```mermaid
 graph TD
@@ -874,7 +896,8 @@ In [daemon mode](#daemon-mode), forwarded container TCP does not pass the NAT
 output chain. The `nat_prerouting` chain sends forwarded IPv4 TCP to Envoy only
 on the ports that Envoy proxies, such as a port that another rule names. The
 `forward` chain accepts other forwarded TCP to the addresses of the domains of
-an entry with `serverNames` and does not check the server name.
+an entry with `serverNames` and does not check the server name. See
+[Forwarded TCP](#forwarded-tcp).
 
 #### Open TCP ports
 
@@ -904,6 +927,64 @@ listener of Envoy is such a service.
 On port 80, the server of the Host header can listen on an address of the host.
 So an open port 80 allows HTTP to a local service. See
 [Rules without an L3 selector](docs/cnp-compatibility.md#rules-without-an-l3-selector).
+
+#### Forwarded TCP
+
+In [daemon mode](#daemon-mode), the VM forwards the TCP of its containers, so
+that TCP does not pass the NAT output chain. Forwarded TCP to port 53 goes to
+the DNS proxy. The `nat_prerouting` chain sends other forwarded TCP to Envoy
+only over IPv4 and only on the ports that Envoy proxies. Under an unrestricted
+policy, those ports are 80, 443, and the port of each `tcpForwards` entry.
+Under a filtered policy, Envoy proxies these ports:
+
+- The TCP ports of FQDN rules.
+- The TCP ports of CIDR rules with `serverNames` or HTTP rules.
+- Each [open TCP port](#open-tcp-ports).
+- The port of each `tcpForwards` entry.
+
+The rules of the `nat_prerouting` chain do not compare the destination with
+the CIDR rules or with the FQDN rules without ports. So on those ports,
+forwarded IPv4 TCP to an address of such a rule goes to the listener of the
+port. It does not go to the CIDR catch-all listener.
+
+Forwarded TCP of each IP family to the port of a transparent listener of
+Envoy, such as port 15080 of any address, also goes to Envoy. The
+`mangle_prerouting` chain marks that TCP, and policy routing delivers it to the
+listener. The [Daemon mode](#daemon-mode) section names the ports of listeners
+that the chain leaves without the mark under a filtered policy, such as port 15003.
+
+The `forward` chain evaluates the rest of the forwarded TCP. Apart from DNS
+and the TCP that the `mangle_prerouting` chain marks for a transparent
+listener, the rest is this TCP:
+
+- The IPv4 TCP on every port that Envoy does not proxy.
+- The IPv4 TCP that an `egressDeny` rule denies on the ports that Envoy
+  proxies.
+- The IPv6 TCP on every port.
+
+The VM forwards the TCP that the chain accepts to its destination. That TCP
+does not pass Envoy, so Envoy does not apply a policy to it and does not
+record an event for it.
+
+Under an unrestricted policy, the chain accepts all of that TCP, and the event
+store does not hold an event for it. Under a filtered policy, the chain drops
+the TCP that an `egressDeny` rule denies. It then accepts only the TCP that one
+of these rules allows:
+
+- A CIDR rule without `serverNames`, on each port of the rule that has no HTTP
+  rules.
+- An FQDN rule without ports.
+- A rule without an L3 selector that lists a TCP port range.
+- A rule without an L3 selector that opens every port, with port `0` or
+  without `ports`.
+
+The chain drops every other TCP. Over IPv6, it therefore drops the TCP of a
+container to the TCP ports of FQDN rules and to the open TCP ports, unless one
+of those rules also allows that TCP.
+
+For example, under the rule `toCIDR: ["10.9.9.9/32"]`, a container connects to
+port 8080 of `10.9.9.9` without Envoy. With `logging.firewall.enabled`, the
+firewall logs the first packet of each flow that those rules allow.
 
 #### UDP (TPROXY)
 
@@ -1190,9 +1271,9 @@ The event holds no `rule_index`, because `rule_index` counts the rules of
 `egress`. When several `egressDeny` rules drop a packet, the event names one
 of them, which is not always the first one in `egressDeny`.
 
-Envoy handles most TCP flows, such as the TCP flows of FQDN rules and of CIDR
-rules, so their events are Envoy events. These firewall events hold no
-`rule_index`:
+Envoy handles most TCP flows, such as the locally originated TCP flows of FQDN
+rules and of CIDR rules, so their events are Envoy events. These firewall
+events hold no `rule_index`:
 
 - The allow events of a policy without `egress` rules.
 - The deny events of packets that an `egressDeny` rule drops.
@@ -1365,13 +1446,30 @@ locally-originated traffic:
 | `nat_prerouting`    | PREROUTING  | -100     | DNAT forwarded IPv4 DNS + per-port TCP to Envoy on `127.0.0.1`    |
 | `bridge_prerouting` | PREROUTING  | -300     | Take forwarded UDP away from the Linux bridge of the container    |
 | `mangle_prerouting` | PREROUTING  | -150     | Send forwarded UDP and IPv6 TCP DNS to Envoy or the DNS proxy     |
-| `forward`           | FORWARD     | 0        | Policy-evaluate forwarded traffic not intercepted by DNAT (ICMP)  |
+| `forward`           | FORWARD     | 0        | Policy-evaluate forwarded traffic without a DNAT or a TPROXY mark |
 | `input`             | INPUT       | 0        | Policy-evaluate forwarded UDP before Envoy receives it            |
 | `postrouting_guard` | POSTROUTING | 0        | Catch locally-originated leaks (forwarded traffic passes through) |
 
 Forwarded IPv4 TCP to the ports that Envoy proxies uses DNAT in NAT PREROUTING.
-The `forward` chain evaluates other forwarded TCP, except IPv6 TCP to port 53,
-which goes to the DNS proxy. When `br_netfilter` is loaded (required for
+The `forward` chain evaluates other forwarded TCP, and the VM forwards the TCP
+that the chain accepts to its destination, without Envoy. See
+[Forwarded TCP](#forwarded-tcp).
+
+The `forward` chain does not evaluate two kinds of forwarded TCP:
+
+- **DNS**: TCP to port 53 goes to the DNS proxy. The `nat_prerouting` chain
+  sends the IPv4 TCP there with a DNAT, and the `mangle_prerouting` chain sends
+  the IPv6 TCP there with a TPROXY mark.
+- **Transparent listeners**: the `mangle_prerouting` chain marks the TCP to the
+  port of a transparent listener of Envoy, so that TCP goes to Envoy. Under a
+  filtered policy, the chain does not mark TCP to the port of a listener that
+  forwards each connection to its original destination, such as port 15003.
+  The `forward` chain evaluates that TCP, as the paragraph about the CIDR
+  catch-all listener says. Under an unrestricted policy, the chain marks TCP to
+  the port of every transparent listener. It includes port 15001, whose
+  listener forwards each connection to its original destination.
+
+When `br_netfilter` is loaded (required for
 bridge-networked containers), bridged frames traverse netfilter inet hooks so
 terrarium's nftables rules see the traffic. DNAT is required
 because `br_nf_pre_routing_finish` (the br_netfilter continuation after inet
