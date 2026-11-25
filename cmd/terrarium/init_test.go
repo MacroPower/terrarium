@@ -5,7 +5,9 @@ package main
 import (
 	"errors"
 	"net"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
@@ -17,6 +19,7 @@ import (
 	"go.jacobcolvin.com/terrarium/accesslog"
 	"go.jacobcolvin.com/terrarium/config"
 	"go.jacobcolvin.com/terrarium/dnstest"
+	"go.jacobcolvin.com/terrarium/firewall"
 )
 
 // requireUDPPortReleased fails the test unless the UDP address addr
@@ -528,4 +531,117 @@ func TestInitEnvoyArgs(t *testing.T) {
 		"--concurrency", "2",
 		"--disable-hot-restart",
 	}, got)
+}
+
+// traversableTempDir returns a new directory for the test, as
+// t.TempDir does. [ensurePathTraversable] adds the world-execute bit
+// to each directory between the bootstrap and the root directory. A
+// test that runs it must not change the modes of directories outside
+// the temporary directories of the test. So traversableTempDir adds
+// the bit to the directories that the testing package created for
+// the test. It skips the test when a directory from [os.TempDir] up
+// to the root directory lacks the bit.
+func traversableTempDir(t *testing.T) string {
+	t.Helper()
+
+	tmp, err := filepath.EvalSymlinks(os.TempDir()) //nolint:usetesting // the parent of t.TempDir.
+	require.NoError(t, err)
+
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+
+	for d := dir; d != tmp; d = filepath.Dir(d) {
+		require.NotEqual(t, "/", d, "%s must be inside %s", dir, tmp)
+
+		info, err := os.Stat(d)
+		require.NoError(t, err)
+		require.NoError(t, os.Chmod(d, info.Mode().Perm()|0o001))
+	}
+
+	for d := tmp; ; d = filepath.Dir(d) {
+		info, err := os.Stat(d)
+		require.NoError(t, err)
+
+		if info.Mode().Perm()&0o001 == 0 {
+			t.Skipf("%s is not world-traversable", d)
+		}
+
+		if d == "/" {
+			break
+		}
+	}
+
+	return dir
+}
+
+// TestSetupInfrastructureReplacesBootstrap checks that a start of init
+// or of the daemon replaces the bootstrap that it finds. The test
+// starts from a bootstrap as terrarium v0.7.0 generated it, which
+// names the system CA bundle as the roots that verify upstream
+// servers. The start installs the CA in that bundle. So the Envoy of
+// such a bootstrap accepts an upstream server certificate that the CA
+// signed. The bootstrap also comes from another config file than the
+// config file of the start. The firewall and the DNS proxy of the
+// start take their rules from that config file, so Envoy must not
+// load the rules of another one.
+//
+// The test also checks that the start makes the directory of an
+// existing bootstrap traversable for the user of Envoy.
+//
+// The CA directory of the user holds a directory in place of ca.pem.
+// So the start returns an error at the install of the CA, which comes
+// after the generation. The start therefore does not reach the steps
+// that need root and nftables. The config file of the start has no
+// L7 rules, so the generation does not read that CA directory.
+func TestSetupInfrastructureReplacesBootstrap(t *testing.T) {
+	t.Parallel()
+
+	// setupInfrastructure reads /etc/resolv.conf before it generates
+	// the configs. A hermetic build, such as the Nix sandbox, has no
+	// such file.
+	_, err := os.Stat("/etc/resolv.conf")
+	if err != nil {
+		t.Skip("no /etc/resolv.conf")
+	}
+
+	dir := traversableTempDir(t)
+
+	usr := caInstallFailingUser(t)
+	usr.ConfigPath = filepath.Join(dir, "config.yaml")
+	usr.CertsDir = filepath.Join(dir, "certs")
+	usr.EnvoyConfigPath = filepath.Join(dir, "envoy", "envoy.yaml")
+
+	// The bootstrap names the bundle only, so the bundle can be empty.
+	bundle := filepath.Join(dir, "bundle.pem")
+	require.NoError(t, os.WriteFile(bundle, nil, 0o600))
+
+	before, err := GenerateEnvoyFromConfig(t.Context(), parseProxyConfig(t, mitmPolicy), usr.CertsDir, bundle, false)
+	require.NoError(t, err)
+	require.NoError(t, os.Mkdir(filepath.Dir(usr.EnvoyConfigPath), 0o755))
+	require.NoError(t, os.WriteFile(usr.EnvoyConfigPath, []byte(before), 0o644))
+	require.Equal(t, []string{bundle}, trustedCAFilenames(t, usr.EnvoyConfigPath))
+	require.Contains(t, before, mitmDomain)
+
+	// Only the owner can enter the directory of the bootstrap.
+	require.NoError(t, os.Chmod(filepath.Dir(usr.EnvoyConfigPath), 0o700))
+
+	require.NoError(t, os.WriteFile(usr.ConfigPath, []byte("egress:\n"+
+		"  - toFQDNs:\n"+
+		"      - matchName: after.example\n"+
+		"    toPorts:\n"+
+		"      - ports:\n"+
+		"          - port: \"443\"\n"), 0o600))
+
+	_, err = setupInfrastructure(t.Context(), usr, firewall.UIDs{})
+	require.ErrorContains(t, err, "installing CA")
+
+	after, err := os.ReadFile(usr.EnvoyConfigPath)
+	require.NoError(t, err)
+	assert.Contains(t, string(after), "after.example")
+	assert.NotContains(t, string(after), mitmDomain)
+	assert.NotContains(t, trustedCAFilenames(t, usr.EnvoyConfigPath), bundle)
+
+	info, err := os.Stat(filepath.Dir(usr.EnvoyConfigPath))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o701), info.Mode().Perm())
 }

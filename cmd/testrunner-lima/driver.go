@@ -179,9 +179,10 @@ func (d *driver) restartDaemon(ctx context.Context) error {
 		slog.DebugContext(ctx, "clearing dmesg", slog.String("error", err.Error()))
 	}
 
-	// Remove generated configs so the daemon regenerates them from
-	// the updated terrarium config. The daemon skips generation when
-	// the envoy config already exists.
+	// Remove the files that the daemon of the previous test
+	// generated, such as its CA and its leaf certificates. The daemon
+	// generates the Envoy bootstrap again on every start, also
+	// without this removal.
 	_, err = d.shell(ctx, "sudo", "rm", "-rf", "/var/lib/terrarium/terrarium")
 	if err != nil {
 		slog.DebugContext(ctx, "removing generated configs", slog.String("error", err.Error()))

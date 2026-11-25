@@ -279,10 +279,6 @@ type reloadInputs struct {
 //     shut down. The nftables rules or the guard table keep the VM
 //     fail-closed.
 //
-// After an error from [replaceInfrastructure], reloadInfrastructure
-// removes the Envoy bootstrap that [prepareReload] generated. See
-// [removeEnvoyBootstrap] for the reason.
-//
 // After both phases succeed, reloadInfrastructure records the new
 // config in the event store of inf with [recordPolicySnapshot]. A
 // reload that stops in either phase records no snapshot.
@@ -297,12 +293,6 @@ func reloadInfrastructure(ctx context.Context, usr *config.User, uids firewall.U
 		},
 		func(in *reloadInputs) error {
 			return replaceInfrastructure(ctx, usr, uids, inf, in)
-		},
-		func() {
-			err := removeEnvoyBootstrap(usr.EnvoyConfigPath)
-			if err != nil {
-				slog.ErrorContext(ctx, "discarding the configs of the incomplete reload", slog.Any("err", err))
-			}
 		},
 		recordReloadPolicy(ctx, inf, usr),
 	)
@@ -336,12 +326,6 @@ func recordReloadPolicy(ctx context.Context, inf *infra, usr *config.User) func(
 //     error never wraps [ErrReloadRejected], so the caller does not
 //     keep a daemon that runs between two configs.
 //
-// runReloadPhases calls discard only after an error from replace. The
-// daemon then exits, and discard removes what prepare generated, so
-// the next start of the daemon does not reuse it. After an error from
-// prepare, the daemon keeps running, and the next reload generates
-// the configs again.
-//
 // After replace returns nil, and only then, runReloadPhases calls
 // applied with the inputs that replace ran. The daemon then runs the
 // config of those inputs, so applied records that config as the
@@ -349,7 +333,6 @@ func recordReloadPolicy(ctx context.Context, inf *infra, usr *config.User) func(
 func runReloadPhases(
 	prepare func() (*reloadInputs, error),
 	replace func(*reloadInputs) error,
-	discard func(),
 	applied func(*reloadInputs),
 ) error {
 	in, err := prepare()
@@ -359,32 +342,10 @@ func runReloadPhases(
 
 	err = replace(in)
 	if err != nil {
-		discard()
-
 		return err
 	}
 
 	applied(in)
-
-	return nil
-}
-
-// removeEnvoyBootstrap removes the generated Envoy bootstrap at path.
-// A bootstrap that does not exist is not an error.
-//
-// [setupInfrastructure] generates the configs only when the bootstrap
-// does not exist. The daemon therefore removes the bootstrap that it
-// generated when it exits because it cannot run the generated
-// configs. The next start of the daemon then generates the configs
-// from the config file as it is at that time. A corrected config
-// file therefore takes effect. With the bootstrap in place, every
-// restart loads the bootstrap of the config that the daemon cannot
-// run.
-func removeEnvoyBootstrap(path string) error {
-	err := os.Remove(path)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("removing envoy bootstrap: %w", err)
-	}
 
 	return nil
 }

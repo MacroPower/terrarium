@@ -541,7 +541,6 @@ func TestReloadPolicySnapshots(t *testing.T) {
 				return &reloadInputs{cfg: parseProxyConfig(t, policy)}, nil
 			},
 			func(*reloadInputs) error { return replaceErr },
-			func() {},
 			recordReloadPolicy(t.Context(), inf, usr),
 		)
 	}
@@ -582,10 +581,6 @@ func TestReloadPolicySnapshots(t *testing.T) {
 // TestRunReloadPhases checks which errors of a reload wrap
 // [ErrReloadRejected]. The daemon keeps running after an error that
 // wraps it, so an error from the replace phase must never wrap it.
-//
-// The test also checks that the reload discards what it generated
-// only after an error from the replace phase. The daemon exits only
-// then, and its next start must not reuse the generated configs.
 func TestRunReloadPhases(t *testing.T) {
 	t.Parallel()
 
@@ -598,7 +593,6 @@ func TestRunReloadPhases(t *testing.T) {
 		err          error
 		wantRejected bool
 		wantReplace  bool
-		wantDiscard  bool
 		wantApplied  bool
 	}{
 		"both phases succeed": {
@@ -614,7 +608,6 @@ func TestRunReloadPhases(t *testing.T) {
 			replaceErr:  errReplace,
 			err:         errReplace,
 			wantReplace: true,
-			wantDiscard: true,
 		},
 	}
 
@@ -625,10 +618,9 @@ func TestRunReloadPhases(t *testing.T) {
 			inputs := &reloadInputs{}
 
 			var (
-				got       *reloadInputs
-				applied   *reloadInputs
-				replaced  bool
-				discarded bool
+				got      *reloadInputs
+				applied  *reloadInputs
+				replaced bool
 			)
 
 			err := runReloadPhases(
@@ -644,11 +636,6 @@ func TestRunReloadPhases(t *testing.T) {
 					got = in
 
 					return tt.replaceErr
-				},
-				func() {
-					assert.True(t, replaced, "the reload discarded its configs before the replace phase")
-
-					discarded = true
 				},
 				func(in *reloadInputs) {
 					assert.True(t, replaced, "the reload recorded its config before the replace phase")
@@ -670,7 +657,6 @@ func TestRunReloadPhases(t *testing.T) {
 			}
 
 			assert.Equal(t, tt.wantReplace, replaced)
-			assert.Equal(t, tt.wantDiscard, discarded)
 
 			if tt.wantReplace {
 				assert.Same(t, inputs, got)
@@ -683,73 +669,6 @@ func TestRunReloadPhases(t *testing.T) {
 			} else {
 				assert.Nil(t, applied)
 			}
-		})
-	}
-}
-
-// TestRemoveEnvoyBootstrap checks that the removal deletes a
-// bootstrap, accepts a bootstrap that does not exist, and reports a
-// bootstrap that it cannot remove.
-func TestRemoveEnvoyBootstrap(t *testing.T) {
-	t.Parallel()
-
-	tests := map[string]struct {
-		// Creates the bootstrap at path. A nil create leaves the path
-		// empty.
-		create  func(t *testing.T, path string)
-		wantErr bool
-	}{
-		"existing bootstrap": {
-			create: func(t *testing.T, path string) {
-				t.Helper()
-
-				require.NoError(t, os.WriteFile(path, []byte("static_resources: {}\n"), 0o644))
-			},
-		},
-		"missing bootstrap": {},
-		"missing directory": {
-			create: func(t *testing.T, path string) {
-				t.Helper()
-
-				require.NoError(t, os.Remove(filepath.Dir(path)))
-			},
-		},
-		"bootstrap that it cannot remove": {
-			// os.Remove does not remove a directory that holds a file.
-			create: func(t *testing.T, path string) {
-				t.Helper()
-
-				require.NoError(t, os.Mkdir(path, 0o755))
-				require.NoError(t, os.WriteFile(filepath.Join(path, "file"), nil, 0o644))
-			},
-			wantErr: true,
-		},
-	}
-
-	for name, tt := range tests {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			dir := filepath.Join(t.TempDir(), "envoy")
-			require.NoError(t, os.Mkdir(dir, 0o755))
-
-			path := filepath.Join(dir, "envoy.yaml")
-
-			if tt.create != nil {
-				tt.create(t, path)
-			}
-
-			err := removeEnvoyBootstrap(path)
-			if tt.wantErr {
-				require.Error(t, err)
-				require.ErrorContains(t, err, "removing envoy bootstrap")
-				assert.DirExists(t, path)
-
-				return
-			}
-
-			require.NoError(t, err)
-			assert.NoFileExists(t, path)
 		})
 	}
 }

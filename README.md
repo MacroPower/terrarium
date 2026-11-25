@@ -2191,22 +2191,16 @@ Terrarium fails closed with an error when it does not find a system CA bundle.
 Envoy refuses roots without a certificate, so terrarium also fails when the
 bundle does not hold a certificate other than the CA certificate of the daemon.
 
-Envoy reads the copy when it starts. After a change to the system CA bundle,
-run `terrarium daemon reload`. The reload writes the copy again and starts an
-Envoy that reads it. `terrarium init` and `terrarium generate` write the same
-copy for the Envoy of container mode.
+Envoy reads the copy when it starts. The daemon generates the bootstrap and
+writes the copy on every start and on every reload. Each of them starts an
+Envoy that reads the copy. After a change to the system CA bundle, run
+`terrarium daemon reload`. `terrarium init` generates the bootstrap and writes
+the copy on every start for the Envoy of container mode.
 
-The daemon and `terrarium init` write the copy only when they generate the
-bootstrap, and they generate it only when it does not exist. Every start that
-finds an existing bootstrap loads that bootstrap and the copy that it names. A
-restart of the daemon therefore does not copy the bundle again. The bootstrap of
-the daemon stays in place across restarts of the daemon and of the VM.
-
-A bootstrap that terrarium v0.7.0 or earlier generated names the system CA
-bundle itself, so its Envoy trusts the CA of the daemon. After you upgrade from
-such a version, restart the daemon and then run `terrarium daemon reload`. You
-may instead remove the Envoy bootstrap before the restart. In container mode,
-run `terrarium generate` again for each bootstrap that an image holds.
+Every start replaces the bootstrap that it finds. A bootstrap that terrarium
+v0.7.0 or earlier generated names the system CA bundle itself, so its Envoy
+trusts the CA of the daemon. The first start after an upgrade from such a
+version replaces that bootstrap, so Envoy never loads it.
 
 #### Workload confinement
 
@@ -2563,7 +2557,7 @@ listeners start on a host whose loopback interface does not hold that address.
 ### Lifecycle
 
 1. Capture upstream DNS from `/etc/resolv.conf`
-2. Generate configs (firewall, Envoy, certs) if not pre-baked
+2. Generate configs (firewall, Envoy, certs)
 3. Install CA certificates (if L7 rules need MITM)
 4. Apply nftables rules atomically via netlink
 5. Set up policy routing for TPROXY (if egress is not blocked)
@@ -2573,6 +2567,12 @@ listeners start on a host whose loopback interface does not hold that address.
 9. Drop privileges, exec user command
 10. Forward signals to user command, reap zombies
 11. On exit: wait for the last stats events of Envoy (if stats is enabled), drain Envoy, stop DNS proxy, remove policy routes, flush nftables
+
+Init and the daemon generate the configs on every start, from the config
+file as it is at that start. Every start replaces the Envoy bootstrap that it
+finds, such as the bootstrap of an earlier start or of `terrarium generate`.
+Envoy therefore enforces the HTTP rules of the same config file as the
+firewall and the DNS proxy.
 
 Init exits with the exit code of the user command. When a signal ends
 the user command, init logs the signal and exits with 128 plus the
@@ -2610,18 +2610,15 @@ A daemon reload that does not complete ends in one of two ways:
 - The daemon started to replace the installed CA certificate, the rules,
   the DNS proxy, or Envoy, and one step does not succeed. For example,
   the new Envoy does not answer. The daemon does not report that it is
-  ready. It stops the DNS proxy and Envoy, removes the Envoy bootstrap
-  that it generated, and exits with an error, so systemd can restart it.
+  ready. It stops the DNS proxy and Envoy and exits with an error, so
+  systemd can restart it.
 
 The nftables rules stay in place after that exit. The guard table drops
 egress when the rules are missing, so the VM remains fail-closed.
 
-The restarted daemon generates its configs from the config file again.
-The daemon generates them only when the Envoy bootstrap does not exist,
-and the exit removed the bootstrap. The daemon also removes the
-bootstrap when it generates the configs at startup and then cannot
-apply them. A corrected config file therefore takes effect on the next
-restart.
+The restarted daemon generates its configs from the config file again,
+as every start does. A corrected config file therefore takes effect on
+the next restart.
 
 `terrarium daemon reload` makes three checks before it sends the
 signal:
@@ -2635,9 +2632,8 @@ When one of the checks does not pass, the command returns an error and
 does not send the signal. A daemon that an older build of terrarium
 started writes no status file, so restart the daemon after you upgrade
 terrarium. Until that restart, `terrarium daemon reload` and
-`systemctl reload terrarium` return an error. The restart keeps the Envoy
-bootstrap of the older build, so run `terrarium daemon reload` after the
-restart. The reload generates the bootstrap of the new build.
+`systemctl reload terrarium` return an error. The restart generates the
+Envoy bootstrap of the new build.
 
 After the signal, the command waits until the daemon finishes the reload
 or exits. The command does not limit the time of that wait. It returns

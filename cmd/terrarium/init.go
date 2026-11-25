@@ -193,6 +193,9 @@ type boundStats struct {
 // generate configs, apply nftables rules, start DNS proxy, and start
 // Envoy. On success the caller owns cleanup via [shutdown]. On error,
 // all resources are cleaned up before returning.
+//
+// Every call generates the configs with [generateStartConfigs], so
+// the Envoy of the call never loads a bootstrap that the call found.
 func setupInfrastructure(ctx context.Context, usr *config.User, uids firewall.UIDs) (*infra, error) {
 	// Capture upstream DNS from resolv.conf.
 	resolvData, err := os.ReadFile("/etc/resolv.conf")
@@ -202,27 +205,9 @@ func setupInfrastructure(ctx context.Context, usr *config.User, uids firewall.UI
 
 	upstream := ParseUpstreamDNS(string(resolvData))
 
-	// Generate configs at runtime if not pre-baked. The parsed config
-	// is returned so we can reuse it below without re-parsing.
-	var cfg *config.Config
-
-	_, err = os.Stat(usr.EnvoyConfigPath)
-	if os.IsNotExist(err) {
-		slog.InfoContext(ctx, "generating firewall configs")
-
-		cfg, err = Generate(ctx, usr, uids.VMMode)
-		if err != nil {
-			return nil, fmt.Errorf("generating configs: %w", err)
-		}
-
-		// Ensure every directory in the config path is world-executable
-		// so the envoy user (which runs as a different UID) can traverse
-		// to the config file. This is needed because home directories
-		// like /root are typically 0700.
-		err = ensurePathTraversable(usr.EnvoyConfigPath)
-		if err != nil {
-			return nil, fmt.Errorf("making envoy config path traversable: %w", err)
-		}
+	cfg, err := generateStartConfigs(ctx, usr, uids.VMMode)
+	if err != nil {
+		return nil, err
 	}
 
 	// Install CA cert into trust store if MITM certs were generated.
@@ -246,19 +231,6 @@ func setupInfrastructure(ctx context.Context, usr *config.User, uids firewall.UI
 			if err != nil {
 				return nil, fmt.Errorf("copying CA for container trust: %w", err)
 			}
-		}
-	}
-
-	// Parse config if Generate() was not called (pre-baked configs).
-	if cfg == nil {
-		cfgData, err := os.ReadFile(usr.ConfigPath)
-		if err != nil {
-			return nil, fmt.Errorf("reading terrarium config: %w", err)
-		}
-
-		cfg, err = parseConfig(ctx, cfgData)
-		if err != nil {
-			return nil, fmt.Errorf("parsing terrarium config: %w", err)
 		}
 	}
 
@@ -1139,6 +1111,45 @@ func toUint32s(us []uint) []uint32 {
 	}
 
 	return out
+}
+
+// generateStartConfigs generates the configs of a start of init or
+// of the daemon with [Generate] and returns the parsed config. It
+// then makes the path of the Envoy bootstrap traversable for the user
+// of Envoy with [ensurePathTraversable].
+//
+// It replaces the bootstrap and the roots file that exist at the
+// paths of usr. Envoy therefore loads only files that this build
+// generated from the config file and from the system CA bundle as
+// they are at the start. Files of another origin can be wrong in
+// these ways:
+//
+//   - The firewall and the DNS proxy of the start take their rules
+//     from the config file. The bootstrap of another config file
+//     enforces other HTTP rules.
+//   - The bootstraps of terrarium v0.7.0 and earlier name the system
+//     CA bundle as the roots that verify upstream servers. The start
+//     installs the CA in usr.CADir in that bundle. So the Envoy of
+//     such a bootstrap accepts an upstream server certificate that
+//     the CA signed.
+//   - The roots file of an earlier [Generate] holds the system CA
+//     bundle as it was at that call.
+func generateStartConfigs(ctx context.Context, usr *config.User, vmMode bool) (*config.Config, error) {
+	slog.InfoContext(ctx, "generating firewall configs")
+
+	cfg, err := Generate(ctx, usr, vmMode)
+	if err != nil {
+		return nil, fmt.Errorf("generating configs: %w", err)
+	}
+
+	// The user of Envoy has another UID than the user of terrarium,
+	// and a home directory such as /root usually has the mode 0700.
+	err = ensurePathTraversable(usr.EnvoyConfigPath)
+	if err != nil {
+		return nil, fmt.Errorf("making envoy config path traversable: %w", err)
+	}
+
+	return cfg, nil
 }
 
 // ensurePathTraversable walks up from the given file path and sets the

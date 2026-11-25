@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"log/slog"
 	"net"
 	"os"
@@ -46,16 +45,10 @@ import (
 // shuts down what the setup started and returns the error. See
 // [writeDaemonFiles].
 //
-// The restarted daemon generates its configs from the config file
-// again, so a corrected config file takes effect.
-// [setupInfrastructure] generates the configs only when the Envoy
-// bootstrap does not exist. Daemon therefore removes the generated
-// bootstrap in each of these cases:
-//
-//   - A reload makes Daemon return an error. See
-//     [reloadInfrastructure].
-//   - The setup generates the bootstrap and then returns an error.
-//     See [discardBootstrapOnError].
+// Every start of the daemon generates its configs from the config
+// file, as [setupInfrastructure] describes. A corrected config file
+// therefore takes effect when a supervisor restarts the daemon after
+// an error.
 //
 // On shutdown, nftables rules and policy routes are intentionally
 // left in place so the VM remains fail-closed. The rules are
@@ -73,9 +66,7 @@ func Daemon(ctx context.Context, usr *config.User, pidFile string) error {
 		ExcludeUIDs: toUint32s(usr.ExcludeDNSUIDs),
 	}
 
-	inf, err := discardBootstrapOnError(ctx, usr.EnvoyConfigPath, func() (*infra, error) {
-		return setupInfrastructure(ctx, usr, uids)
-	})
+	inf, err := setupInfrastructure(ctx, usr, uids)
 	if err != nil {
 		return err
 	}
@@ -188,28 +179,6 @@ func serveReloads(
 	}
 
 	return err
-}
-
-// discardBootstrapOnError calls setup and returns its result. When
-// the Envoy bootstrap at path did not exist before the call and setup
-// returns an error, discardBootstrapOnError removes the bootstrap
-// that setup generated. The next start of the daemon then generates
-// the configs from the config file again.
-//
-// A bootstrap that existed before the call stays in place, because
-// setup did not generate it.
-func discardBootstrapOnError(ctx context.Context, path string, setup func() (*infra, error)) (*infra, error) {
-	_, statErr := os.Stat(path)
-
-	inf, err := setup()
-	if err != nil && errors.Is(statErr, fs.ErrNotExist) {
-		removeErr := removeEnvoyBootstrap(path)
-		if removeErr != nil {
-			slog.ErrorContext(ctx, "discarding the configs of the setup", slog.Any("err", removeErr))
-		}
-	}
-
-	return inf, err
 }
 
 // serveSignals handles the signals of the daemon until the daemon

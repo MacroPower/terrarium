@@ -102,6 +102,11 @@ func newRootCmd() *cobra.Command {
 
 // generateCmd builds the `terrarium generate` subcommand, which writes
 // the MITM certificates and the Envoy bootstrap for a policy.
+//
+// `terrarium init` and `terrarium daemon` generate the bootstrap
+// again on every start, so they do not load the bootstrap of this
+// command. They keep the CA that the command created in the CA
+// directory. See [Generate].
 func generateCmd(usr *config.User) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "generate",
