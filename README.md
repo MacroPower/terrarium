@@ -874,9 +874,27 @@ does not allow a connection to such an address. See
 Specialized listeners handle ports 443 (TLS passthrough, port 15443) and 80
 (HTTP forward, port 15080). Per-rule port restrictions get dedicated listeners
 at ProxyPortBase (15000) + port. Non-policy traffic hits a catch-all TCP proxy
-on port 15001 that rejects via a blackhole cluster. Envoy uses the
-`original_dst` listener filter to recover the real destination from conntrack
-(SO_ORIGINAL_DST).
+on port 15001. Envoy uses the `original_dst` listener filter to recover the
+real destination from conntrack (SO_ORIGINAL_DST). The policy selects what the
+catch-all TCP proxy does with a connection:
+
+| Policy       | Catch-all TCP proxy on port 15001                   |
+| ------------ | --------------------------------------------------- |
+| Filtered     | Rejects the connection via a blackhole cluster      |
+| Unrestricted | Forwards the connection to its original destination |
+
+Under an unrestricted policy, the original destination of a connection to port
+15001 of an address of the host is the catch-all TCP proxy itself. The firewall
+does not redirect the connections of Envoy. So the `output` chain rejects the
+TCP of Envoy to port 15001 of such an address with a TCP reset. Envoy then
+closes the connection that it tried to forward, after one connection attempt.
+Without the rule, Envoy connects to its own listener again for each connection
+that it forwards, until it reaches its limit of downstream connections.
+
+In container mode, the catch-all TCP proxy holds port 15001 only on `127.0.0.1`
+and on `::1`. The rule covers every address of the container. So under an
+unrestricted policy, the user process cannot reach a service of its own on port
+15001 of another address of the container.
 
 Each `tcpForwards` entry gets a listener at ProxyPortBase (15000) + port that
 forwards every connection to the host of the entry. The listener of an entry on

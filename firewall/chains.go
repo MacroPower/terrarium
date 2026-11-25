@@ -114,30 +114,73 @@ func addDNSRedirect(conn Conn, table *nftables.Table, chain *nftables.Chain, uid
 }
 
 // addOutputBaseRules emits the initial OUTPUT rules shared across all
-// three security modes: the guard mark, loopback CIDR accepts
-// (127.0.0.0/8 and ::1), and a conditional blanket oifname "lo" accept.
-// When excludeMark is non-zero (filtered mode), the blanket oifname
-// "lo" accept is omitted so that traffic to non-loopback IPs routed
-// through lo (e.g., the VM's own address) reaches policy evaluation
-// where deny rules can fire.
-//
-// The guard mark ([guardMark] 0x2) is set as the very first rule via
-// [orMarkBit], before any loopback accepts. This ensures packets to
+// three security modes: the guard mark of [addOutputGuardMark] and the
+// loopback accepts of [addOutputLoopbackAccepts].
+func addOutputBaseRules(conn Conn, table *nftables.Table, chain *nftables.Chain, excludeMark uint32) {
+	addOutputGuardMark(conn, table, chain)
+	addOutputLoopbackAccepts(conn, table, chain, excludeMark)
+}
+
+// addOutputGuardMark emits the rule that sets the guard mark
+// ([guardMark] 0x2) via [orMarkBit]. It is the very first rule of the
+// OUTPUT chain, before any loopback accepts. This ensures packets to
 // non-loopback IPs routed through lo (e.g., the VM's own address)
 // carry the mark into the external guard table even when the oifname
 // "lo" accept short-circuits policy evaluation. The external guard
 // table checks this bit to accept policy-evaluated packets without
 // enumerating terrarium-internal details.
-func addOutputBaseRules(conn Conn, table *nftables.Table, chain *nftables.Chain, excludeMark uint32) {
-	// 1. Mark packet as policy-evaluated for the guard table.
-	// Must be first so packets accepted by loopback rules below
-	// still carry the mark into the external guard table.
+func addOutputGuardMark(conn Conn, table *nftables.Table, chain *nftables.Chain) {
+	// Mark packet as policy-evaluated for the guard table. Must be
+	// first so packets accepted by the loopback rules still carry
+	// the mark into the external guard table.
 	conn.AddRule(&nftables.Rule{
 		Table: table, Chain: chain,
 		Exprs: orMarkBit(guardMark),
 	})
+}
 
-	// 2. Allow loopback interface (unrestricted/blocked modes only).
+// addEnvoyCatchAllReject emits the rule that rejects the TCP of Envoy
+// to [config.CatchAllProxyPort] of an address of the host, with a TCP
+// reset. See [matchLocalDst] for those addresses. The rule goes
+// before the loopback accepts of [addOutputLoopbackAccepts], which
+// accept that TCP.
+//
+// Under an unrestricted policy, the catch-all TCP listener of Envoy
+// on that port forwards each connection to its original destination.
+// A connection to the listener itself has the listener as its
+// original destination, and the NAT rules do not redirect the
+// connections of Envoy. So without the rule, Envoy forwards such a
+// connection to the listener again, and it repeats that step until it
+// reaches its limit of downstream connections. With the rule, the
+// first connection of Envoy to the listener fails, and Envoy closes
+// the connection that it forwarded.
+//
+// In VM mode, the listener holds the port on every address of the
+// host. In container mode, the listener holds the port on 127.0.0.1
+// and on [::1]. A service of the workload can hold the port on
+// another address of the container, and the rule keeps Envoy from
+// that service too.
+func addEnvoyCatchAllReject(conn Conn, table *nftables.Table, chain *nftables.Chain, uids UIDs) {
+	conn.AddRule(&nftables.Rule{
+		Table: table, Chain: chain,
+		Exprs: flatExprs(
+			matchUID(uids.Envoy),
+			matchL4Proto(unix.IPPROTO_TCP),
+			matchDstPort(port16(config.CatchAllProxyPort)),
+			matchLocalDst(),
+			rejectWithTCPReset(),
+		),
+	})
+}
+
+// addOutputLoopbackAccepts emits the loopback CIDR accepts
+// (127.0.0.0/8 and ::1) and a conditional blanket oifname "lo" accept.
+// When excludeMark is non-zero (filtered mode), the blanket oifname
+// "lo" accept is omitted so that traffic to non-loopback IPs routed
+// through lo (e.g., the VM's own address) reaches policy evaluation
+// where deny rules can fire.
+func addOutputLoopbackAccepts(conn Conn, table *nftables.Table, chain *nftables.Chain, excludeMark uint32) {
+	// Allow loopback interface (unrestricted/blocked modes only).
 	// In filtered mode, skip this rule so traffic to non-loopback IPs
 	// on lo reaches the terrarium_output policy chain.
 	if excludeMark == 0 {
@@ -150,7 +193,7 @@ func addOutputBaseRules(conn Conn, table *nftables.Table, chain *nftables.Chain,
 		})
 	}
 
-	// 3. Allow loopback CIDR (nfproto-scoped).
+	// Allow loopback CIDR (nfproto-scoped).
 	conn.AddRule(&nftables.Rule{
 		Table: table, Chain: chain,
 		Exprs: flatExprs(

@@ -763,12 +763,19 @@ func BuildTCPForwardListener(
 // (filtered mode), it routes to missing_sni_blackhole which has no
 // endpoints, immediately resetting the connection after logging. This
 // prevents the catch-all from bypassing policy: NAT fires before the
-// filter chain, so without Envoy-level rejection, non-policy-port
-// traffic would be silently forwarded. When transparent is true, the
-// listener binds to [::] (dual-stack) with IP_TRANSPARENT for
-// TPROXY-delivered traffic in VM mode. When transparent is false, the
-// listener binds to 127.0.0.1 and to [::1] for the traffic that
-// nftables redirects in container mode.
+// filter chain, so without Envoy-level rejection, Envoy forwards
+// non-policy-port traffic.
+//
+// When open is true, the listener forwards to every destination, and
+// that includes the listener itself. A connection that Envoy opens to
+// the listener makes Envoy forward that connection to the listener
+// again. The firewall must therefore reject the TCP of Envoy to
+// listenPort of each address of the host.
+//
+// When transparent is true, the listener binds to [::] (dual-stack)
+// with IP_TRANSPARENT for TPROXY-delivered traffic in VM mode. When
+// transparent is false, the listener binds to 127.0.0.1 and to [::1]
+// for the traffic that nftables redirects in container mode.
 func BuildCatchAllTCPListener(listenPort int, open bool, accessLog []AccessLog, transparent bool) Listener {
 	cluster := MissingSNIBlackholeCluster
 	if open {

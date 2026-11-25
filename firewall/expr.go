@@ -345,6 +345,15 @@ func redirectToPort(port uint16) []expr.Any {
 	}
 }
 
+// rejectWithTCPReset rejects a TCP packet, as "reject with tcp reset"
+// does. The kernel answers the packet with a TCP reset, so the
+// connect call of the sender fails immediately.
+func rejectWithTCPReset() []expr.Any {
+	return []expr.Any{
+		&expr.Reject{Type: unix.NFT_REJECT_TCP_RST},
+	}
+}
+
 // markPacket sets the packet fwmark to the given value, overwriting
 // all bits. For bitwise OR (preserving existing bits), see [orMarkBit].
 //

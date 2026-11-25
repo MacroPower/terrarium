@@ -259,7 +259,13 @@ func addUnrestrictedRules(conn Conn, table *nftables.Table, cfg *config.Config, 
 		Policy:   &policy,
 	})
 
-	addOutputBaseRules(conn, table, outputChain, 0)
+	// The catch-all TCP listener of Envoy forwards each connection
+	// to its original destination. The reject rule keeps Envoy from
+	// that listener, and it goes before the rules that accept
+	// loopback traffic.
+	addOutputGuardMark(conn, table, outputChain)
+	addEnvoyCatchAllReject(conn, table, outputChain, uids)
+	addOutputLoopbackAccepts(conn, table, outputChain, 0)
 	addOutputEstablishedAndICMP(conn, table, outputChain, uids)
 
 	emitter.emit(conn, table, outputChain, logprefix.KindAllow, -1)
