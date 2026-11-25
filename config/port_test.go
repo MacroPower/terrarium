@@ -19,6 +19,8 @@ func TestResolvePort(t *testing.T) {
 	}{
 		"numeric":            {input: "443", want: 443},
 		"numeric zero":       {input: "0", want: 0},
+		"zeros":              {input: "00", want: 0},
+		"leading zeros":      {input: "00443", want: 443},
 		"named https":        {input: "https", want: 443},
 		"named http":         {input: "http", want: 80},
 		"named dns":          {input: "dns", want: 53},

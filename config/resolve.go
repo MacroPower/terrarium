@@ -1792,7 +1792,7 @@ func isCatchAllFQDNRule(rule EgressRule) bool {
 
 	return slices.ContainsFunc(rule.ToPorts, func(pr PortRule) bool {
 		return len(pr.Ports) == 0 || slices.ContainsFunc(pr.Ports, func(p Port) bool {
-			return p.Port == "0"
+			return isWildcardPort(p.Port)
 		})
 	})
 }
@@ -1902,7 +1902,7 @@ func catchAllFQDNRuleProtocols(rule EgressRule) (bool, []string) {
 		}
 
 		for _, p := range pr.Ports {
-			if p.Port != "0" {
+			if !isWildcardPort(p.Port) {
 				continue
 			}
 
@@ -1959,7 +1959,7 @@ func catchAllFQDNRuleAllowsTCP(rule EgressRule) bool {
 		}
 
 		for _, p := range pr.Ports {
-			if p.Port == "0" && normalizeProtocol(p.Protocol) != ProtoUDP {
+			if isWildcardPort(p.Port) && normalizeProtocol(p.Protocol) != ProtoUDP {
 				return true
 			}
 		}
@@ -1992,7 +1992,7 @@ func catchAllFQDNRuleServerNames(rule EgressRule) []string {
 		}
 
 		everyPort := len(pr.Ports) == 0 || slices.ContainsFunc(pr.Ports, func(p Port) bool {
-			return p.Port == "0"
+			return isWildcardPort(p.Port)
 		})
 		if everyPort {
 			names = append(names, pr.ServerNames...)

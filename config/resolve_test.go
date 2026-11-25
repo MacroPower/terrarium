@@ -4531,6 +4531,149 @@ func TestResolveCatchAllFQDNRulesIgnoreOrder(t *testing.T) {
 	}
 }
 
+// TestResolveWildcardPortSpellings checks that every spelling of
+// port 0 gives a rule the same meaning. [config.ResolvePort] reads
+// "00" and "000" as port 0, so a rule with one of those spellings
+// passes or fails validation as the rule with "0" does. Each resolver
+// also returns the same result for it.
+func TestResolveWildcardPortSpellings(t *testing.T) {
+	t.Parallel()
+
+	fqdn := func(toPorts ...config.PortRule) config.EgressRule {
+		return config.EgressRule{
+			ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+			ToPorts: toPorts,
+		}
+	}
+
+	tests := map[string]struct {
+		rule func(port string) config.EgressRule
+		err  error
+		want []config.CatchAllFQDNRule
+	}{
+		"FQDN rule with TCP": {
+			rule: func(port string) config.EgressRule {
+				return fqdn(config.PortRule{Ports: []config.Port{{Port: port, Protocol: "TCP"}}})
+			},
+			want: []config.CatchAllFQDNRule{{Protocols: []string{"TCP"}, RuleIndex: 0, EgressIndex: 0, TCP: true}},
+		},
+		"FQDN rule with UDP": {
+			rule: func(port string) config.EgressRule {
+				return fqdn(config.PortRule{Ports: []config.Port{{Port: port, Protocol: "UDP"}}})
+			},
+			want: []config.CatchAllFQDNRule{{Protocols: []string{"UDP"}, RuleIndex: 0, EgressIndex: 0}},
+		},
+		"FQDN rule without a protocol beside other ports": {
+			rule: func(port string) config.EgressRule {
+				return fqdn(
+					config.PortRule{Ports: []config.Port{{Port: "8443", Protocol: "TCP"}, {Port: port}}},
+					config.PortRule{Ports: []config.Port{{Port: "5353", Protocol: "UDP"}}},
+				)
+			},
+			want: []config.CatchAllFQDNRule{
+				{Protocols: []string{"TCP", "UDP"}, RuleIndex: 0, EgressIndex: 0, TCP: true},
+			},
+		},
+		"FQDN rule with serverNames": {
+			rule: func(port string) config.EgressRule {
+				return fqdn(config.PortRule{
+					Ports:       []config.Port{{Port: port, Protocol: "TCP"}},
+					ServerNames: []string{"allowed.example.com"},
+				})
+			},
+			want: []config.CatchAllFQDNRule{
+				{ServerNames: []string{"allowed.example.com"}, RuleIndex: 0, EgressIndex: 0},
+			},
+		},
+		// Validation ignores the endPort of port 0, so the range
+		// limit of a toFQDNs rule does not apply.
+		"FQDN rule with endPort": {
+			rule: func(port string) config.EgressRule {
+				return fqdn(config.PortRule{Ports: []config.Port{{Port: port, EndPort: 500, Protocol: "TCP"}}})
+			},
+			want: []config.CatchAllFQDNRule{{Protocols: []string{"TCP"}, RuleIndex: 0, EgressIndex: 0, TCP: true}},
+		},
+		"FQDN rule with HTTP rules in another entry": {
+			rule: func(port string) config.EgressRule {
+				return fqdn(
+					config.PortRule{
+						Ports: []config.Port{{Port: "8080", Protocol: "TCP"}},
+						Rules: &config.L7Rules{HTTP: []config.HTTPRule{{Method: "GET"}}},
+					},
+					config.PortRule{Ports: []config.Port{{Port: port, Protocol: "TCP"}}},
+				)
+			},
+			err: config.ErrFQDNWildcardPort,
+		},
+		"CIDR rule with TCP": {
+			rule: func(port string) config.EgressRule {
+				return config.EgressRule{
+					ToCIDR:  []string{"192.0.2.0/24"},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: port, Protocol: "TCP"}}}},
+				}
+			},
+		},
+		"rule without an L3 selector": {
+			rule: func(port string) config.EgressRule {
+				return config.EgressRule{
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: port, Protocol: "TCP"}}}},
+				}
+			},
+		},
+	}
+
+	// resolve returns the results of the resolvers that read the
+	// ports of a rule, by the name of each resolver.
+	resolve := func(t *testing.T, cfg *config.Config) map[string]any {
+		t.Helper()
+
+		cidr4, cidr6 := cfg.ResolveCIDRRules(t.Context())
+
+		return map[string]any{
+			"ResolveCatchAllFQDNRules":       cfg.ResolveCatchAllFQDNRules(),
+			"ResolveCatchAllFQDNServerNames": cfg.ResolveCatchAllFQDNServerNames(),
+			"ResolvePorts":                   cfg.ResolvePorts(t.Context()),
+			"ResolveFQDNNonTCPPorts":         cfg.ResolveFQDNNonTCPPorts(t.Context()),
+			"ResolveCIDRRules IPv4":          cidr4,
+			"ResolveCIDRRules IPv6":          cidr6,
+			"ResolveOpenPortRules":           cfg.ResolveOpenPortRules(t.Context()),
+			"HasUnrestrictedOpenPorts":       cfg.HasUnrestrictedOpenPorts(t.Context()),
+		}
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var want map[string]any
+
+			for _, port := range []string{"0", "00", "000"} {
+				cfg := &config.Config{Egress: egressRules(tt.rule(port))}
+
+				err := cfg.Validate(t.Context())
+				if tt.err != nil {
+					require.ErrorIs(t, err, tt.err, "port %q", port)
+
+					continue
+				}
+
+				require.NoError(t, err, "port %q", port)
+
+				got := resolve(t, cfg)
+				assert.Equal(t, tt.want, got["ResolveCatchAllFQDNRules"], "port %q", port)
+
+				if port == "0" {
+					want = got
+
+					continue
+				}
+
+				assert.Equal(t, want, got, "port %q", port)
+			}
+		})
+	}
+}
+
 // TestResolveCatchAllFQDNServerNames checks the server names of the
 // Envoy listener on [config.FQDNTLSPort]. They are the server names
 // that the catch-all FQDN rules apply on every port. A rule that

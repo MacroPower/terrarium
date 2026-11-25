@@ -468,6 +468,9 @@ type PortRule struct {
 // Port specifies a destination port number with optional protocol and range.
 type Port struct {
 	// Port is the port number or IANA service name (e.g. "443", "https").
+	// The number is decimal, and leading zeros do not change it. Port
+	// 0 stands for every port in each of its spellings, such as "0"
+	// and "00".
 	Port string `yaml:"port"`
 	// Protocol is the transport protocol: "TCP", "UDP", "ANY",
 	// or empty (defaults to ANY when omitted). "ANY" matches TCP

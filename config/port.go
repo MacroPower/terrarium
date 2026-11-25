@@ -177,6 +177,16 @@ func ResolvePort(ctx context.Context, s string) (uint16, error) {
 	return 0, fmt.Errorf("unknown service name %q", s)
 }
 
+// isWildcardPort reports whether s is a spelling of port 0, which
+// stands for every port of its protocol. [ResolvePort] reads each
+// string of zeros as port 0, such as "0" and "00", so each of them
+// is such a spelling.
+func isWildcardPort(s string) bool {
+	n, err := strconv.ParseUint(s, 10, 16)
+
+	return err == nil && n == 0
+}
+
 // normalizeProtocol converts a protocol string to the canonical form.
 // Valid input is already uppercase (validated by [validProtocols]), so
 // this mainly handles empty strings (mapped to [ProtoAny]).

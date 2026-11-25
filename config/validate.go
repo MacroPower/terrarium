@@ -705,7 +705,7 @@ func validateFQDNConstraints(ctx context.Context, rule EgressRule, ruleIdx int, 
 
 	for _, pr := range rule.ToPorts {
 		for _, p := range pr.Ports {
-			if p.Port == "0" {
+			if isWildcardPort(p.Port) {
 				// Validation rejects port 0 with L7, because
 				// Envoy needs concrete ports. Without L7, port 0
 				// opens every port of its protocol, and the loop
