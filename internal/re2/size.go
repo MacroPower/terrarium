@@ -11,6 +11,8 @@ var (
 	// its memory budget holds, and [ProgramSize] stops at the same
 	// limit. ProgramSize also stops when flattening the program takes
 	// more than 20 million steps, a limit that RE2 does not have.
+	// [NewAutomaton] stops when the automaton needs more states than
+	// the memory budget holds instructions.
 	ErrTooLarge = errors.New("program too large")
 
 	// ErrOverBudget is the error of a pattern that RE2 does not compile.

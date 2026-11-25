@@ -347,6 +347,25 @@ rejects each of these patterns that RE2 does not parse in Latin-1 mode, in which
 Envoy compiles it. That mode rejects an escape of a character greater than
 `0xFF`, such as `\x{100}`.
 
+In Latin-1 mode, Envoy compares a pattern with the bytes of a text, and it reads
+each byte of the pattern as one character. Each character outside ASCII in a
+pattern therefore stands for the bytes of its UTF-8 form, one after the other.
+The character `é` is the byte `0xC3` and then the byte `0xA9`. A class holds
+each of those bytes, and a repetition operator repeats the last of them, as this
+table shows:
+
+| Pattern  | Matches                                            | Does not match               |
+| -------- | -------------------------------------------------- | ---------------------------- |
+| `/é`     | `/é`                                               | `/` and then the byte `0xE9` |
+| `/[é]`   | `/` and then the byte `0xC3` or the byte `0xA9`    | `/é`                         |
+| `/é+`    | `/é` and then any number of the byte `0xA9`        | `/éé`                        |
+| `/.`     | `/` and then one byte other than a line feed       | `/é`                         |
+| `/[^a]`  | `/` and then one byte other than `a`               | `/é`                         |
+| `/(?i)é` | `/é`, because only ASCII letters match either case | `/É`                         |
+
+Envoy rejects each HTTP/1 request that holds a byte outside ASCII in its path.
+It accepts such a byte in the path of an HTTP/2 request.
+
 Terrarium reads each `headers` entry as Cilium does. Each entry without a space
 is a header name, and the HTTP rule checks only that the request holds the
 header. Each entry with a space, such as `X-My-Header: true`, holds a name and
@@ -598,15 +617,21 @@ both. The proof holds in either of two cases.
 
 Two patterns that start with different literal text, such as `/items/1` and
 `/items/2`, or `/a/.*` and `/b/.*`, share no text. Terrarium proves that case for
-any number of rules. For the other patterns, it walks the compiled programs. The
-walk treats every anchor and word boundary in a pattern as passed, so it might
-find a common text where none exists.
+any number of rules. For the other patterns, it walks the automatons that
+Terrarium builds from the patterns. The walk treats every anchor and word
+boundary in a pattern as passed, so it might find a common text where none
+exists.
 
-Terrarium treats two patterns as sharing a text when their compiled programs are
-too large to compare. Long repetitions, such as `(.*/){200}a`, make the compiled
-programs large. The walks for the patterns of one domain and port also
-share a fixed amount of work. After that work runs out, the patterns of the
-remaining rules count as sharing a text.
+Terrarium compares the patterns by the bytes that they match in Envoy, and not
+by UTF-8 characters. The patterns `/[é]` and `/\xC3` therefore share the path
+that holds `/` and the byte `0xC3`. The patterns `/[é]` and `/é` do not share a
+path.
+
+Terrarium treats two patterns as sharing a text when their automatons are too
+large to compare. Long repetitions, such as `(.*/){350}a`, make the automatons
+large. The walks for the patterns of one domain and port also share a fixed
+amount of work. After that work runs out, the patterns of the remaining rules
+count as sharing a text.
 
 Terrarium runs the checks for every other two rules. For example, it runs the
 checks for `/(a|b)/.*` and `/b/.*`, because both patterns match `/b/x`.

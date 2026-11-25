@@ -3,11 +3,11 @@ package config
 import (
 	"context"
 	"fmt"
-	"regexp/syntax"
 	"slices"
 	"strings"
 	"sync"
-	"unicode"
+
+	"go.jacobcolvin.com/terrarium/internal/re2"
 )
 
 // maxMismatchRuleSet is the maximum number of HTTP rules with a
@@ -61,6 +61,13 @@ func (r ResolvedHTTPRule) MismatchActions() []HeaderMatch {
 // paths "/(a|b)/.*" and "/b/.*" share "/b/x". The proof also holds when
 // the two rules require different values of one header, and no rule
 // changes that header.
+//
+// The proof reads each pattern as Envoy does. Envoy compiles the
+// patterns with RE2 in Latin-1 mode. That mode compares the bytes of a
+// text, and it reads each byte of a pattern as one character. The class
+// "[é]" therefore holds the two bytes of its character. It shares the
+// byte 0xC3 with the pattern `\xC3`, and it does not share a text with
+// the pattern "é".
 //
 // The proof compares the Host patterns for the :authority values that
 // reach the routes of the virtual host. Envoy removes the port at the
@@ -453,8 +460,8 @@ func (m ruleMatchers) disjoint(other ruleMatchers, budget *intersectBudget) bool
 }
 
 // intersectBudget holds the work that [patternsIntersect] can still
-// spend. One unit of work visits one state of a program, or one pair
-// of states of two programs.
+// spend. One unit of work visits one state of an automaton, or one
+// pair of states of two automatons.
 type intersectBudget struct {
 	left int
 }
@@ -477,7 +484,7 @@ func (b *intersectBudget) spend(n int) bool {
 // keeps the states of [fullMatch.consumingStates] for each state that
 // a walk reached. Create instances with [compileFullMatch].
 type fullMatch struct {
-	prog     *syntax.Prog
+	auto     *re2.Automaton
 	prefix   string
 	states   [][]int
 	done     []bool
@@ -486,35 +493,34 @@ type fullMatch struct {
 	complete bool
 }
 
-// compileFullMatch creates a new [fullMatch] for pattern with the
-// syntax of [regexp.Compile]. The result matches the texts that
-// pattern matches in full. It is nil for an empty pattern, which stands
-// for a rule field that is not set, and for a pattern that does not
-// compile. A nil result matches every text.
+// compileFullMatch creates a new [fullMatch] for pattern. The result
+// matches the texts that pattern matches in full in Envoy, see
+// [re2.Automaton]. Envoy compiles each pattern with RE2 in Latin-1
+// mode, so the result compares the bytes of a text and not its UTF-8
+// characters.
+//
+// The result is nil for an empty pattern, which stands for a rule field
+// that is not set, and for a pattern that RE2 does not compile. A nil
+// result matches every text.
 func compileFullMatch(pattern string) *fullMatch {
 	if pattern == "" {
 		return nil
 	}
 
-	re, err := syntax.Parse(pattern, syntax.Perl)
+	auto, err := re2.NewAutomaton(pattern)
 	if err != nil {
 		return nil
 	}
 
-	prog, err := syntax.Compile(re.Simplify())
-	if err != nil {
-		return nil
-	}
-
-	prefix, complete := prog.Prefix()
+	prefix, complete := auto.Prefix()
 
 	return &fullMatch{
-		prog:     prog,
+		auto:     auto,
 		prefix:   prefix,
 		complete: complete,
-		states:   make([][]int, len(prog.Inst)),
-		done:     make([]bool, len(prog.Inst)),
-		mark:     make([]int, len(prog.Inst)),
+		states:   make([][]int, auto.Len()),
+		done:     make([]bool, auto.Len()),
+		mark:     make([]int, auto.Len()),
 	}
 }
 
@@ -526,9 +532,9 @@ func compileFullMatch(pattern string) *fullMatch {
 // Every text of a pattern starts with its prefix. A pattern whose
 // prefix is complete matches its prefix and no other text. Two
 // patterns share no text when neither prefix starts with the other. A
-// complete prefix also shares no text with a longer prefix. A pattern
-// that ignores case, or that starts with an empty-width assertion, has
-// an empty prefix, which proves nothing.
+// complete prefix also shares no text with a longer prefix. The prefix
+// of a pattern ends before its first letter that ignores case. An
+// empty prefix proves nothing.
 func prefixesDisjoint(a, b *fullMatch) bool {
 	if a == nil || b == nil {
 		return false
@@ -547,35 +553,35 @@ func prefixesDisjoint(a, b *fullMatch) bool {
 }
 
 // maxIntersectStates is the maximum number of pairs of states of two
-// programs that [patternsIntersect] compares. Two patterns whose
-// programs have more pairs count as patterns that share a text.
+// automatons that [patternsIntersect] compares. Two patterns whose
+// automatons have more pairs count as patterns that share a text.
 const maxIntersectStates = 1 << 20
 
 // patternsIntersect reports whether one text matches both patterns in
 // full. A nil pattern matches every text. The result is true when the
 // test cannot prove that no such text exists. That includes two
-// patterns whose programs have more than [maxIntersectStates] pairs of
-// states, and a test that needs more work than budget holds.
+// patterns whose automatons have more than [maxIntersectStates] pairs
+// of states, and a test that needs more work than budget holds.
 //
-// The test walks the pairs of states of the two programs that one text
-// can reach. A pair advances on a rune that both programs accept at
-// their states. The programs share a text when a pair reaches the
-// match state of both. The test treats every empty-width assertion,
-// such as "^", "$", and `\b`, as passed. A text that it finds might
-// therefore fail such an assertion, but the test never misses a text
-// that both patterns match.
+// The test walks the pairs of states of the two automatons that one
+// text can reach. A pair advances on a byte that both automatons read
+// at their states. The automatons share a text when a pair reaches a
+// match state of both. Each automaton treats every empty-width
+// assertion, such as "^", "$", and `\b`, as passed. A text that the
+// test finds might therefore fail such an assertion, but the test
+// never misses a text that both patterns match.
 func patternsIntersect(a, b *fullMatch, budget *intersectBudget) bool {
 	if a == nil || b == nil {
 		return true
 	}
 
-	pairs := len(a.prog.Inst) * len(b.prog.Inst)
+	pairs := a.auto.Len() * b.auto.Len()
 	if pairs > maxIntersectStates || !budget.spend(pairs/64+1) {
 		return true
 	}
 
 	var (
-		width = len(b.prog.Inst)
+		width = b.auto.Len()
 		seen  = make([]uint64, pairs/64+1)
 		queue [][2]int
 	)
@@ -607,7 +613,7 @@ func patternsIntersect(a, b *fullMatch, budget *intersectBudget) bool {
 		return true
 	}
 
-	if !push(a.prog.Start, b.prog.Start) {
+	if !push(a.auto.Start(), b.auto.Start()) {
 		return true
 	}
 
@@ -615,15 +621,15 @@ func patternsIntersect(a, b *fullMatch, budget *intersectBudget) bool {
 		p := queue[0]
 		queue = queue[1:]
 
-		instA, instB := &a.prog.Inst[p[0]], &b.prog.Inst[p[1]]
+		stateA, stateB := a.auto.State(p[0]), b.auto.State(p[1])
 
 		switch {
-		case instA.Op == syntax.InstMatch && instB.Op == syntax.InstMatch:
+		case stateA.Op == re2.StateMatch && stateB.Op == re2.StateMatch:
 			return true
-		case instA.Op == syntax.InstMatch || instB.Op == syntax.InstMatch:
+		case stateA.Op == re2.StateMatch || stateB.Op == re2.StateMatch:
 			continue
-		case runeRangesIntersect(instRuneRanges(instA), instRuneRanges(instB)):
-			if !push(int(instA.Out), int(instB.Out)) {
+		case stateA.Bytes.Intersects(stateB.Bytes):
+			if !push(stateA.Out, stateB.Out) {
 				return true
 			}
 		}
@@ -632,11 +638,11 @@ func patternsIntersect(a, b *fullMatch, budget *intersectBudget) bool {
 	return false
 }
 
-// consumingStates returns the states of the program that consume a
-// rune or match, and that the state pc reaches without consuming a
-// rune. It keeps each result for the next call with the same pc. It
-// spends one unit of budget for each state that it visits, and it
-// reports false when the budget runs out.
+// consumingStates returns the states of the automaton that read a
+// byte or match, and that the state pc reaches without a byte. It
+// keeps each result for the next call with the same pc. It spends one
+// unit of budget for each state that it visits, and it reports false
+// when the budget runs out.
 func (f *fullMatch) consumingStates(pc int, budget *intersectBudget) ([]int, bool) {
 	if f.done[pc] {
 		return f.states[pc], true
@@ -662,72 +668,20 @@ func (f *fullMatch) consumingStates(pc int, budget *intersectBudget) ([]int, boo
 		}
 
 		f.mark[s] = f.stamp
-		inst := &f.prog.Inst[s]
+		state := f.auto.State(s)
 
-		switch inst.Op {
-		case syntax.InstAlt, syntax.InstAltMatch:
-			stack = append(stack, int(inst.Out), int(inst.Arg))
-		case syntax.InstCapture, syntax.InstNop, syntax.InstEmptyWidth:
-			stack = append(stack, int(inst.Out))
-		case syntax.InstMatch, syntax.InstRune, syntax.InstRune1,
-			syntax.InstRuneAny, syntax.InstRuneAnyNotNL:
+		switch state.Op {
+		case re2.StateAlt:
+			stack = append(stack, state.Out, state.Alt)
+		case re2.StateBytes, re2.StateMatch:
 			states = append(states, s)
-		case syntax.InstFail:
+		case re2.StateFail:
 		}
 	}
 
 	f.states[pc], f.done[pc] = states, true
 
 	return states, true
-}
-
-// instRuneRanges returns the runes that inst accepts, as sorted pairs
-// of the first and the last rune of each range. The inst must consume
-// a rune.
-func instRuneRanges(inst *syntax.Inst) []rune {
-	// A rune instruction holds one rune for a literal and range pairs
-	// for a class. Only a literal can match without regard to case.
-	if len(inst.Rune) != 1 {
-		return inst.Rune
-	}
-
-	r0 := inst.Rune[0]
-	runes := []rune{r0}
-
-	if inst.Arg&uint32(syntax.FoldCase) != 0 {
-		for r := unicode.SimpleFold(r0); r != r0; r = unicode.SimpleFold(r) {
-			runes = append(runes, r)
-		}
-	}
-
-	slices.Sort(runes)
-
-	ranges := make([]rune, 0, 2*len(runes))
-	for _, r := range runes {
-		ranges = append(ranges, r, r)
-	}
-
-	return ranges
-}
-
-// runeRangesIntersect reports whether one rune lies in a range of a
-// and in a range of b. Each argument holds sorted pairs of the first
-// and the last rune of each range.
-func runeRangesIntersect(a, b []rune) bool {
-	i, j := 0, 0
-
-	for i+1 < len(a) && j+1 < len(b) {
-		switch {
-		case a[i+1] < b[j]:
-			i += 2
-		case b[j+1] < a[i]:
-			j += 2
-		default:
-			return true
-		}
-	}
-
-	return false
 }
 
 // headerConflict returns the first HeaderMatches entry of a that

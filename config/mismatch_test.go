@@ -323,6 +323,30 @@ func TestMismatchRuleSets(t *testing.T) {
 			},
 			want: [][]int{{0, 1}, {0}, {1}},
 		},
+		// Envoy compares the bytes of a text, so the class "[é]" holds
+		// the two bytes of the character. Rule 0 matches the byte of
+		// rule 1.
+		"class of a character outside ASCII and one of its bytes": {
+			rules: []config.ResolvedHTTPRule{
+				logRule(0, config.ResolvedHTTPRule{Method: "[é]"}),
+				logRule(1, config.ResolvedHTTPRule{Method: `\xC3`}),
+			},
+			want: [][]int{{0, 1}, {0}, {1}},
+		},
+		"class of a character outside ASCII and that character": {
+			rules: []config.ResolvedHTTPRule{
+				logRule(0, config.ResolvedHTTPRule{Method: "[é]"}),
+				logRule(1, config.ResolvedHTTPRule{Method: "é"}),
+			},
+			want: [][]int{{0}, {1}},
+		},
+		"character outside ASCII and the escapes of its bytes": {
+			rules: []config.ResolvedHTTPRule{
+				logRule(0, config.ResolvedHTTPRule{Method: "é"}),
+				logRule(1, config.ResolvedHTTPRule{Method: `\xC3\xA9`}),
+			},
+			want: [][]int{{0, 1}, {0}, {1}},
+		},
 		"different values of a required header": {
 			rules: []config.ResolvedHTTPRule{
 				logRule(
@@ -380,12 +404,12 @@ func TestMismatchRuleSets(t *testing.T) {
 			},
 			want: [][]int{{0, 1, 2}, {0, 1}, {0, 2}, {1, 2}, {0}, {1}, {2}},
 		},
-		// The two methods share no text, but their programs have too
-		// many pairs of states to compare.
+		// The two methods do not share a text, but their automatons
+		// have too many pairs of states to compare.
 		"methods too large to compare": {
 			rules: []config.ResolvedHTTPRule{
-				logRule(0, config.ResolvedHTTPRule{Method: "(.*/){240}a"}),
-				logRule(1, config.ResolvedHTTPRule{Method: "(.*/){240}b"}),
+				logRule(0, config.ResolvedHTTPRule{Method: "(.*/){350}a"}),
+				logRule(1, config.ResolvedHTTPRule{Method: "(.*/){350}b"}),
 			},
 			want: [][]int{{0, 1}, {0}, {1}},
 		},
@@ -613,15 +637,15 @@ func TestValidateMismatchAcrossRules(t *testing.T) {
 				{Path: "/a/b", Method: "POST", HeaderMatches: []config.HeaderMatch{addB}},
 			},
 		},
-		// The two paths share no text, but their programs have too many
-		// pairs of states to compare.
+		// The two paths do not share a text, but their automatons have
+		// too many pairs of states to compare.
 		"paths too large to compare rejected": {
 			rules: []config.HTTPRule{
-				{Path: "(.*/){240}a", HeaderMatches: []config.HeaderMatch{addA}},
-				{Path: "(.*/){240}b", HeaderMatches: []config.HeaderMatch{addB}},
+				{Path: "(.*/){350}a", HeaderMatches: []config.HeaderMatch{addA}},
+				{Path: "(.*/){350}b", HeaderMatches: []config.HeaderMatch{addB}},
 			},
 			err:  config.ErrHTTPRuleMismatchPaths,
-			want: `port 443 domain "api.example.com" http rules {path "(.*/){240}a"} and {path "(.*/){240}b"}`,
+			want: `port 443 domain "api.example.com" http rules {path "(.*/){350}a"} and {path "(.*/){350}b"}`,
 		},
 		// Each two of the paths share no text. The comparisons of three
 		// paths fit the work that the comparisons of one rule list
@@ -666,6 +690,83 @@ func TestValidateMismatchAcrossRules(t *testing.T) {
 			},
 			err:  config.ErrHTTPRuleMismatchPaths,
 			want: `http rules {path "(?i)/a"} and {path "/A"}`,
+		},
+		// Envoy compares the bytes of a path, and an HTTP/2 request can
+		// hold a byte outside ASCII in its path. The class "[é]" holds
+		// the two bytes of the character, so both paths match the
+		// request "/\xc3".
+		"class of a character outside ASCII and one of its bytes rejected": {
+			rules: []config.HTTPRule{
+				{Path: "/[é]", HeaderMatches: []config.HeaderMatch{addA}},
+				{Path: `/\xC3`, HeaderMatches: []config.HeaderMatch{addB}},
+			},
+			err:  config.ErrHTTPRuleMismatchPaths,
+			want: `http rules {path "/[é]"} and {path "/\\xC3"}`,
+		},
+		"class of a character outside ASCII and that character accepted": {
+			rules: []config.HTTPRule{
+				{Path: "/[é]", HeaderMatches: []config.HeaderMatch{addA}},
+				{Path: "/é", HeaderMatches: []config.HeaderMatch{addB}},
+			},
+		},
+		"character outside ASCII and the escapes of its bytes rejected": {
+			rules: []config.HTTPRule{
+				{Path: "/é", HeaderMatches: []config.HeaderMatch{addA}},
+				{Path: `/\xC3\xA9`, HeaderMatches: []config.HeaderMatch{addB}},
+			},
+			err:  config.ErrHTTPRuleMismatchPaths,
+			want: `http rules {path "/\\xC3\\xA9"} and {path "/é"}`,
+		},
+		"character outside ASCII and the escape of its code point accepted": {
+			rules: []config.HTTPRule{
+				{Path: "/é", HeaderMatches: []config.HeaderMatch{addA}},
+				{Path: `/\xE9`, HeaderMatches: []config.HeaderMatch{addB}},
+			},
+		},
+		// The "+" repeats only the last byte of the character, so both
+		// paths match the request "/\xc3\xa9\xa9".
+		"repetition of a character outside ASCII and its last byte twice rejected": {
+			rules: []config.HTTPRule{
+				{Path: "/é+", HeaderMatches: []config.HeaderMatch{addA}},
+				{Path: `/é\xA9`, HeaderMatches: []config.HeaderMatch{addB}},
+			},
+			err:  config.ErrHTTPRuleMismatchPaths,
+			want: `http rules {path "/é+"} and {path "/é\\xA9"}`,
+		},
+		"repetition of a character outside ASCII and that character twice accepted": {
+			rules: []config.HTTPRule{
+				{Path: "/é+", HeaderMatches: []config.HeaderMatch{addA}},
+				{Path: "/éé", HeaderMatches: []config.HeaderMatch{addB}},
+			},
+		},
+		// The "." matches one byte, and the character has two bytes.
+		"dot and a character outside ASCII accepted": {
+			rules: []config.HTTPRule{
+				{Path: "/.", HeaderMatches: []config.HeaderMatch{addA}},
+				{Path: "/é", HeaderMatches: []config.HeaderMatch{addB}},
+			},
+		},
+		"negated class and a byte outside ASCII rejected": {
+			rules: []config.HTTPRule{
+				{Path: "/[^a]", HeaderMatches: []config.HeaderMatch{addA}},
+				{Path: `/\xE9`, HeaderMatches: []config.HeaderMatch{addB}},
+			},
+			err:  config.ErrHTTPRuleMismatchPaths,
+			want: `http rules {path "/[^a]"} and {path "/\\xE9"}`,
+		},
+		// The "[^a]" matches one byte, and the character has two bytes.
+		"negated class and a character outside ASCII accepted": {
+			rules: []config.HTTPRule{
+				{Path: "/[^a]", HeaderMatches: []config.HeaderMatch{addA}},
+				{Path: "/é", HeaderMatches: []config.HeaderMatch{addB}},
+			},
+		},
+		// Envoy ignores the case of ASCII letters only.
+		"character outside ASCII without regard to case and its upper case accepted": {
+			rules: []config.HTTPRule{
+				{Path: "(?i)/é", HeaderMatches: []config.HeaderMatch{addA}},
+				{Path: "/É", HeaderMatches: []config.HeaderMatch{addB}},
+			},
 		},
 		"large paths past the comparison work rejected": {
 			rules: largePathRules(40),
