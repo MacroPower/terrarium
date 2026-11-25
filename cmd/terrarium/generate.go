@@ -93,6 +93,44 @@ func warnICMPFamilyMismatches(ctx context.Context, cfg *config.Config) {
 func Generate(
 	ctx context.Context, usr *config.User, vmMode bool, leafOpts ...certs.LeafOption,
 ) (*config.Config, error) {
+	gen, err := generate(ctx, usr, vmMode, leafOpts...)
+	if err != nil {
+		return nil, err
+	}
+
+	return gen.cfg, nil
+}
+
+// generated holds what one call of [generate] derived from the config
+// file of a user. [generated.omitAccessLoggers] writes the bootstrap
+// of that call again from it.
+//
+// Create instances with [generate].
+type generated struct {
+	// The parsed config.
+	cfg *config.Config
+
+	// The directory of the MITM leaves that the bootstrap names. It
+	// is empty for a policy without a rule that needs a leaf.
+	certsDir string
+
+	// The roots file that the bootstrap names. It is empty when the
+	// call did not write that file.
+	rootsPath string
+
+	// The access loggers of the bootstrap that the path of the user
+	// holds. [generated.omitAccessLoggers] disables them.
+	als alsConfig
+
+	// The vmMode argument of the call.
+	vmMode bool
+}
+
+// generate does what [Generate] describes and returns a [generated]
+// in place of the parsed config alone.
+func generate(
+	ctx context.Context, usr *config.User, vmMode bool, leafOpts ...certs.LeafOption,
+) (*generated, error) {
 	data, err := os.ReadFile(usr.ConfigPath)
 	if err != nil {
 		return nil, fmt.Errorf("reading config: %w", err)
@@ -135,17 +173,62 @@ func Generate(
 		}
 	}
 
-	envoyConf, err := GenerateEnvoyFromConfig(ctx, cfg, certsDir, rootsPath, vmMode)
+	gen := &generated{
+		cfg:       cfg,
+		certsDir:  certsDir,
+		rootsPath: rootsPath,
+		als:       newALSConfig(ctx, cfg, cfg.StatsSocket(config.DefaultStatsSocket)),
+		vmMode:    vmMode,
+	}
+
+	err = gen.writeBootstrap(ctx, usr)
 	if err != nil {
-		return nil, fmt.Errorf("generating envoy config: %w", err)
+		return nil, err
+	}
+
+	return gen, nil
+}
+
+// writeBootstrap writes the bootstrap of g, with the access loggers of
+// g, to usr.EnvoyConfigPath.
+func (g *generated) writeBootstrap(ctx context.Context, usr *config.User) error {
+	envoyConf, err := generateEnvoyBootstrap(ctx, g.cfg, g.certsDir, g.rootsPath, g.vmMode, g.als)
+	if err != nil {
+		return fmt.Errorf("generating envoy config: %w", err)
 	}
 
 	err = os.WriteFile(usr.EnvoyConfigPath, []byte(envoyConf), 0o644) //nolint:gosec // G703: path from config.User.
 	if err != nil {
-		return nil, fmt.Errorf("writing envoy config: %w", err)
+		return fmt.Errorf("writing envoy config: %w", err)
 	}
 
-	return cfg, nil
+	return nil
+}
+
+// omitAccessLoggers writes the bootstrap of g to usr.EnvoyConfigPath
+// again, without the access loggers and without the access log
+// cluster. It logs a warning that names the socket of the cluster.
+// Every other part of the bootstrap stays as [generate] wrote it.
+//
+// [Init] and [Daemon] call it when their access log server does not
+// run. The Envoy of such a bootstrap does not connect to a socket
+// that no server binds.
+//
+// When the bootstrap of g already lacks the access loggers,
+// omitAccessLoggers changes nothing and logs nothing. Such a
+// bootstrap comes from a config that disables stats, and from a
+// socket path that [newALSConfig] rejects.
+func (g *generated) omitAccessLoggers(ctx context.Context, usr *config.User) error {
+	if !g.als.enabled {
+		return nil
+	}
+
+	slog.WarnContext(ctx, "stats: no access log server, envoy access loggers omitted",
+		slog.String("socket", g.als.socket))
+
+	g.als = alsConfig{}
+
+	return g.writeBootstrap(ctx, usr)
 }
 
 // upstreamRootsPath returns the path of the roots file that [Generate]
@@ -321,6 +404,11 @@ func (a alsConfig) tcpListenerLog(logName string) []envoy.AccessLog {
 // destination is an address that the host does not own. The listener
 // of the port then serves only the TCP to an address of the host, and
 // only the toFQDNs rules apply there.
+//
+// With stats enabled, the bootstrap holds access loggers and the
+// access log cluster. The cluster names the socket of the config,
+// which defaults to [config.DefaultStatsSocket]. See [newALSConfig]
+// for a socket path that is too long.
 func GenerateEnvoyFromConfig(
 	ctx context.Context,
 	cfg *config.Config,
@@ -329,6 +417,21 @@ func GenerateEnvoyFromConfig(
 ) (string, error) {
 	als := newALSConfig(ctx, cfg, cfg.StatsSocket(config.DefaultStatsSocket))
 
+	return generateEnvoyBootstrap(ctx, cfg, certsDir, caBundlePath, vmMode, als)
+}
+
+// generateEnvoyBootstrap builds the bootstrap that
+// [GenerateEnvoyFromConfig] describes, with the access loggers of als
+// in place of the access loggers that the stats block of cfg selects.
+// With an als that is not enabled, the bootstrap holds neither an
+// access logger nor the access log cluster.
+func generateEnvoyBootstrap(
+	ctx context.Context,
+	cfg *config.Config,
+	certsDir, caBundlePath string,
+	vmMode bool,
+	als alsConfig,
+) (string, error) {
 	resolvedPorts := cfg.ResolvePorts(ctx)
 
 	resolvedPortSet := make(map[int]bool, len(resolvedPorts))

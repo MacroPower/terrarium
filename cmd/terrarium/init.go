@@ -117,7 +117,9 @@ type infra struct {
 //
 //   - inf does not have an access log server. Stats was disabled when
 //     the process started, or the event store or the socket did not
-//     open.
+//     open. The start and each reload then write a bootstrap without
+//     an access logger, as [openStartAccessLog] and [prepareReload]
+//     describe.
 //   - cfg disables stats, so the bootstrap of that Envoy does not hold
 //     an access logger.
 //   - cfg names another socket than the one that the server binds. A
@@ -198,6 +200,11 @@ type boundStats struct {
 //
 // Every call generates the configs with [generateStartConfigs], so
 // the Envoy of the call never loads a bootstrap that the call found.
+//
+// With stats enabled, that bootstrap holds access loggers. When the
+// access log server of the call does not start, the call writes the
+// bootstrap again without them before it starts Envoy. See
+// [openStartAccessLog].
 func setupInfrastructure(ctx context.Context, usr *config.User, uids firewall.UIDs) (*infra, error) {
 	// Capture upstream DNS from resolv.conf.
 	resolvData, err := os.ReadFile("/etc/resolv.conf")
@@ -207,10 +214,12 @@ func setupInfrastructure(ctx context.Context, usr *config.User, uids firewall.UI
 
 	upstream := ParseUpstreamDNS(string(resolvData))
 
-	cfg, err := generateStartConfigs(ctx, usr, uids)
+	gen, err := generateStartConfigs(ctx, usr, uids)
 	if err != nil {
 		return nil, err
 	}
+
+	cfg := gen.cfg
 
 	// Install CA cert into trust store if MITM certs were generated.
 	caCertPath := usr.CADir + "/ca.pem"
@@ -377,9 +386,13 @@ func setupInfrastructure(ctx context.Context, usr *config.User, uids firewall.UI
 	}
 
 	// Bind the gRPC ALS UDS before Envoy boots so its first stream
-	// connect succeeds. A failure here logs and disables ingestion;
-	// the bootstrap will be regenerated without an access logger.
-	accessLogSrv := openAccessLog(ctx, cfg, store, uids.Envoy)
+	// connect succeeds. A server that does not start logs a warning
+	// and disables ingestion. The call then writes the bootstrap
+	// again without the access loggers.
+	accessLogSrv, err := openStartAccessLog(ctx, usr, gen, store, uids.Envoy)
+	if err != nil {
+		return nil, err
+	}
 
 	var accessLogCleanedUp bool
 
@@ -614,6 +627,30 @@ func openAccessLog(
 		slog.String("socket", socket))
 
 	return srv
+}
+
+// openStartAccessLog opens the access log server of a start of init
+// or of the daemon with [openAccessLog]. The bootstrap of gen at the
+// path of usr then holds access loggers only when that server runs.
+//
+// When [openAccessLog] returns nil, openStartAccessLog writes the
+// bootstrap again with [generated.omitAccessLoggers]. The Envoy of
+// the start then loads a bootstrap without access loggers and without
+// the access log cluster, so it does not connect to a socket that no
+// server binds. The start still continues without the server. It
+// returns an error only when it cannot write the bootstrap.
+func openStartAccessLog(
+	ctx context.Context, usr *config.User, gen *generated, store *eventstore.Store, envoyUID uint32,
+) (*accesslog.Server, error) {
+	srv := openAccessLog(ctx, gen.cfg, store, envoyUID)
+	if srv == nil {
+		err := gen.omitAccessLoggers(ctx, usr)
+		if err != nil {
+			return nil, fmt.Errorf("removing the access loggers of the bootstrap: %w", err)
+		}
+	}
+
+	return srv, nil
 }
 
 // openEventStore opens the SQLite event store when stats is enabled.
@@ -1135,9 +1172,10 @@ func toUint32s(us []uint) []uint32 {
 }
 
 // generateStartConfigs generates the configs of a start of init or
-// of the daemon with [Generate] and returns the parsed config. It
-// then makes the path of the Envoy bootstrap traversable for the user
-// of Envoy with [ensurePathTraversable].
+// of the daemon as [Generate] does. It returns the [generated] of
+// that call, which holds the parsed config. Before it returns, it
+// makes the path of the Envoy bootstrap traversable for the user of
+// Envoy with [ensurePathTraversable].
 //
 // The user uids.Envoy owns each MITM leaf key that the call writes.
 // Envoy runs as that user, and no other user can read the keys.
@@ -1158,10 +1196,10 @@ func toUint32s(us []uint) []uint32 {
 //     the CA signed.
 //   - The roots file of an earlier [Generate] holds the system CA
 //     bundle as it was at that call.
-func generateStartConfigs(ctx context.Context, usr *config.User, uids firewall.UIDs) (*config.Config, error) {
+func generateStartConfigs(ctx context.Context, usr *config.User, uids firewall.UIDs) (*generated, error) {
 	slog.InfoContext(ctx, "generating envoy bootstrap, roots file, and MITM certificates")
 
-	cfg, err := Generate(ctx, usr, uids.VMMode, certs.WithKeyOwner(int(uids.Envoy)))
+	gen, err := generate(ctx, usr, uids.VMMode, certs.WithKeyOwner(int(uids.Envoy)))
 	if err != nil {
 		return nil, fmt.Errorf("generating configs: %w", err)
 	}
@@ -1173,7 +1211,7 @@ func generateStartConfigs(ctx context.Context, usr *config.User, uids firewall.U
 		return nil, fmt.Errorf("making envoy config path traversable: %w", err)
 	}
 
-	return cfg, nil
+	return gen, nil
 }
 
 // ensurePathTraversable walks up from the given file path and sets the

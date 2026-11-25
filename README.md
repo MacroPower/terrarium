@@ -1314,6 +1314,16 @@ A Unix socket path holds at most 103 bytes on macOS and 107 bytes on Linux.
 For a longer `socket`, terrarium logs a warning that names the limit and
 records no Envoy events. Set `socket` to a shorter path.
 
+`terrarium init` and `terrarium daemon` still start and enforce the policy
+when they cannot open the database at `path` or bind `socket`. They log a
+warning that names the path. Without the database, they do not record events.
+Without the socket, they do not record Envoy events. In both cases, they
+start Envoy without access loggers, so Envoy does not connect to the socket.
+
+A reload of the daemon does not open the database or bind the socket. To
+record the events again, remove the cause of the warning and restart the
+daemon.
+
 Envoy sends its events one time in each `flushIntervalMs`, and it does not
 send the events that it still holds when it stops. Terrarium therefore keeps
 an Envoy that records events running for `flushIntervalMs` plus 250

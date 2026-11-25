@@ -290,7 +290,7 @@ func reloadInfrastructure(ctx context.Context, usr *config.User, uids firewall.U
 
 	err := runReloadPhases(
 		func() (*reloadInputs, error) {
-			return prepareReload(ctx, usr, uids, inf.boundStats)
+			return prepareReload(ctx, usr, uids, inf.boundStats, inf.accessLog != nil)
 		},
 		func(in *reloadInputs) error {
 			return replaceInfrastructure(ctx, usr, uids, inf, in)
@@ -373,12 +373,29 @@ func runReloadPhases(
 // stored the CA certificate before the reload trust the new leaves.
 // [Generate] creates a new CA only when [certs.LoadOrGenerateCA]
 // cannot reuse the stored CA.
+//
+// The accessLog argument says whether the access log server of the
+// daemon runs. A reload does not start that server. Without it,
+// prepareReload writes the bootstrap again with
+// [generated.omitAccessLoggers], so the new Envoy does not connect to
+// a socket that no server binds. The server does not run when stats
+// was disabled at the start of the daemon, and when the event store
+// or the socket did not open then.
 func prepareReload(
-	ctx context.Context, usr *config.User, uids firewall.UIDs, bound boundStats,
+	ctx context.Context, usr *config.User, uids firewall.UIDs, bound boundStats, accessLog bool,
 ) (*reloadInputs, error) {
-	cfg, err := Generate(ctx, usr, uids.VMMode, certs.WithKeyOwner(int(uids.Envoy)))
+	gen, err := generate(ctx, usr, uids.VMMode, certs.WithKeyOwner(int(uids.Envoy)))
 	if err != nil {
 		return nil, fmt.Errorf("generating configs: %w", err)
+	}
+
+	cfg := gen.cfg
+
+	if !accessLog {
+		err = gen.omitAccessLoggers(ctx, usr)
+		if err != nil {
+			return nil, fmt.Errorf("removing the access loggers of the bootstrap: %w", err)
+		}
 	}
 
 	// Reject startup-only changes the running process cannot adopt.

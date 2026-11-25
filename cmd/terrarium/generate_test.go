@@ -866,6 +866,168 @@ func TestNewALSConfig(t *testing.T) {
 	}
 }
 
+// accessLogMarkers are strings that a container-mode bootstrap holds
+// only when it holds access loggers or the access log cluster. The
+// bootstrap of [portPolicy] holds each of them when stats is enabled.
+var accessLogMarkers = []string{
+	"terrarium_accesslog",
+	"envoy.access_loggers.http_grpc",
+	"envoy.access_loggers.tcp_grpc",
+}
+
+// accessLogMarkersIn returns the strings of [accessLogMarkers] that
+// the Envoy bootstrap at path holds. A test compares the result with
+// [accessLogMarkers] or with an empty list, so its failure message
+// does not hold the whole bootstrap.
+func accessLogMarkersIn(t *testing.T, path string) []string {
+	t.Helper()
+
+	bootstrap, err := os.ReadFile(path) //nolint:gosec // test path.
+	require.NoError(t, err)
+
+	var found []string
+
+	for _, marker := range accessLogMarkers {
+		if strings.Contains(string(bootstrap), marker) {
+			found = append(found, marker)
+		}
+	}
+
+	return found
+}
+
+// portPolicy is a policy with one rule for [mitmDomain] on port 443
+// and without L7 rules. Its bootstrap names the domain.
+const portPolicy = "egress:\n" +
+	"  - toFQDNs:\n" +
+	"      - matchName: " + mitmDomain + "\n" +
+	"    toPorts:\n" +
+	"      - ports:\n" +
+	"          - port: \"443\"\n"
+
+// TestOmitAccessLoggers checks the bootstrap that
+// [generated.omitAccessLoggers] writes for a config that enables
+// stats. That bootstrap must equal the bootstrap that [Generate]
+// writes for the same config with stats disabled. So it holds neither
+// an access logger nor the access log cluster, and it names the same
+// leaves and the same roots file.
+//
+// The call must not write a bootstrap that already lacks the access
+// loggers. The test replaces such a bootstrap with other content
+// before the call, and that content must remain.
+//
+// The test replaces the default logger, which is incompatible with
+// t.Parallel().
+//
+//nolint:paralleltest // see comment above.
+func TestOmitAccessLoggers(t *testing.T) {
+	socket := "/run/terrarium-test/accesslog.sock"
+	longSocket := "/" + strings.Repeat("a", accesslog.MaxSocketPathLen)
+
+	tests := map[string]struct {
+		policy string
+		// stats is the stats block of the config.
+		stats string
+		// needsBundle is true for a policy whose bootstrap names a
+		// roots file, which [Generate] copies from the system CA
+		// bundle.
+		needsBundle bool
+		wantRewrite bool
+	}{
+		"stats enabled": {
+			policy:      portPolicy,
+			stats:       "stats:\n  enabled: true\n  socket: " + socket + "\n",
+			wantRewrite: true,
+		},
+		"stats enabled with an L7 rule": {
+			policy:      mitmPolicy,
+			stats:       "stats:\n  enabled: true\n  socket: " + socket + "\n",
+			needsBundle: true,
+			wantRewrite: true,
+		},
+		"stats disabled": {
+			policy: portPolicy,
+			stats:  "stats:\n  socket: " + socket + "\n",
+		},
+		"socket past the platform limit": {
+			policy: portPolicy,
+			stats:  "stats:\n  enabled: true\n  socket: " + longSocket + "\n",
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			if tt.needsBundle && certs.FindCABundle() == "" {
+				t.Skip("no system CA bundle")
+			}
+
+			logs := captureLogs(t)
+
+			dir := t.TempDir()
+
+			usr := &config.User{
+				ConfigPath:      filepath.Join(dir, "config.yaml"),
+				CertsDir:        filepath.Join(dir, "certs"),
+				CADir:           filepath.Join(dir, "ca"),
+				EnvoyConfigPath: filepath.Join(dir, "envoy.yaml"),
+			}
+
+			require.NoError(t, os.WriteFile(usr.ConfigPath, []byte(tt.policy+tt.stats), 0o600))
+
+			gen, err := generate(t.Context(), usr, false)
+			require.NoError(t, err)
+
+			const warning = "stats: no access log server, envoy access loggers omitted"
+
+			if !tt.wantRewrite {
+				require.Empty(t, accessLogMarkersIn(t, usr.EnvoyConfigPath))
+
+				require.NoError(t, os.WriteFile(usr.EnvoyConfigPath, []byte("kept"), 0o600))
+				require.NoError(t, gen.omitAccessLoggers(t.Context(), usr))
+
+				after, err := os.ReadFile(usr.EnvoyConfigPath)
+				require.NoError(t, err)
+				assert.Equal(t, "kept", string(after))
+				assert.NotContains(t, logs.String(), warning)
+
+				return
+			}
+
+			require.Equal(t, accessLogMarkers, accessLogMarkersIn(t, usr.EnvoyConfigPath))
+
+			require.NoError(t, gen.omitAccessLoggers(t.Context(), usr))
+
+			after, err := os.ReadFile(usr.EnvoyConfigPath)
+			require.NoError(t, err)
+
+			out := logs.String()
+			assert.Contains(t, out, "level=WARN")
+			assert.Contains(t, out, warning)
+			assert.Contains(t, out, "socket="+socket)
+
+			// The same directories hold the leaves and the roots file
+			// of both configs, so the two bootstraps name the same
+			// paths.
+			require.NoError(t, os.WriteFile(usr.ConfigPath, []byte(tt.policy), 0o600))
+
+			_, err = Generate(t.Context(), usr, false)
+			require.NoError(t, err)
+
+			want, err := os.ReadFile(usr.EnvoyConfigPath)
+			require.NoError(t, err)
+			assert.Equal(t, string(want), string(after))
+
+			// A second call finds a bootstrap without access loggers.
+			require.NoError(t, os.WriteFile(usr.EnvoyConfigPath, []byte("kept"), 0o600))
+			require.NoError(t, gen.omitAccessLoggers(t.Context(), usr))
+
+			again, err := os.ReadFile(usr.EnvoyConfigPath)
+			require.NoError(t, err)
+			assert.Equal(t, "kept", string(again))
+		})
+	}
+}
+
 func TestGenerateEnvoyFromConfig(t *testing.T) {
 	t.Parallel()
 

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"net"
@@ -743,6 +744,112 @@ func TestGenerateStartConfigsLogsItsOutput(t *testing.T) {
 
 	assert.Contains(t, logs.String(), "generating envoy bootstrap, roots file, and MITM certificates")
 	assert.NotContains(t, logs.String(), "generating firewall")
+}
+
+// TestOpenStartAccessLog checks the bootstrap that a start of init or
+// of the daemon leaves for Envoy after [openStartAccessLog]. The
+// bootstrap must hold access loggers and the access log cluster only
+// when the access log server of the start runs. Otherwise Envoy
+// connects to a socket that no server binds.
+//
+// The server does not run when the event store did not open, and when
+// the socket cannot bind. The start continues in both cases, so the
+// call must not return an error.
+func TestOpenStartAccessLog(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		// noStore is true for a start whose event store did not open.
+		noStore bool
+		// badSocket is true for a socket path below a regular file,
+		// which the server cannot bind.
+		badSocket   bool
+		statsOff    bool
+		wantServer  bool
+		wantLoggers bool
+	}{
+		"server starts": {
+			wantServer:  true,
+			wantLoggers: true,
+		},
+		"no event store": {
+			noStore: true,
+		},
+		"socket that cannot bind": {
+			badSocket: true,
+		},
+		"stats disabled": {
+			statsOff: true,
+			noStore:  true,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			dir := traversableTempDir(t)
+
+			socket := filepath.Join(shortTempDir(t), "accesslog.sock")
+			if tt.badSocket {
+				file := filepath.Join(dir, "file")
+				require.NoError(t, os.WriteFile(file, nil, 0o600))
+
+				socket = filepath.Join(file, "accesslog.sock")
+			}
+
+			dbPath := filepath.Join(dir, "stats.db")
+
+			usr := config.NewUser()
+			usr.ConfigPath = filepath.Join(dir, "config.yaml")
+			usr.EnvoyConfigPath = filepath.Join(dir, "envoy", "envoy.yaml")
+			usr.CADir = filepath.Join(dir, "ca")
+			usr.CertsDir = filepath.Join(dir, "certs")
+
+			require.NoError(t, os.WriteFile(usr.ConfigPath, []byte("stats:\n"+
+				"  enabled: "+strconv.FormatBool(!tt.statsOff)+"\n"+
+				"  path: "+dbPath+"\n"+
+				"  socket: "+socket+"\n"+
+				portPolicy), 0o600))
+
+			gen, err := generateStartConfigs(ctx, usr, firewall.UIDs{Envoy: ownUID(t)})
+			require.NoError(t, err)
+
+			var store *eventstore.Store
+
+			if !tt.noStore {
+				store, err = eventstore.Open(ctx, dbPath)
+				require.NoError(t, err)
+
+				t.Cleanup(func() {
+					assert.NoError(t, store.Close())
+				})
+			}
+
+			srv, err := openStartAccessLog(ctx, usr, gen, store, ownUID(t))
+			require.NoError(t, err)
+
+			t.Cleanup(func() {
+				shutdownAccessLog(context.WithoutCancel(ctx), srv)
+			})
+
+			assert.Equal(t, tt.wantServer, srv != nil)
+
+			bootstrap, err := os.ReadFile(usr.EnvoyConfigPath)
+			require.NoError(t, err)
+			assert.Contains(t, string(bootstrap), mitmDomain, "the bootstrap must still hold the policy")
+
+			if !tt.wantLoggers {
+				assert.Empty(t, accessLogMarkersIn(t, usr.EnvoyConfigPath))
+
+				return
+			}
+
+			assert.Equal(t, accessLogMarkers, accessLogMarkersIn(t, usr.EnvoyConfigPath))
+			assert.Contains(t, string(bootstrap), "path: "+socket)
+		})
+	}
 }
 
 // ownUID returns the ID of the user of the test process.

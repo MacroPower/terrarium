@@ -563,6 +563,78 @@ func TestReloadInfrastructureGivesLeafKeysToEnvoy(t *testing.T) {
 	}
 }
 
+// TestReloadInfrastructureOmitsAccessLoggers checks the bootstrap that
+// a reload writes for a config that enables stats. A reload does not
+// start the access log server. So the bootstrap must hold access
+// loggers and the access log cluster only when the daemon runs that
+// server. Otherwise the new Envoy connects to a socket that no server
+// binds.
+//
+// The reload changes a startup-only stats field, as the reload of
+// [TestReloadInfrastructureKeepsCA] does.
+func TestReloadInfrastructureOmitsAccessLoggers(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		// server is true for a daemon whose access log server runs.
+		server bool
+	}{
+		"access log server runs": {server: true},
+		"no access log server":   {},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+
+			usr := config.NewUser()
+			usr.ConfigPath = filepath.Join(dir, "config.yaml")
+			usr.EnvoyConfigPath = filepath.Join(dir, "envoy", "envoy.yaml")
+			usr.CADir = filepath.Join(dir, "ca")
+			usr.CertsDir = filepath.Join(dir, "certs")
+
+			content := portPolicy +
+				"stats:\n" +
+				"  enabled: true\n" +
+				"  firewall:\n" +
+				"    nflogGroup: 5001\n"
+			require.NoError(t, os.WriteFile(usr.ConfigPath, []byte(content), 0o644))
+
+			// The reload must stop before it reaches these parts. They
+			// do not run, so a reload that stops them fails the test.
+			inf := &infra{
+				envoyProc:    &envoyProcess{},
+				dnsProxy:     &dnsproxy.Proxy{},
+				drainTimeout: 30 * time.Second,
+				boundStats: boundStats{
+					enabled:    true,
+					socket:     config.DefaultStatsSocket,
+					nflogGroup: 5000,
+				},
+			}
+
+			if tt.server {
+				inf.accessLog = &accesslog.Server{}
+			}
+
+			err := reloadInfrastructure(t.Context(), usr, firewall.UIDs{VMMode: true}, inf)
+			require.ErrorIs(t, err, ErrReloadNFLogGroupChanged)
+
+			bootstrap, err := os.ReadFile(usr.EnvoyConfigPath)
+			require.NoError(t, err)
+			assert.Contains(t, string(bootstrap), mitmDomain, "the bootstrap must still hold the policy")
+
+			if tt.server {
+				assert.Equal(t, accessLogMarkers, accessLogMarkersIn(t, usr.EnvoyConfigPath))
+			} else {
+				assert.Empty(t, accessLogMarkersIn(t, usr.EnvoyConfigPath))
+			}
+		})
+	}
+}
+
 // TestReloadPolicySnapshots runs reloads against a store that holds
 // the snapshot of the start of the daemon. The reloads record their
 // config with [recordReloadPolicy], the callback of
