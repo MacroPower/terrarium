@@ -328,6 +328,89 @@ tac ` + jailProbeRecord + ` | while read -r path; do
 done
 rm ` + jailProbeRecord
 
+// consoleInput is the line that the vm-jail-console case sends to the
+// terminal of its session as input.
+const consoleInput = "terrarium-console-input"
+
+// consoleOutput is the line that the workload of the vm-jail-console
+// case writes to /dev/console.
+const consoleOutput = "terrarium-console-output"
+
+// consoleWorkload is the shell script that the workload of the
+// vm-jail-console case runs. Its standard input is the terminal of the
+// session, which holds [consoleInput]. In the mount namespace of the
+// caller of `terrarium jail`, /dev/console is a mount of that terminal.
+//
+// The script writes [consoleOutput] to /dev/console. It then reads one
+// line from /dev/console and one line from its standard input. Its
+// last line reports the device number of /dev/console, as the stat
+// command prints it for %t:%T. The line also reports whether the open
+// of /dev/console for the read succeeded, and the two lines that the
+// script read.
+//
+// The read leaves its line empty both when it returns the end of the
+// file and when the open fails. So the script sets opened to yes in
+// the braces that the redirection applies to. The shell runs the
+// commands in the braces only when the redirection opens the file.
+//
+// The script must not hold a single quote, because [consoleSession]
+// puts it between single quotes.
+const consoleWorkload = `echo ` + consoleOutput + ` >/dev/console
+opened=no
+{ opened=yes; IFS= read -r console; } </dev/console
+IFS= read -r terminal
+echo "device=$(stat -c %t:%T /dev/console) opened=$opened console=[$console] terminal=[$terminal]"`
+
+// consoleResult is the last line of [consoleWorkload] when
+// /dev/console opens the null device, which has the device number 1:3.
+// The open for the read succeeds, and the read of the null device
+// returns the end of the file. So the line from /dev/console is empty,
+// and [consoleInput] stays on the terminal for the read of the
+// standard input.
+const consoleResult = "device=1:3 opened=yes console=[] terminal=[" + consoleInput + "]"
+
+// consoleSession is the shell script that the vm-jail-console case
+// runs on a pseudoterminal. In a mount namespace of its own, the
+// script binds that pseudoterminal onto /dev/console, as a container
+// runtime does for the console of a container. It then runs
+// [consoleWorkload] under `terrarium jail`.
+//
+// The unshare command makes each mount of the new namespace private,
+// so the mount does not reach the mount namespace of the VM.
+const consoleSession = `pts=$(tty) && exec unshare -m --propagation private sh -c ` +
+	`'mount --bind "$1" /dev/console && shift && exec terrarium jail -- "$@"' ` +
+	`sh "$pts" sh -c '` + consoleWorkload + `'`
+
+// chrootWorkloadRan is the line that the workload of the
+// vm-jail-console-chroot case prints.
+const chrootWorkloadRan = "terrarium-chroot-workload-ran"
+
+// consoleChrootSession is the shell script that the
+// vm-jail-console-chroot case runs on a pseudoterminal. In a mount
+// namespace of its own, the script binds that pseudoterminal onto
+// /dev/console and detaches the devpts instance on /dev/pts. The
+// namespace then holds a mount of one pseudoterminal and does not
+// hold a mount of a whole devpts instance.
+//
+// The script then binds the root directory and each mount under it
+// onto a temporary directory, and it runs `terrarium jail` in a chroot
+// of that directory. The mount on /dev/console is outside the root
+// directory of the chroot. The script exits with the status of
+// `terrarium jail`.
+//
+// The unshare command makes each mount of the new namespace private.
+// So the mounts and the unmount of the script do not reach the mount
+// namespace of the VM. The kernel removes the mounts with the
+// namespace, and the script then removes the temporary directory.
+const consoleChrootSession = `pts=$(tty) && dir=$(mktemp -d) || exit
+unshare -m --propagation private sh -c 'mount --bind "$1" /dev/console &&
+umount -l /dev/pts &&
+mount --rbind / "$2" &&
+exec chroot "$2" terrarium jail -- echo ` + chrootWorkloadRan + `' sh "$pts" "$dir"
+status=$?
+rmdir "$dir"
+exit "$status"`
+
 // denyAllConfig is the deny-all egress policy (an empty rule) shared by
 // the test cases that assert all egress is blocked.
 const denyAllConfig = `egress:
@@ -2636,6 +2719,66 @@ wait "$child"`
 			// the VM.
 			require.Equal(t, []string{"/dev/pts/ptmx"}, strings.Fields(out),
 				"jail-terminals: entries of /dev/pts under the jail")
+		},
+	},
+	{
+		// A container runtime binds the pseudoterminal of the console
+		// of a container onto /dev/console. A devpts instance cannot
+		// cover that mount, because /dev/console is not a directory.
+		// So `terrarium jail` binds the null device onto it. The
+		// script command of util-linux starts [consoleSession] on a
+		// pseudoterminal and passes its standard input to that
+		// terminal.
+		name:   "vm-jail-console",
+		config: ``,
+		verify: func(ctx context.Context, t *testing.T, d *driver) {
+			t.Helper()
+
+			out, err := d.shell(ctx, "sudo", "sh", "-c",
+				`printf '%s\n' "$1" | script -qec "$2" /dev/null`,
+				"sh", consoleInput, consoleSession)
+			require.NoError(t, err, "jail-console: jailed shell with a pseudoterminal on /dev/console: %s", out)
+
+			// The terminal ends each line of the output with a
+			// carriage return and a line feed.
+			lines := strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n")
+			require.Contains(t, lines, consoleResult,
+				"jail-console: the device and the input of /dev/console under the jail")
+
+			// The output holds each line that a process writes to
+			// the terminal. The profile does not grant a write on
+			// /dev/console. So the open for the write fails with
+			// EACCES, and the case does not show a write that reaches
+			// the null device. The assertion fails only when a later
+			// profile grants the write and /dev/console still opens
+			// the terminal.
+			require.NotContains(t, out, consoleOutput,
+				"jail-console: a write to /dev/console reached the terminal")
+		},
+	},
+	{
+		// A workload under the profile can leave a chroot. Outside
+		// the chroot, it finds each mount that `terrarium jail` cannot
+		// cover, because the mount does not have a path from the root
+		// directory. So `terrarium jail` refuses a mount of one
+		// pseudoterminal outside its root directory.
+		name:   "vm-jail-console-chroot",
+		config: ``,
+		verify: func(ctx context.Context, t *testing.T, d *driver) {
+			t.Helper()
+
+			out, err := d.shell(ctx, "sudo", "script", "-qec", consoleChrootSession, "/dev/null")
+			require.Error(t, err, "jail-console-chroot: expected nonzero exit, got success: %s", out)
+
+			// The error names the node of the pseudoterminal in its
+			// devpts instance, such as /0 for /dev/pts/0. For a mount
+			// of a whole instance, the error names only the device.
+			refusal := regexp.MustCompile(`terrarium jail: isolating terminals: ` +
+				`devpts mount outside the root directory: node /\d+ of device \d+:\d+`)
+			require.Regexp(t, refusal, out,
+				"jail-console-chroot: expected the refusal of the mount of one pseudoterminal")
+			require.NotContains(t, out, chrootWorkloadRan,
+				"jail-console-chroot: the workload ran")
 		},
 	},
 	{
