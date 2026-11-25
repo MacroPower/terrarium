@@ -2382,7 +2382,9 @@ terrarium jail -- my-workload arg1 arg2
 
 The `terrarium.workload` profile denies writes under `/var/lib/terrarium/**`,
 `/etc/terrarium/**`, and the MITM CA directory; reads of process `environ`
-and direct memory access via `/proc/*/mem`; writes under `/etc/nixos/**`,
+and direct memory access via `/proc/*/mem`; reads of the conntrack files in
+`/proc/net`, which list the connections of every process; writes under
+`/etc/nixos/**`,
 `/nix/store/**`, `/boot/**`, and the systemd, D-Bus, and Nix daemon sockets
 (no rebuild path);
 `/dev/mem`, `/dev/kmem`, and module loads; and writes to

@@ -33,13 +33,13 @@ profile terrarium.workload flags=(attach_disconnected,mediate_deleted) {
   #   rules below deny those families.
   #
   #   sys_ptrace: cross-profile attach is blocked at the AppArmor layer
-  #   by `ptrace peer=terrarium.workload` (see below), and
-  #   `deny /proc/[0-9]*/mem rw` blocks the path-based route to other
-  #   processes' memory. Caveat: CAP_SYS_PTRACE also unlocks
-  #   process_vm_readv(2) / process_vm_writev(2), which are syscall-level
-  #   and not path-mediated -- same-profile siblings share an intra-profile
-  #   fd/memory introspection surface. Isolate sensitive fds at the
-  #   application layer.
+  #   by `ptrace peer=terrarium.workload` (see below), and the deny rules
+  #   on the mem files of each process and of each thread block the
+  #   path-based route to other processes' memory. Caveat: CAP_SYS_PTRACE
+  #   also unlocks process_vm_readv(2) / process_vm_writev(2), which are
+  #   syscall-level and not path-mediated -- same-profile siblings share
+  #   an intra-profile fd/memory introspection surface. Isolate sensitive
+  #   fds at the application layer.
   #
   #   syslog: grants SYSLOG_ACTION_READ_ALL / SYSLOG_ACTION_CLEAR on the
   #   kernel ring buffer. The companion `deny /proc/sys/kernel/dmesg_restrict w`
@@ -214,8 +214,23 @@ profile terrarium.workload flags=(attach_disconnected,mediate_deleted) {
   # owner/@{pid} rules don't override deny), and the workload is root so
   # DAC is not a fallback. Workloads should read their own env via
   # environ(7) / libc rather than /proc/self/environ.
+  #
+  # The environ file and the mem file are also in the directory of each
+  # thread, which /proc/<pid>/task/<tid> and /proc/thread-self name. The
+  # kernel resolves the /proc/self and /proc/thread-self links before
+  # AppArmor matches the path. So the rules name the directory of each
+  # process and the directory of each thread.
+  #
+  # The kernel checks ptrace access when a process opens the environ
+  # file or the mem file of another process, and the ptrace rules below
+  # allow ptrace only within this profile. The kernel lets a process
+  # that holds CAP_PERFMON open an environ file after a failed ptrace
+  # read check, and this profile grants perfmon. So the deny rules alone
+  # refuse a read of the environ file of the daemon.
   deny /proc/[0-9]*/environ r,
   deny /proc/[0-9]*/mem rw,
+  deny /proc/[0-9]*/task/[0-9]*/environ r,
+  deny /proc/[0-9]*/task/[0-9]*/mem rw,
 
   # --- Rebuild / nix-store manipulation.
   #
@@ -266,15 +281,28 @@ profile terrarium.workload flags=(attach_disconnected,mediate_deleted) {
   deny /etc/gshadow* r,
   deny /etc/security/opasswd* r,
 
-  # --- AppArmor policy protection. `/proc/self/attr/** w` is defense in
-  # depth -- the kernel already blocks cross-profile transitions without
-  # cap_mac_admin, but a deny here gives a cleaner audit trail if someone
-  # tries.
+  # --- AppArmor policy protection.
+  #
+  # A process asks for another profile with a write to its attribute
+  # files, which /proc/self/attr and /proc/thread-self/attr name.
+  # /proc/self and /proc/thread-self are symbolic links to the
+  # directory of the process and of the thread. The kernel resolves a
+  # link before AppArmor matches the path, so a rule on a path through
+  # /proc/self or /proc/thread-self never matches. The attr rules
+  # therefore name the directory of each process and of each thread.
+  #
+  # The attr rules are defense in depth. No rule of this profile grants
+  # a write of the attribute files, and the kernel refuses a change of
+  # profile that no change_profile rule allows. The deny rules keep the
+  # write failing when another rule grants `w` on those paths. A plain
+  # deny rule also keeps AppArmor from logging the denial, so the attr
+  # rules carry the audit qualifier. Each attempt of the workload to
+  # change its profile then leaves a record in the audit log.
   deny /sys/kernel/security/apparmor/** w,
   deny /etc/apparmor.d/** wl,
   deny /etc/apparmor/** wl,
-  deny /proc/self/attr/** w,
-  deny /proc/thread-self/attr/** w,
+  audit deny /proc/[0-9]*/attr/** w,
+  audit deny /proc/[0-9]*/task/[0-9]*/attr/** w,
 
   # --- Mount / kernel-path writes (cap deny is handled by the allow-list
   # omission; these are the path-side complements).
@@ -304,8 +332,11 @@ profile terrarium.workload flags=(attach_disconnected,mediate_deleted) {
   deny /sys/fs/cgroup/** w,
   # Wildcard deny matches /proc/self/oom_score_adj too. AppArmor cannot
   # split a wildcard deny by pid and DAC is not a fallback for root, so
-  # the workload cannot tune its own OOM score either.
+  # the workload cannot tune its own OOM score either. The second rule
+  # names the file in the directory of each thread, which
+  # /proc/thread-self names.
   deny /proc/*/oom_score_adj w,
+  deny /proc/*/task/*/oom_score_adj w,
   deny /dev/mem rw,
   deny /dev/kmem rw,
   deny /dev/kmsg w,
@@ -331,10 +362,27 @@ profile terrarium.workload flags=(attach_disconnected,mediate_deleted) {
   # CAP_NET_ADMIN (omitted from the allow-list above), so netlink
   # mediation is unnecessary here. These are the path-side backstops
   # against sysctl-style conntrack/netfilter tuning.
-  deny /proc/net/nf_conntrack rw,
-  deny /proc/net/nf_conntrack_expect rw,
-  deny /proc/net/ip_conntrack rw,
-  deny /proc/net/ip_conntrack_expect rw,
+  #
+  # The conntrack files list the connections of every process in the
+  # network namespace, such as the connections of the daemon and of
+  # Envoy. The file permissions do not protect them from a root
+  # workload, and the read rules allow a read of every path outside
+  # /dev.
+  #
+  # /proc/net is a symbolic link to self/net, and the kernel resolves a
+  # link before AppArmor matches the path. So AppArmor matches a read
+  # of /proc/net/nf_conntrack as /proc/<pid>/net/nf_conntrack, and a
+  # rule on a path in /proc/net never matches. The same files are in
+  # the net directory of each thread, which /proc/thread-self/net
+  # names. The conntrack rules therefore name both directories.
+  deny /proc/[0-9]*/net/nf_conntrack rw,
+  deny /proc/[0-9]*/net/nf_conntrack_expect rw,
+  deny /proc/[0-9]*/net/ip_conntrack rw,
+  deny /proc/[0-9]*/net/ip_conntrack_expect rw,
+  deny /proc/[0-9]*/task/[0-9]*/net/nf_conntrack rw,
+  deny /proc/[0-9]*/task/[0-9]*/net/nf_conntrack_expect rw,
+  deny /proc/[0-9]*/task/[0-9]*/net/ip_conntrack rw,
+  deny /proc/[0-9]*/task/[0-9]*/net/ip_conntrack_expect rw,
   deny /sys/module/nf_conntrack/** w,
   deny /proc/sys/net/netfilter/** w,
   deny /proc/sys/net/ipv4/conf/**/rp_filter w,

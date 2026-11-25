@@ -2545,21 +2545,60 @@ egressDeny:
 				"jail-confinement: read CA key denied"),
 			jailPathDenied(vmLeafKey, "read",
 				"jail-confinement: read leaf key denied"),
+			// The kernel also checks ptrace access when a process opens
+			// the environ file or the mem file of another process, and
+			// the profile allows ptrace only between the processes that
+			// it confines. A process that holds CAP_PERFMON opens the
+			// environ file after a failed ptrace read check, and the
+			// profile grants perfmon. So only the deny rules refuse the
+			// opens of the environ files of the daemon. The ptrace
+			// check also refuses the opens of its mem files.
+			//
+			// The main thread of the daemon has the ID of the process,
+			// so /proc/<pid>/task/<pid> is the directory of that
+			// thread. The environ assertion on that directory fails
+			// when the deny rules do not name the directory of each
+			// thread. The ptrace check refuses the open of the mem
+			// file there. So the assertion on /proc/thread-self/mem
+			// tests the rule on the mem file of each thread.
 			jailPathDenied("/proc/mainpid:terrarium/environ", "read",
 				"jail-confinement: read terrarium environ denied"),
+			jailPathDenied("/proc/mainpid:terrarium/task/mainpid:terrarium/environ", "read",
+				"jail-confinement: read terrarium thread environ denied"),
 			jailPathDenied("/proc/mainpid:terrarium/mem", "read",
 				"jail-confinement: read terrarium mem denied"),
-			// The kernel also checks ptrace access when a process opens
-			// the environ file or the mem file of another process. The
-			// profile allows ptrace only between the processes that it
-			// confines. So the opens of the daemon's files fail without
-			// the deny rules on environ and mem. A process passes the
-			// ptrace check on its own files, so only the deny rules
-			// refuse the opens of the /proc/self files.
+			jailPathDenied("/proc/mainpid:terrarium/task/mainpid:terrarium/mem", "read",
+				"jail-confinement: read terrarium thread mem denied"),
+			// A process passes the ptrace check on its own files, so
+			// only the deny rules refuse the opens of the /proc/self
+			// files and of the /proc/thread-self files.
+			// /proc/thread-self is a link to the directory of the
+			// thread, and the kernel resolves a link before AppArmor
+			// matches the path.
 			jailPathDenied("/proc/self/environ", "read",
 				"jail-confinement: read /proc/self/environ denied"),
 			jailPathDenied("/proc/self/mem", "read",
 				"jail-confinement: read /proc/self/mem denied"),
+			jailPathDenied("/proc/thread-self/environ", "read",
+				"jail-confinement: read /proc/thread-self/environ denied"),
+			jailPathDenied("/proc/thread-self/mem", "read",
+				"jail-confinement: read /proc/thread-self/mem denied"),
+			// The conntrack file lists the connections of every
+			// process in the network namespace, such as the
+			// connections of the daemon and of Envoy. The baseline
+			// read rules of the profile allow the read, so only a deny
+			// rule refuses it.
+			//
+			// /proc/net is a link to self/net, and /proc/thread-self
+			// is a link to the directory of the thread. The kernel
+			// resolves a link before AppArmor matches the path. So
+			// the first assertion fails when the deny rules name a
+			// path in /proc/net. The second fails when they do not
+			// name the net directory of each thread.
+			jailPathDenied("/proc/net/nf_conntrack", "read",
+				"jail-confinement: read /proc/net/nf_conntrack denied"),
+			jailPathDenied("/proc/thread-self/net/nf_conntrack", "read",
+				"jail-confinement: read /proc/thread-self/net/nf_conntrack denied"),
 			// Password-hash files. The baseline read rules of the
 			// profile allow a read of every path outside /dev, and
 			// they bypass file-mode protection. So an explicit deny is

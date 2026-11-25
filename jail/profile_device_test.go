@@ -4,6 +4,7 @@ package jail_test
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -15,6 +16,8 @@ import (
 type fileRule struct {
 	// path matches the paths of the rule.
 	path *regexp.Regexp
+	// glob holds the path glob of the rule, as the profile spells it.
+	glob string
 	// perms holds the permissions of the rule, such as "rw".
 	perms string
 	// deny reports whether the rule is a deny rule.
@@ -114,16 +117,27 @@ func globRegexp(t *testing.T, glob string) *regexp.Regexp {
 // workloadFileRules returns the file rules of the terrarium.workload
 // profile that ships in the lima directory. It does not return the
 // rules of abstractions/base, which the profile includes.
+//
+// A rule can start with the qualifiers audit, allow, deny, and owner.
+// The audit qualifier changes only the logging of the rule. The owner
+// qualifier limits the rule to the files that the process owns, and
+// the returned rule matches each path of the rule. The tests check
+// the files of procfs for a root workload, and root owns the files of
+// each root process.
 func workloadFileRules(t *testing.T) []fileRule {
 	t.Helper()
+
+	qualifiers := []string{"audit", "allow", "deny", "owner"}
 
 	var rules []fileRule
 
 	for _, rule := range workloadProfileRules(t) {
 		words := strings.Fields(strings.TrimSuffix(rule, ","))
 
-		deny := len(words) > 0 && words[0] == "deny"
-		if deny {
+		deny := false
+
+		for len(words) > 0 && slices.Contains(qualifiers, words[0]) {
+			deny = deny || words[0] == "deny"
 			words = words[1:]
 		}
 
@@ -135,6 +149,7 @@ func workloadFileRules(t *testing.T) []fileRule {
 
 		rules = append(rules, fileRule{
 			path:  globRegexp(t, words[0]),
+			glob:  words[0],
 			perms: words[1],
 			deny:  deny,
 		})

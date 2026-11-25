@@ -267,10 +267,14 @@ func checkOpenTarget(file, op string) error {
 // The kernel also checks ptrace access when a process opens
 // /proc/<pid>/environ or /proc/<pid>/mem of another process. The
 // terrarium.workload profile allows ptrace only between the processes
-// that it confines. So the open of such a file fails with the same
-// error without the deny rule on its path. A process passes the ptrace
-// check on its own files. So /proc/self/environ and /proc/self/mem
-// test those deny rules without the ptrace check.
+// that it confines. So the open of a mem file of another process fails
+// with the same error without the deny rule on its path. The kernel
+// lets a process that holds CAP_PERFMON open an environ file after a
+// failed ptrace read check, and the profile grants perfmon. So only
+// the deny rule refuses the open of an environ file of another
+// process. A process passes the ptrace check on its own files. So
+// /proc/self/environ and /proc/self/mem test those deny rules without
+// the ptrace check.
 //
 // The script opens the file and does not read from it, so the error
 // that the shell reports comes from the open. A read can fail after an
