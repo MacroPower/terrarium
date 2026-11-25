@@ -190,9 +190,11 @@ type boundStats struct {
 }
 
 // setupInfrastructure performs the shared initialization sequence:
-// generate configs, apply nftables rules, start DNS proxy, and start
-// Envoy. On success the caller owns cleanup via [shutdown]. On error,
-// all resources are cleaned up before returning.
+// generate configs, apply nftables rules, start DNS proxy, start
+// Envoy, and create the ready file of usr. On success the caller owns
+// cleanup via [shutdown]. On error, all resources are cleaned up
+// before returning. See [signalReady] for a ready file that the call
+// cannot create.
 //
 // Every call generates the configs with [generateStartConfigs], so
 // the Envoy of the call never loads a bootstrap that the call found.
@@ -437,33 +439,6 @@ func setupInfrastructure(ctx context.Context, usr *config.User, uids firewall.UI
 		}
 	}
 
-	// Setup succeeded; disable error-path cleanup defers.
-	// From this point, cleanup is handled by the caller via shutdown.
-	firewallCleanedUp = true
-	dnsProxyCleanedUp = true
-	accessLogCleanedUp = true
-	storeCleanedUp = true
-	dnsCacheCleanedUp = true
-	nflogCleanedUp = true
-
-	// Every part runs the config, so record it as the policy in
-	// force. The snapshot comes before the ready file, so a process
-	// that waits for the file finds the snapshot queued.
-	recordPolicySnapshot(ctx, store, cfg, usr.ConfigPath)
-
-	// Signal readiness by creating a file at the requested path.
-	if usr.ReadyFile != "" {
-		f, err := os.Create(usr.ReadyFile)
-		if err != nil {
-			return nil, fmt.Errorf("creating ready file: %w", err)
-		}
-
-		err = f.Close()
-		if err != nil {
-			return nil, fmt.Errorf("closing ready file: %w", err)
-		}
-	}
-
 	inf := &infra{
 		dnsProxy:    dnsProxy,
 		eventStore:  store,
@@ -482,6 +457,28 @@ func setupInfrastructure(ctx context.Context, usr *config.User, uids firewall.UI
 
 	inf.setEnvoy(envoyProc, cfg, envoySettings.DrainTimeout.Duration)
 
+	// Every part runs, and inf holds each of them. Disable the
+	// error-path cleanup defers, because the owner of inf cleans up
+	// from this point. The call of signalReady cleans up inf when it
+	// returns an error. Otherwise the caller receives inf and cleans
+	// it up.
+	firewallCleanedUp = true
+	dnsProxyCleanedUp = true
+	accessLogCleanedUp = true
+	storeCleanedUp = true
+	dnsCacheCleanedUp = true
+	nflogCleanedUp = true
+
+	// Every part runs the config, so record it as the policy in
+	// force. The snapshot comes before the ready file, so a process
+	// that waits for the file finds the snapshot queued.
+	recordPolicySnapshot(ctx, store, cfg, usr.ConfigPath)
+
+	err = signalReady(ctx, usr.ReadyFile, inf)
+	if err != nil {
+		return nil, err
+	}
+
 	// Heartbeat is peer-lifetime to the event store and dns cache:
 	// reload does not restart it. The goroutine reads through the
 	// same [*infra] reference, so reload-time component swaps are
@@ -489,6 +486,30 @@ func setupInfrastructure(ctx context.Context, usr *config.User, uids firewall.UI
 	inf.heartbeatStop = startHeartbeat(ctx, inf.eventStore, inf.heartbeatCounters)
 
 	return inf, nil
+}
+
+// signalReady creates the ready file at path. The file tells each
+// process that waits for it that every part of inf runs. An empty
+// path means that the start has no ready file, and signalReady then
+// returns nil.
+//
+// When signalReady cannot create the file, it cleans up inf with
+// [shutdown] and returns the error. [setupInfrastructure] does not
+// return inf after that error, so later code cannot stop the Envoy of
+// inf or remove its firewall rules.
+func signalReady(ctx context.Context, path string, inf *infra) error {
+	if path == "" {
+		return nil
+	}
+
+	err := createReadyFile(path)
+	if err != nil {
+		shutdown(ctx, inf)
+
+		return err
+	}
+
+	return nil
 }
 
 // heartbeatCounters adds the counters of the nflog reader and of the

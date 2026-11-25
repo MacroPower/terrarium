@@ -2682,6 +2682,12 @@ When Envoy keeps running and does not answer, the wait ends after
 daemon then stop Envoy and exit with an error. After either error, init
 does not create the ready file.
 
+Init and the daemon create the ready file after every other step of the
+start. When they cannot create the file, they stop Envoy and the DNS
+proxy. They also remove the policy routes and the nftables rules of
+terrarium, and they exit with an error. For example, they cannot create
+a file in a directory that does not exist.
+
 A daemon reload that does not complete ends in one of two ways:
 
 - The daemon cannot read or validate the new config. It logs the error

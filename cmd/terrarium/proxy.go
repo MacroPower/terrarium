@@ -285,8 +285,9 @@ func prepareProxyEnvoyLog(path string) error {
 	return nil
 }
 
-// createReadyFile creates an empty file at path to signal that the
-// proxy accepts connections.
+// createReadyFile creates an empty file at path. The file signals
+// that the proxy accepts connections, or that every part of a start
+// of init or of the daemon runs.
 func createReadyFile(path string) error {
 	f, err := os.Create(path) //nolint:gosec // G304: path from CLI flags.
 	if err != nil {

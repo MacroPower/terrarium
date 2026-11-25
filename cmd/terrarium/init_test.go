@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/nftables"
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -22,6 +23,7 @@ import (
 	"go.jacobcolvin.com/terrarium/certs"
 	"go.jacobcolvin.com/terrarium/config"
 	"go.jacobcolvin.com/terrarium/dnstest"
+	"go.jacobcolvin.com/terrarium/eventstore"
 	"go.jacobcolvin.com/terrarium/firewall"
 )
 
@@ -348,6 +350,139 @@ func TestShutdownOrder(t *testing.T) {
 
 	// The shutdown must release the DNS proxy port.
 	requireUDPPortReleased(t, proxy.Addr)
+}
+
+// tableDeletes is a [firewall.Conn] that records the name of each
+// table that a caller deletes. It does not send a message to the
+// kernel.
+type tableDeletes struct {
+	names []string
+}
+
+func (c *tableDeletes) AddTable(t *nftables.Table) *nftables.Table { return t }
+
+func (c *tableDeletes) AddChain(ch *nftables.Chain) *nftables.Chain { return ch }
+
+func (c *tableDeletes) AddRule(r *nftables.Rule) *nftables.Rule { return r }
+
+func (c *tableDeletes) AddSet(*nftables.Set, []nftables.SetElement) error { return nil }
+
+func (c *tableDeletes) DelTable(t *nftables.Table) { c.names = append(c.names, t.Name) }
+
+func (c *tableDeletes) Flush() error { return nil }
+
+// storeInstance returns the one instance that the stats database at
+// dbPath holds.
+func storeInstance(t *testing.T, dbPath string) eventstore.Instance {
+	t.Helper()
+
+	r, err := eventstore.OpenReader(t.Context(), dbPath)
+	require.NoError(t, err)
+
+	defer func() { assert.NoError(t, r.Close()) }()
+
+	instances, err := r.Instances(t.Context())
+	require.NoError(t, err)
+	require.Len(t, instances, 1)
+
+	return instances[0]
+}
+
+// TestSignalReady checks the ready file of a start of init or of the
+// daemon, and the cleanup of a start that cannot create the file.
+// [setupInfrastructure] does not return its infra after that error.
+// So the Envoy and the DNS proxy of the start must not keep running,
+// and the firewall tables must not stay. The event store must close
+// with the policy snapshot that the start queued.
+func TestSignalReady(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		// Ready returns the path of the ready file inside dir. An
+		// empty path means that the start has no ready file.
+		ready func(dir string) string
+
+		// The message of the expected error. Empty means that the
+		// start succeeds.
+		err string
+	}{
+		"no ready file": {
+			ready: func(string) string { return "" },
+		},
+		"ready file created": {
+			ready: func(dir string) string { return filepath.Join(dir, "ready") },
+		},
+		"ready file not created": {
+			// The directory of the file does not exist.
+			ready: func(dir string) string { return filepath.Join(dir, "missing", "ready") },
+			err:   "creating ready file",
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			dbPath := filepath.Join(dir, "stats.db")
+			readyFile := tt.ready(dir)
+
+			cfg := &config.Config{
+				Egress: egressRules(config.EgressRule{
+					ToFQDNs: []config.FQDNSelector{{MatchName: "example.com"}},
+					ToPorts: []config.PortRule{{Ports: []config.Port{{Port: "443", Protocol: "UDP"}}}},
+				}),
+			}
+
+			store, err := eventstore.Open(t.Context(), dbPath)
+			require.NoError(t, err)
+
+			conn := &tableDeletes{}
+
+			inf := &infra{
+				envoyProc:    startEnvoyStub(t, false),
+				dnsProxy:     dnstest.StartProxy(t, cfg, dnstest.StartServer(t, "1.2.3.4")),
+				eventStore:   store,
+				conn:         conn,
+				drainTimeout: 30 * time.Second,
+			}
+
+			// The start queues the snapshot before the ready file.
+			recordPolicySnapshot(t.Context(), store, cfg, filepath.Join(dir, "config.yaml"))
+
+			err = signalReady(t.Context(), readyFile, inf)
+
+			if tt.err == "" {
+				require.NoError(t, err)
+
+				if readyFile != "" {
+					assert.FileExists(t, readyFile)
+				}
+
+				// The caller owns the infra, and every part still
+				// runs.
+				assert.False(t, envoyExited(inf.envoyProc), "envoy must keep running")
+				assert.Empty(t, conn.names, "the firewall tables must stay")
+				assert.Zero(t, storeInstance(t, dbPath).EndedAt, "the event store must stay open")
+
+				shutdown(t.Context(), inf)
+
+				return
+			}
+
+			require.ErrorContains(t, err, tt.err)
+			assert.NoFileExists(t, readyFile)
+
+			assert.True(t, envoyExited(inf.envoyProc), "envoy must not keep running")
+			requireUDPPortReleased(t, inf.dnsProxy.Addr)
+			assert.Contains(t, conn.names, firewall.TableName, "the firewall tables must not stay")
+
+			// Close writes the queued snapshot and the end of the
+			// instance.
+			assert.NotZero(t, storeInstance(t, dbPath).EndedAt, "the event store must close")
+			assert.Len(t, policySnapshots(t, dbPath), 1)
+		})
+	}
 }
 
 // TestInfraFlushWaitFor checks the time that an infra keeps an Envoy
