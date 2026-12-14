@@ -30,7 +30,7 @@
           pname = "terrarium";
           version = "dev";
           src = lib.cleanSource source;
-          vendorHash = "sha256-2+zb9vx/NCAc6n+/zyWUYMll5QNkiCzYUVKD5zQN7WM=";
+          vendorHash = "sha256-cveVETFjvqdnZm0R0NXbNhTPthTArWSoxF0eoC5sbc4=";
           env.CGO_ENABLED = 0;
           env.GOWORK = "off";
           subPackages = [ "cmd/terrarium" ];
