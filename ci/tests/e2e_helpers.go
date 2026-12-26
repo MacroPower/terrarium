@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -918,6 +920,29 @@ func fileContains(path, substr, msg string) func(ctx context.Context, variant st
 	}
 }
 
+// command returns the command that runs testrunner. It first replaces each
+// placeholder of configReplacements in the config file with the address of its
+// hostname.
+//
+// The replacement shares one exec with testrunner, because each session gives
+// the services new addresses. Dagger caches the result of an exec across
+// sessions, so an exec of its own can leave the address of an earlier session in
+// the config.
+//
+// Services of tests that run at the same time can share a hostname, and the
+// hostname then has an address for each of them. The service that the container
+// binds comes first, so the command reads only the first address.
+func (tc *testCase) command(configPath string) []string {
+	script := "set -e\n"
+	for _, placeholder := range slices.Sorted(maps.Keys(tc.configReplacements)) {
+		script += fmt.Sprintf(`ip=$(getent ahostsv4 %s | awk 'NR == 1 {print $1}')
+test -n "$ip"
+sed -i "s/%s/$ip/g" %s
+`, tc.configReplacements[placeholder], placeholder, configPath)
+	}
+	return []string{"sh", "-c", script + "exec testrunner --spec /tmp/spec.json"}
+}
+
 // run executes the test across all [e2eVariants] in parallel. For each
 // variant it builds a terrarium container, mounts the testrunner binary
 // and spec, and runs the test. On failure it distinguishes between
@@ -950,15 +975,6 @@ func (tc *testCase) run(ctx context.Context) error {
 				return fmt.Errorf("%s/%s: %w", tc.name, variant, err)
 			}
 
-			// Resolve hostnames and substitute placeholders in the config.
-			for placeholder, hostname := range tc.configReplacements {
-				ctr = ctr.WithExec([]string{
-					"sh", "-c",
-					fmt.Sprintf(`ip=$(getent hosts %s | awk '{print $1}') && sed -i "s/%s/$ip/g" %s`,
-						hostname, placeholder, s.ConfigPath),
-				})
-			}
-
 			// Install packages if needed.
 			if len(tc.packages) > 0 {
 				ctr = ctr.WithExec([]string{"apt-get", "update", "-qq"})
@@ -975,7 +991,7 @@ func (tc *testCase) run(ctx context.Context) error {
 
 			// Run testrunner.
 			ctr = ctr.WithExec(
-				[]string{"testrunner", "--spec", "/tmp/spec.json"},
+				tc.command(s.ConfigPath),
 				core.ContainerWithExecOpts{InsecureRootCapabilities: true},
 			)
 
