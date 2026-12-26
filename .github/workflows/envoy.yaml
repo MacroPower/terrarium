@@ -217,7 +217,7 @@ jobs:
       # value "false", which is the only value that skips the provenance
       # step.
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.work
           cache: ${{ needs.changes.outputs.provenance == 'false' }}
