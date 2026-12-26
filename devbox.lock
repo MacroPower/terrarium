@@ -264,41 +264,41 @@
         }
       }
     },
-    "lefthook@2.2.4": {
-      "last_modified": "2026-12-08T14:15:20Z",
-      "resolved": "github:NixOS/nixpkgs/9215894a320ddc5c43b6bae70a5aee66b7fe061a#lefthook",
+    "lefthook@2.3.3": {
+      "last_modified": "2026-12-24T13:03:40Z",
+      "resolved": "github:NixOS/nixpkgs/c6886d43ba48ee635b6fdd0959ce725b4d72efd2#lefthook",
       "source": "devbox-search",
-      "version": "2.2.4",
+      "version": "2.3.3",
       "systems": {
         "aarch64-darwin": {
           "outputs": [
             {
               "name": "out",
-              "path": "/nix/store/skargx86zsy4kgi11ribiyyaxjyrx3x8-lefthook-2.2.4",
+              "path": "/nix/store/dly01g0mnq26g6cv9sxay4gfa7dhy864-lefthook-2.3.3",
               "default": true
             }
           ],
-          "store_path": "/nix/store/skargx86zsy4kgi11ribiyyaxjyrx3x8-lefthook-2.2.4"
+          "store_path": "/nix/store/dly01g0mnq26g6cv9sxay4gfa7dhy864-lefthook-2.3.3"
         },
         "aarch64-linux": {
           "outputs": [
             {
               "name": "out",
-              "path": "/nix/store/zkfsnzbjkdckwz3d7flbwb55sf68s13p-lefthook-2.2.4",
+              "path": "/nix/store/klkwpnjk59fqngkbjzvflic4yfrskcpb-lefthook-2.3.3",
               "default": true
             }
           ],
-          "store_path": "/nix/store/zkfsnzbjkdckwz3d7flbwb55sf68s13p-lefthook-2.2.4"
+          "store_path": "/nix/store/klkwpnjk59fqngkbjzvflic4yfrskcpb-lefthook-2.3.3"
         },
         "x86_64-linux": {
           "outputs": [
             {
               "name": "out",
-              "path": "/nix/store/yqlh0riwm5s3047qzqx23xq4v62j6vzd-lefthook-2.2.4",
+              "path": "/nix/store/y4zhs9i39qf6y8x2giy2kqj7m4q9h89k-lefthook-2.3.3",
               "default": true
             }
           ],
-          "store_path": "/nix/store/yqlh0riwm5s3047qzqx23xq4v62j6vzd-lefthook-2.2.4"
+          "store_path": "/nix/store/y4zhs9i39qf6y8x2giy2kqj7m4q9h89k-lefthook-2.3.3"
         }
       }
     },
