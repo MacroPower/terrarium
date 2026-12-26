@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "files": {
+    "ci.gen.go": "81dbaba459576c78c63893c686137ef1ffe66f22e1acd30025dc0cd7d7d854d9",
+    "dagger.gen.go": "defc67601018f69deca9aa264c042541a39601a4bfa12a89f91d7608b52280a5"
+  }
+}

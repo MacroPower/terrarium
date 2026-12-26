@@ -11,21 +11,39 @@ It is designed to closely align with CiliumNetworkPolicy semantics.
 ## Build & Test Commands
 
 ```bash
-task format    # Format and tidy code, run generators, update the Lima vendorHash and the go.sum of the Dagger modules
-task lint      # golangci-lint, go mod tidy check, Lima vendorHash check, Dagger module go.sum check, cross-build of the root module, prettier
+task format    # Format and tidy code, run generators, update the Lima vendorHash
+task lint      # golangci-lint, go mod tidy check, Lima vendorHash check, cross-build of the root module, prettier
 task test      # Run all tests (unit + integration)
 task check     # Local gate: lint + test (tools on the devbox PATH, no Dagger)
-task check:all # Everything CI runs (adds security + GitHub config + releaser, via Dagger)
+task check:all # Everything CI runs (adds security + GitHub config + releaser + generated bindings, via Dagger)
 ```
 
 Devbox provides all required tools on PATH automatically.
 
 CI runs these same tasks inside the devbox environment via the `ci` Dagger
-toolchain (`dagger call ci <task>`), so local and CI execute identical commands.
+module (`dagger check dag://ci/<task>`), so local and CI execute identical
+commands. Use the devbox tools directly for local work. Only the checks whose
+tools are not on the devbox PATH call Dagger locally. The commit-msg hook runs
+`commitlint` from devbox.
+
 The `ci` module composes the shared toolchains from github.com/MacroPower/x
-(devbox, goreleaser, security, zizmor), pinned in `ci/dagger.json` and the root
-`dagger.json`; the `dagger` CLI must be on PATH and match the pinned
-`engineVersion`.
+(devbox, goreleaser, image, security, zizmor). The root `dagger.toml` lists
+them, and `dagger.lock` pins their commits. The `ci/tests` module holds the
+integration tests of `ci`.
+
+```bash
+task dagger:generate:check           # Fail when the committed Dagger bindings are stale
+task dagger:test                     # Run the integration tests of the ci module
+task dagger:update VERSION=<tag>     # Bump every Dagger version pin, and move the toolchains to main
+```
+
+Dagger loads both modules from their committed generated code. That code holds
+the signature and the doc comment of each exported function. After you change one
+of them, or a `go.mod`, in `ci` or `ci/tests`, run `dagger generate -y` and
+commit the result. The command also tidies `go.mod` and
+`go.sum` of both modules, which are outside the workspace of `go.work`. Renovate
+does not run the command, so run it on the branch of a Renovate pull request
+that fails the `generated` job.
 
 The `validate` workflow also runs the tests of `cmd/terrarium` on a macOS
 runner, without Dagger or devbox. On macOS, `terrarium proxy` starts a guard
@@ -173,25 +191,6 @@ the root module imports. Run `task format` after each of these changes, so that
 the change and the hash land in one commit. Renovate runs `update` when it
 changes a dependency in the root `go.mod`.
 
-The `cmd/modsum` tool maintains `go.sum` in the Dagger modules in `ci` and
-`ci/tests`. Those modules are outside the workspace of `go.work`, so `task lint`
-does not run `go mod tidy -diff` there. Do not run `go mod tidy` in them. Dagger
-generates part of their packages, git ignores the generated files, and `go mod
-tidy` removes the requirements of the packages that it cannot find. Run the
-commands of the tool from the root of the repository.
-
-```bash
-go run ./cmd/modsum check  # Fail when go.sum in ci or ci/tests does not match the requirements of go.mod
-go run ./cmd/modsum update # Write the hashes that go.mod requires into go.sum in ci and ci/tests
-```
-
-`task lint` runs `check`, and `task format` runs `update`. Run `task format`
-after each change to a requirement in `ci/go.mod` or `ci/tests/go.mod`, so that
-the requirement and its hashes land in one commit. `update` runs `go mod
-download`, so it needs each dependency of the two modules in the module cache,
-or internet access to download it. Renovate runs `update` when it changes a
-dependency in one of the two `go.mod` files.
-
 The `go:cross-build` task builds every package of the root module for each
 system of `CROSS_GOOS` in `.taskfiles/go/Taskfile.yaml`. `task lint` runs it,
 because golangci-lint and the tests compile only the files of the host system.
@@ -267,7 +266,6 @@ The data flow is: YAML config -> `config` (parse, validate, normalize, resolve) 
 - **cmd/terrarium**: CLI with `generate` (config + certs + Envoy bootstrap), `init` (firewall + DNS proxy + Envoy + privilege drop + exec), and `mcp` (MCP server for the stats event store) commands. Uses cobra + charmbracelet/fang for arg parsing.
 - **cmd/envoymanifest**: Maintains the Envoy pin of `envoybin`, which is `Version` and the SHA-256 hashes in `envoybin/manifest.go`. `update` downloads every build of the pinned version and replaces the hashes in that file. `verify` checks the hashes, the publisher's signature or build attestation, and the version commit of the build for the host platform. With a directory argument, it moves the checked build to the path at which an `envoybin` installer for that directory keeps the build. It is a separate module in `go.work`, so its OpenPGP dependency (`github.com/ProtonMail/go-crypto`) stays out of the root `go.mod`.
 - **cmd/vendorhash**: Maintains the `vendorHash` of the Lima flake in `lima/flake.nix`. `check` creates the vendor tree of the root module with `go mod vendor` and computes the hash that Nix computes for the tree. It fails when the flake holds another hash. `update` writes that hash into the flake. The tool computes the hash in Go, so it does not need Nix.
-- **cmd/modsum**: Maintains `go.sum` in the Dagger modules in `ci` and `ci/tests`, where `go mod tidy` cannot run. `check` reads `go.mod` and `go.sum` and fails when `go.sum` does not hold the two hashes of a required module version, or holds the hash of another version of a required module. `update` removes the hashes of those other versions and adds the missing hashes with `go mod download`.
 - **config**: Policy engine. Parses Cilium-compatible YAML, validates, normalizes (lowercase FQDNs, uppercase protocols), and resolves into firewall/envoy-ready structures. Extensive typed errors with per-rule context.
 - **internal/re2**: Ports the parser, the simplifier, the compiler, and the flattening of the RE2 release that `re2.Release` names, which the pinned Envoy uses, for the Latin-1 mode of Envoy. `config` uses it to reject each pattern of an HTTP rule that RE2 does not parse or does not compile within its memory budget. That budget counts the no-op instructions that RE2 removes before it reports the size. `config` also rejects each pattern whose program holds more instructions than `config.MaxRegexProgramSize`, the limit that the bootstrap sets in Envoy. `re2.NewAutomaton` builds an automaton that reads the bytes of a text as RE2 does, and `config` compares two automatons to prove that no request matches two HTTP rules with a mismatch action. The `envoy` workflow runs `TestProgramSizeMatchesEnvoy`, which compares the sizes and the syntax errors of fixed and random patterns with the pinned build. It also runs `TestEnvoyPinsUseRE2Release`, which fails when the Envoy version of a pin builds with another RE2 release than `re2.Release`.
 - **firewall**: nftables rule generation via google/nftables netlink backend. Per-rule chain isolation for OR semantics across egress rules. FQDN IP sets with TTLs.

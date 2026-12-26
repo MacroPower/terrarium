@@ -1,6 +1,9 @@
-// Integration tests for the [Ci] module. Individual tests are annotated
-// with +check so `dagger check -m ci/tests` runs them all concurrently.
-package main
+// Package tests holds the integration tests of the ci module. The tests do not
+// have the +check annotation, because `dagger check -m ci/tests` also runs the
+// checks of every module that dagger.toml installs. Run [Tests.All] instead:
+//
+//	dagger api call -m ci/tests all
+package tests
 
 import (
 	"context"
@@ -8,13 +11,12 @@ import (
 	"strings"
 	"time"
 
-	"dagger/tests/internal/dagger"
-
 	"golang.org/x/sync/errgroup"
+
+	"dagger/tests/internal/dagger/clients/ci"
 )
 
-// Tests provides integration tests for the [Ci] module. Create instances
-// with [New].
+// Tests provides integration tests for the ci module.
 type Tests struct{}
 
 // All runs all tests in parallel.
@@ -24,7 +26,6 @@ func (m *Tests) All(ctx context.Context) error {
 	g.Go(func() error { return m.TestBuildDist(ctx) })
 	g.Go(func() error { return m.TestBuildImageMetadata(ctx) })
 	g.Go(func() error { return m.TestBuildVariantContents(ctx) })
-	g.Go(func() error { return m.TestLintReleaserClean(ctx) })
 	g.Go(func() error { return m.TestBinary(ctx) })
 
 	return g.Wait()
@@ -32,10 +33,8 @@ func (m *Tests) All(ctx context.Context) error {
 
 // TestBuildDist verifies that [Ci.Build] returns a dist directory containing
 // expected entries (checksums and at least one platform archive).
-//
-// +check
 func (m *Tests) TestBuildDist(ctx context.Context) error {
-	entries, err := dag.Ci().Build().Entries(ctx)
+	entries, err := ci.New().Build().Entries(ctx)
 	if err != nil {
 		return fmt.Errorf("list dist entries: %w", err)
 	}
@@ -62,13 +61,11 @@ func (m *Tests) TestBuildDist(ctx context.Context) error {
 
 // TestBuildImageMetadata verifies that [Ci.BuildImages] produces
 // containers with expected OCI labels and entrypoint for each variant.
-//
-// +check
 func (m *Tests) TestBuildImageMetadata(ctx context.Context) error {
-	dist := dag.Ci().Build()
+	dist := ci.New().Build()
 
 	for _, variant := range []string{"scratch", "debian"} {
-		containers, err := dag.Ci().BuildImages(ctx, dagger.CiBuildImagesOpts{
+		containers, err := ci.New().BuildImages(ctx, ci.CiBuildImagesOpts{
 			Version: "v0.0.0-test",
 			Dist:    dist,
 			Variant: variant,
@@ -121,14 +118,12 @@ func (m *Tests) TestBuildImageMetadata(ctx context.Context) error {
 // TestBuildVariantContents verifies that the debian image contains envoy,
 // while scratch does not. Only tests the first platform container
 // (linux/amd64) since dependency installation is platform-independent.
-//
-// +check
 func (m *Tests) TestBuildVariantContents(ctx context.Context) error {
-	dist := dag.Ci().Build()
+	dist := ci.New().Build()
 
 	// Verify debian has envoy.
 	for _, variant := range []string{"debian"} {
-		containers, err := dag.Ci().BuildImages(ctx, dagger.CiBuildImagesOpts{
+		containers, err := ci.New().BuildImages(ctx, ci.CiBuildImagesOpts{
 			Version: "v0.0.0-test",
 			Dist:    dist,
 			Variant: variant,
@@ -154,19 +149,19 @@ func (m *Tests) TestBuildVariantContents(ctx context.Context) error {
 // Signing is not tested here because keyless cosign requires an OIDC identity
 // token (e.g. from GitHub Actions). Signing is exercised during real releases.
 //
-// Not annotated with +check because it depends on external network access
-// to ttl.sh and takes ~5 minutes. Run manually:
+// [Tests.All] leaves the test out, because it depends on external network
+// access to ttl.sh and takes ~5 minutes. Run manually:
 //
-//	dagger call -m ci/tests test-publish-images
+//	dagger api call -m ci/tests test-publish-images
 func (m *Tests) TestPublishImages(ctx context.Context) error {
 	// Use a unique registry path on ttl.sh to avoid collisions between runs.
 	registry := fmt.Sprintf("ttl.sh/terrarium-ci-%d", time.Now().UnixNano())
-	ci := dag.Ci(dagger.CiOpts{Registry: registry})
+	module := ci.New(ci.CiOpts{Registry: registry})
 
 	// Publish 2 tags to exercise deduplication (both tags share one manifest
 	// digest) and concurrent variant publishing.
-	dist := ci.Build()
-	result, err := ci.PublishImages(ctx, []string{"1h", "2h"}, dagger.CiPublishImagesOpts{
+	dist := module.Build()
+	result, err := module.PublishImages(ctx, []string{"1h", "2h"}, ci.CiPublishImagesOpts{
 		Dist: dist,
 	})
 	if err != nil {
@@ -228,20 +223,9 @@ func (m *Tests) TestPublishImages(ctx context.Context) error {
 	return nil
 }
 
-// TestLintReleaserClean verifies that the GoReleaser configuration passes
-// validation. This exercises the [Ci.LintReleaser] check, which requires
-// the terrarium git remote for homebrew/nix repository resolution.
-//
-// +check
-func (m *Tests) TestLintReleaserClean(ctx context.Context) error {
-	return dag.Ci().LintReleaser(ctx)
-}
-
 // TestBinary verifies that [Ci.Binary] compiles the terrarium binary.
-//
-// +check
 func (m *Tests) TestBinary(ctx context.Context) error {
-	binary := dag.Ci().Binary(dagger.CiBinaryOpts{})
+	binary := ci.New().Binary(ci.CiBinaryOpts{})
 	size, err := binary.Size(ctx)
 	if err != nil {
 		return fmt.Errorf("binary: %w", err)

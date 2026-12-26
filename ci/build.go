@@ -1,11 +1,24 @@
-package main
+package ci
 
 import (
 	"context"
-	"fmt"
 	"time"
 
-	"dagger/ci/internal/dagger"
+	"dagger.io/dagger/core"
+
+	"dagger/ci/internal/dagger/clients/goreleaser"
+	"dagger/ci/internal/dagger/clients/image"
+)
+
+const (
+	// debianImage is the runtime base of [VariantDebian]. The containers
+	// repository mirrors it, because the upstream registries limit the pull
+	// rate.
+	debianImage = "ghcr.io/macropower/mirror/debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979" // renovate: datasource=docker depName=ghcr.io/macropower/mirror/debian
+
+	// projectURL is the project URL stamped into the OCI metadata of the
+	// images.
+	projectURL = "https://github.com/macropower/terrarium"
 )
 
 // Variant identifies a container image variant. Each variant uses a different
@@ -31,13 +44,13 @@ var allVariants = []Variant{VariantScratch, VariantDebian}
 // associated with its containers through the publish pipeline.
 type variantSet struct {
 	variant    Variant
-	containers []*dagger.Container
+	containers []*core.Container
 }
 
 // Build runs GoReleaser in snapshot mode, producing binaries for all
 // platforms. Returns the dist/ directory. Source archives are skipped in
 // snapshot mode since they are only needed for releases.
-func (m *Ci) Build(ctx context.Context) (*dagger.Directory, error) {
+func (m *Ci) Build(ctx context.Context) (*core.Directory, error) {
 	ctr, err := m.releaserBase(ctx)
 	if err != nil {
 		return nil, err
@@ -61,12 +74,12 @@ func (m *Ci) BuildImages(
 	version string,
 	// Pre-built GoReleaser dist directory. If not provided, runs a snapshot build.
 	// +optional
-	dist *dagger.Directory,
+	dist *core.Directory,
 	// Image variant to build. One of "scratch", "debian".
 	// When empty, all variants are built.
 	// +optional
 	variant string,
-) ([]*dagger.Container, error) {
+) ([]*core.Container, error) {
 	if dist == nil {
 		var err error
 		dist, err = m.Build(ctx)
@@ -76,50 +89,41 @@ func (m *Ci) BuildImages(
 	}
 
 	if variant != "" {
-		return runtimeImages(ctx, dist, version, Variant(variant))
+		return m.runtimeImages(dist, version, Variant(variant)), nil
 	}
 
-	sets, err := buildAllImages(ctx, dist, version)
-	if err != nil {
-		return nil, err
-	}
-
-	var all []*dagger.Container
-	for _, s := range sets {
+	var all []*core.Container
+	for _, s := range m.buildAllImages(dist, version) {
 		all = append(all, s.containers...)
 	}
 	return all, nil
 }
 
 // buildAllImages builds multi-arch containers for every supported variant,
-// returning them grouped so callers can apply variant-specific tags.
-func buildAllImages(_ context.Context, dist *dagger.Directory, version string) ([]variantSet, error) {
+// returning them grouped so callers can apply variant-specific tags. The
+// variants share one created timestamp.
+func (m *Ci) buildAllImages(dist *core.Directory, version string) []variantSet {
 	sets := make([]variantSet, len(allVariants))
 	created := time.Now().UTC().Format(time.RFC3339)
 
 	for i, v := range allVariants {
-		ctrs, err := buildVariantImages(dist, version, v, created)
-		if err != nil {
-			return nil, fmt.Errorf("building %s images: %w", v, err)
-		}
-		sets[i] = variantSet{variant: v, containers: ctrs}
+		sets[i] = variantSet{variant: v, containers: m.buildVariantImages(dist, version, v, created)}
 	}
 
-	return sets, nil
+	return sets
 }
 
 // runtimeImages builds a multi-arch set of runtime container images for a
 // single variant from a pre-built GoReleaser dist/ directory.
-func runtimeImages(_ context.Context, dist *dagger.Directory, version string, variant Variant) ([]*dagger.Container, error) {
-	created := time.Now().UTC().Format(time.RFC3339)
-	return buildVariantImages(dist, version, variant, created)
+func (m *Ci) runtimeImages(dist *core.Directory, version string, variant Variant) []*core.Container {
+	return m.buildVariantImages(dist, version, variant, time.Now().UTC().Format(time.RFC3339))
 }
 
 // buildVariantImages constructs multi-arch containers for a single variant,
 // sharing the created timestamp across all platforms for consistency.
-func buildVariantImages(dist *dagger.Directory, version string, variant Variant, created string) ([]*dagger.Container, error) {
-	platforms := []dagger.Platform{"linux/amd64", "linux/arm64"}
-	containers := make([]*dagger.Container, len(platforms))
+func (m *Ci) buildVariantImages(dist *core.Directory, version string, variant Variant, created string) []*core.Container {
+	platforms := []core.Platform{"linux/amd64", "linux/arm64"}
+	containers := make([]*core.Container, len(platforms))
 
 	for i, platform := range platforms {
 		// Map platform to GoReleaser dist binary path.
@@ -128,45 +132,46 @@ func buildVariantImages(dist *dagger.Directory, version string, variant Variant,
 			dir = "terrarium_linux_arm64_v8.0"
 		}
 
-		containers[i] = runtimeBase(platform, variant).
-			WithLabel("org.opencontainers.image.version", version).
-			WithLabel("org.opencontainers.image.created", created).
-			WithAnnotation("org.opencontainers.image.version", version).
-			WithAnnotation("org.opencontainers.image.created", created).
+		ctr := runtimeBase(platform, variant).
 			WithFile("/usr/local/bin/terrarium", dist.File(dir+"/terrarium")).
 			WithEntrypoint([]string{"terrarium"})
+		containers[i] = m.Image.WithMetadata(ctr, image.ImageWithMetadataOpts{
+			Title:       "terrarium",
+			Description: "Secure container environment with Envoy egress gateway",
+			Source:      projectURL,
+			URL:         projectURL,
+			Version:     version,
+			Created:     created,
+			Licenses:    "Apache-2.0",
+		})
 	}
 
-	return containers, nil
+	return containers
 }
 
-// runtimeBase returns a base container for the given platform and variant
-// with OCI labels pre-configured. Dispatches to variant-specific helpers
-// for base image and dependency installation.
-func runtimeBase(platform dagger.Platform, variant Variant) *dagger.Container {
-	var ctr *dagger.Container
-
+// runtimeBase returns a base container for the given platform and variant.
+// Dispatches to variant-specific helpers for base image and dependency
+// installation.
+func runtimeBase(platform core.Platform, variant Variant) *core.Container {
 	switch variant {
 	case VariantDebian:
-		ctr = runtimeBaseDebian(platform)
+		return runtimeBaseDebian(platform)
 	default:
-		ctr = runtimeBaseScratch(platform)
+		return runtimeBaseScratch(platform)
 	}
-
-	return withOCILabels(ctr)
 }
 
 // runtimeBaseScratch returns an empty container for the given platform.
 // The resulting image contains only the terrarium binary added by the caller.
-func runtimeBaseScratch(platform dagger.Platform) *dagger.Container {
-	return dag.Container(dagger.ContainerOpts{Platform: platform})
+func runtimeBaseScratch(platform core.Platform) *core.Container {
+	return core.NewContainer(core.ContainerOpts{Platform: platform})
 }
 
 // runtimeBaseDebian returns a debian:13-slim container with ca-certificates
 // and the Envoy proxy binary pre-installed.
-func runtimeBaseDebian(platform dagger.Platform) *dagger.Container {
-	return dag.Container(dagger.ContainerOpts{Platform: platform}).
-		From("debian:13-slim").
+func runtimeBaseDebian(platform core.Platform) *core.Container {
+	return core.NewContainer(core.ContainerOpts{Platform: platform}).
+		From(debianImage).
 		WithExec([]string{"sh", "-c",
 			"apt-get update && apt-get install -y ca-certificates curl && rm -rf /var/lib/apt/lists/*"}).
 		WithExec([]string{"sh", "-c",
@@ -177,23 +182,10 @@ func runtimeBaseDebian(platform dagger.Platform) *dagger.Container {
 
 // envoyBinary extracts the Envoy proxy binary from the official multi-arch
 // container image for the given platform.
-func envoyBinary(platform dagger.Platform) *dagger.File {
-	return dag.Container(dagger.ContainerOpts{Platform: platform}).
+func envoyBinary(platform core.Platform) *core.File {
+	return core.NewContainer(core.ContainerOpts{Platform: platform}).
 		From("envoyproxy/envoy:" + envoyVersion).
 		File("/usr/local/bin/envoy")
-}
-
-// withOCILabels applies the static OCI labels and annotations shared by all
-// image variants.
-func withOCILabels(ctr *dagger.Container) *dagger.Container {
-	return ctr.
-		WithLabel("org.opencontainers.image.title", "terrarium").
-		WithLabel("org.opencontainers.image.description", "Secure container environment with Envoy egress gateway").
-		WithLabel("org.opencontainers.image.source", "https://github.com/macropower/terrarium").
-		WithLabel("org.opencontainers.image.url", "https://github.com/macropower/terrarium").
-		WithLabel("org.opencontainers.image.licenses", "Apache-2.0").
-		WithAnnotation("org.opencontainers.image.title", "terrarium").
-		WithAnnotation("org.opencontainers.image.source", "https://github.com/macropower/terrarium")
 }
 
 // releaserBase builds the full release toolset: the shared GoReleaser base
@@ -202,7 +194,7 @@ func withOCILabels(ctr *dagger.Container) *dagger.Container {
 // a bootstrapped git repo -- everything goreleaser release needs for signing
 // and SBOMs. Config-only validation goes through the [Goreleaser] toolchain
 // directly -- see [Ci.LintReleaser].
-func (m *Ci) releaserBase(_ context.Context) (*dagger.Container, error) {
+func (m *Ci) releaserBase(_ context.Context) (*core.Container, error) {
 	// WithCosign/WithSyft take and return a container, so they are applied as
 	// statements rather than chained.
 	ctr := m.Goreleaser.GoreleaserBase()
@@ -217,12 +209,12 @@ for arg in "$@"; do
 done
 printf 'sha256-%s\n' "$(openssl dgst -sha256 -binary "$file" | base64 -w0)"
 `,
-			dagger.ContainerWithNewFileOpts{Permissions: 0o755}).
+			core.ContainerWithNewFileOpts{Permissions: 0o755}).
 		// Env vars used by GoReleaser ldflags and templates.
 		WithEnvVariable("HOSTNAME", "dagger").
 		WithEnvVariable("USER", "dagger").
 		// Mount source after all tools so that source changes only invalidate
 		// layers from here onward, preserving the tool installation layers above.
 		WithMountedDirectory("/src", m.Source)
-	return m.Goreleaser.EnsureGitRepo(ctr, dagger.GoreleaserEnsureGitRepoOpts{RemoteURL: terrariumCloneURL}), nil
+	return m.Goreleaser.EnsureGitRepo(ctr, goreleaser.GoreleaserEnsureGitRepoOpts{RemoteURL: terrariumCloneURL}), nil
 }

@@ -91,64 +91,30 @@
       matchPackageNames: ["modernc.org/libc"],
       enabled: false,
     },
-    // The Dagger modules in `ci` and `ci/tests` are outside the workspace of
-    // go.work, and Dagger generates part of their packages. Renovate changes
-    // a requirement in their go.mod and leaves go.sum with the hashes of the
-    // previous version. The lint task fails when go.sum is stale. The
-    // post-upgrade command runs `go mod download` in both modules and writes
-    // the hashes of the new version into go.sum, so the requirement and the
-    // hashes land in one commit. The go command raises another requirement
-    // in go.mod when the new version needs a later version of it, so the
-    // commit takes go.mod too. RENOVATE_ALLOWED_COMMANDS in
-    // .github/workflows/renovate.yaml permits the command.
+    // `task dagger:update` bumps the Dagger CLI version that the workflows
+    // pass to dagger-for-github in lockstep with the flake pin in devbox.json,
+    // so Renovate must not move that version on its own.
     {
-      matchManagers: ["gomod"],
-      matchFileNames: ["ci/go.mod", "ci/tests/go.mod"],
-      postUpgradeTasks: {
-        commands: ["go run ./cmd/modsum update"],
-        fileFilters: ["ci/go.mod", "ci/go.sum", "ci/tests/go.mod", "ci/tests/go.sum"],
-        installTools: {
-          golang: {},
-        },
-      },
-    },
-    // The go.mod of the Dagger Go SDK replaces the OpenTelemetry log modules
-    // with v0.16.0. The Dagger code generator writes those replace directives
-    // into the go.mod of a Dagger module each time it generates the code of
-    // the module, and the engine generates the code before it builds the
-    // module. A version that Renovate writes into one of the directives has
-    // no effect on the build, and the next `dagger develop` reverts it. This
-    // rule stops Renovate from proposing a version for those modules. Remove
-    // a module from the rule when the code generator stops writing its
-    // replace directive.
-    {
-      matchManagers: ["gomod"],
-      matchFileNames: ["ci/go.mod", "ci/tests/go.mod"],
-      matchPackageNames: [
-        "go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc",
-        "go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp",
-        "go.opentelemetry.io/otel/log",
-        "go.opentelemetry.io/otel/sdk/log",
-      ],
+      matchManagers: ["github-actions"],
+      matchDepNames: ["dagger"],
       enabled: false,
     },
-    // A Dagger module does not compile when it selects v1.47.0 or later of a
-    // go.opentelemetry.io/otel module and v0.16.0 of otel/log.
-    // otel/internal/global v1.47.0 imports otel/log, and otel/log v0.16.0
-    // imports otel/internal/global. Each go.opentelemetry.io/otel module
-    // requires the otel module of its own release, so an update of one of
-    // them selects otel v1.47.0. This rule holds the modules at the versions
-    // before v1.47.0. Remove the rule when the code generator replaces
-    // otel/log with v1.47.0 or later, or stops replacing it.
-    //
-    // A glob matches a slash only with a path segment of two asterisks, so
-    // the first pattern matches the otel module and the second pattern
-    // matches the modules in its subdirectories.
+    // The Dagger Go SDK pins dagger.io/dagger to the API version that it
+    // targets, and that library builds only against the OpenTelemetry versions
+    // it pins. `task dagger:update` moves these packages with the SDK.
     {
       matchManagers: ["gomod"],
-      matchFileNames: ["ci/go.mod", "ci/tests/go.mod"],
-      matchPackageNames: ["go.opentelemetry.io/otel", "go.opentelemetry.io/otel/**"],
-      allowedVersions: "<1.47.0",
+      matchFileNames: ["ci/**"],
+      matchPackageNames: ["dagger.io/dagger", "go.opentelemetry.io/otel", "go.opentelemetry.io/otel/**"],
+      enabled: false,
+    },
+    // Renovate compares Node.js images by full versions, and the mirror holds
+    // only tags such as 26-slim. The digests automerge when the checks pass,
+    // because upstream images change them often.
+    {
+      matchPackageNames: ["ghcr.io/macropower/mirror/**"],
+      versioning: "docker",
+      digest: { automerge: true },
     },
   ],
   customManagers: [
@@ -156,14 +122,14 @@
     // annotated with `// renovate:` comments, e.g.:
     //   goreleaserVersion = "v2.13.3" // renovate: datasource=github-releases depName=goreleaser/goreleaser
     //   envoyVersion = "v1.37.1" // renovate: datasource=github-releases depName=envoyproxy/envoy
-    // For image references, the version is the tag after the last colon.
+    // For image references, the version is the tag, and a digest can follow it.
     // The Envoy pin in envoybin/manifest.go carries the same annotation:
     //   const Version = "v1.40.2" // renovate: datasource=github-releases depName=envoyproxy/envoy
     {
       customType: "regex",
       managerFilePatterns: ["/^ci/.+\\.go$/", "/^envoybin/manifest\\.go$/"],
       matchStrings: [
-        '"(?:[^"]*:)?(?<currentValue>[^":]+)"\\s*// renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)',
+        '"(?:[^"@]*:)?(?<currentValue>[^":@]+)(?:@(?<currentDigest>sha256:[a-f0-9]+))?"\\s*// renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)',
       ],
       versioningTemplate: "{{#if (equals datasource 'docker')}}docker{{else}}semver-coerced{{/if}}",
     },

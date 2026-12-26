@@ -1,4 +1,4 @@
-package main
+package tests
 
 import (
 	"context"
@@ -9,13 +9,18 @@ import (
 	"sort"
 	"strings"
 
-	"dagger/tests/internal/dagger"
-
+	"dagger.io/dagger/core"
 	"golang.org/x/sync/errgroup"
+
+	"dagger/tests/internal/dagger/clients/ci"
 )
 
 const (
 	nginxImage = "nginx:1-alpine"
+
+	// debianImage is the base of the echo services. The containers repository
+	// mirrors it, because the upstream registries limit the pull rate.
+	debianImage = "ghcr.io/macropower/mirror/debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979" // renovate: datasource=docker depName=ghcr.io/macropower/mirror/debian
 
 	// testCAPath is where the test CA cert is mounted in the terrarium
 	// container. The testrunner appends it to the system CA bundle at
@@ -91,7 +96,7 @@ OhAlU0aSuY8qaUtgUd9wxQ==
 // container service binding.
 type serviceBinding struct {
 	alias   string
-	service *dagger.Service
+	service *core.Service
 }
 
 // targetService creates an nginx service container that serves static content
@@ -99,7 +104,7 @@ type serviceBinding struct {
 // hostname parameter sets the service's discoverable hostname for DNS
 // resolution within the Dagger network.
 func targetService(hostname, nginxConf string) serviceBinding {
-	svc := dag.Container().
+	svc := core.NewContainer().
 		From(nginxImage).
 		WithNewFile("/ca/ca.pem", testCACert).
 		WithNewFile("/ca/ca-key.pem", testCAKey).
@@ -112,7 +117,7 @@ func targetService(hostname, nginxConf string) serviceBinding {
 				"openssl x509 -req -in /tmp/csr.pem -CA /ca/ca.pem -CAkey /ca/ca-key.pem "+
 				"-CAcreateserial -out /etc/nginx/cert.pem -days 1 "+
 				"-extfile /tmp/ext.cnf 2>/dev/null\n",
-			dagger.ContainerWithNewFileOpts{Permissions: 0o755},
+			core.ContainerWithNewFileOpts{Permissions: 0o755},
 		).
 		WithNewFile("/etc/nginx/conf.d/default.conf", nginxConf).
 		WithExposedPort(80).
@@ -137,7 +142,7 @@ func targetServiceOnPort(hostname string, port int) serviceBinding {
     }
 }`, port)
 
-	svc := dag.Container().
+	svc := core.NewContainer().
 		From(nginxImage).
 		WithNewFile("/ca/ca.pem", testCACert).
 		WithNewFile("/ca/ca-key.pem", testCAKey).
@@ -150,7 +155,7 @@ func targetServiceOnPort(hostname string, port int) serviceBinding {
 				"openssl x509 -req -in /tmp/csr.pem -CA /ca/ca.pem -CAkey /ca/ca-key.pem "+
 				"-CAcreateserial -out /etc/nginx/cert.pem -days 1 "+
 				"-extfile /tmp/ext.cnf 2>/dev/null\n",
-			dagger.ContainerWithNewFileOpts{Permissions: 0o755},
+			core.ContainerWithNewFileOpts{Permissions: 0o755},
 		).
 		WithNewFile("/etc/nginx/conf.d/default.conf", nginxConf).
 		WithExposedPort(port).
@@ -164,13 +169,13 @@ func targetServiceOnPort(hostname string, port int) serviceBinding {
 // "UDP_ECHO_OK" on the specified port. Used for testing UDP TPROXY forwarding
 // through Envoy.
 func udpEchoService(hostname string, port int) serviceBinding {
-	svc := dag.Container().
-		From("debian:13-slim").
+	svc := core.NewContainer().
+		From(debianImage).
 		WithExec([]string{"sh", "-c", "apt-get update && apt-get install -y socat && rm -rf /var/lib/apt/lists/*"}).
-		WithExposedPort(port, dagger.ContainerWithExposedPortOpts{
-			Protocol: dagger.NetworkProtocolUdp,
+		WithExposedPort(port, core.ContainerWithExposedPortOpts{
+			Protocol: core.NetworkProtocolUdp,
 		}).
-		AsService(dagger.ContainerAsServiceOpts{
+		AsService(core.ContainerAsServiceOpts{
 			Args: []string{
 				"socat",
 				fmt.Sprintf("UDP-RECVFROM:%d,fork,reuseaddr", port),
@@ -186,11 +191,11 @@ func udpEchoService(hostname string, port int) serviceBinding {
 // "TCP_FORWARD_OK" on the specified port. Used for testing tcpForwards
 // without HTTP/TLS.
 func tcpEchoService(hostname string, port int) serviceBinding {
-	svc := dag.Container().
-		From("debian:13-slim").
+	svc := core.NewContainer().
+		From(debianImage).
 		WithExec([]string{"sh", "-c", "apt-get update && apt-get install -y socat && rm -rf /var/lib/apt/lists/*"}).
 		WithExposedPort(port).
-		AsService(dagger.ContainerAsServiceOpts{
+		AsService(core.ContainerAsServiceOpts{
 			Args: []string{
 				"socat",
 				fmt.Sprintf("TCP-LISTEN:%d,fork,reuseaddr", port),
@@ -360,7 +365,7 @@ type testCase struct {
 	initCommand        string
 	loopbackPort       int
 	configReplacements map[string]string
-	postExec           func(ctx context.Context, variant string, ctr *dagger.Container) error
+	postExec           func(ctx context.Context, variant string, ctr *core.Container) error
 }
 
 // newTestCase creates a new [testCase] with Envoy validation enabled by
@@ -444,7 +449,7 @@ func withConfigReplacements(replacements map[string]string) testOption {
 // withPostExec returns a [testOption] that registers a callback invoked
 // after the testrunner completes successfully. The callback receives the
 // executed container for file and output inspection.
-func withPostExec(fn func(ctx context.Context, variant string, ctr *dagger.Container) error) testOption {
+func withPostExec(fn func(ctx context.Context, variant string, ctr *core.Container) error) testOption {
 	return funcOption(func(tc *testCase) {
 		tc.postExec = fn
 	})
@@ -457,9 +462,9 @@ func withPostExec(fn func(ctx context.Context, variant string, ctr *dagger.Conta
 // assertion. (dagger captures the returned error; arbitrary stderr
 // writes from this Go process are not surfaced in the call output.)
 func combinePostExec(
-	fns ...func(ctx context.Context, variant string, ctr *dagger.Container) error,
-) func(ctx context.Context, variant string, ctr *dagger.Container) error {
-	return func(ctx context.Context, variant string, ctr *dagger.Container) error {
+	fns ...func(ctx context.Context, variant string, ctr *core.Container) error,
+) func(ctx context.Context, variant string, ctr *core.Container) error {
+	return func(ctx context.Context, variant string, ctr *core.Container) error {
 		for _, fn := range fns {
 			err := fn(ctx, variant, ctr)
 			if err != nil {
@@ -476,7 +481,7 @@ func combinePostExec(
 // summary and full event list from the container's stats DB.
 // Used by [combinePostExec] to attach DB state to assertion
 // failure messages.
-func statsDebugDump(ctx context.Context, ctr *dagger.Container) string {
+func statsDebugDump(ctx context.Context, ctr *core.Container) string {
 	var b strings.Builder
 
 	if out, err := runTerrarium(ctx, ctr,
@@ -502,8 +507,8 @@ func statsDebugDump(ctx context.Context, ctr *dagger.Container) string {
 // the SQLite event store inside the container and checks the output
 // for the given substring. Replaces the file-tail-based access log
 // assertions used before the gRPC ALS event store landed.
-func statsListContains(substr, msg string) func(ctx context.Context, variant string, ctr *dagger.Container) error {
-	return func(ctx context.Context, _ string, ctr *dagger.Container) error {
+func statsListContains(substr, msg string) func(ctx context.Context, variant string, ctr *core.Container) error {
+	return func(ctx context.Context, _ string, ctr *core.Container) error {
 		out, err := runTerrarium(ctx, ctr,
 			"stats", "list",
 			"--db", statsDBPath,
@@ -526,7 +531,7 @@ func statsListContains(substr, msg string) func(ctx context.Context, variant str
 // container and returns the captured stdout. The error already
 // carries the invoked command for context, so callers should not
 // re-wrap it with the same information.
-func runTerrarium(ctx context.Context, ctr *dagger.Container, args ...string) (string, error) {
+func runTerrarium(ctx context.Context, ctr *core.Container, args ...string) (string, error) {
 	cmd := append([]string{"/usr/local/bin/terrarium"}, args...)
 
 	out, err := ctr.WithExec(cmd).Stdout(ctx)
@@ -544,8 +549,8 @@ func runTerrarium(ctx context.Context, ctr *dagger.Container, args ...string) (s
 // tags from listRow in cmd/terrarium/stats.go (e.g. "http_status",
 // "http_path", "domain"). The strictness statsListContains lacks
 // today.
-func statsListMatchesField(source string, want map[string]any, msg string) func(ctx context.Context, variant string, ctr *dagger.Container) error {
-	return func(ctx context.Context, _ string, ctr *dagger.Container) error {
+func statsListMatchesField(source string, want map[string]any, msg string) func(ctx context.Context, variant string, ctr *core.Container) error {
+	return func(ctx context.Context, _ string, ctr *core.Container) error {
 		args := []string{"stats", "list", "--db", statsDBPath, "--format", "json", "--limit", "200"}
 		if source != "" {
 			args = append(args, "--source", source)
@@ -649,8 +654,8 @@ func valueEquals(got, want any) bool {
 // `terrarium stats list --source firewall --format json` has a
 // non-empty `domain` field. Used to verify dnscache reverse
 // attribution populated the firewall row.
-func statsListNonEmptyDomain(source, msg string) func(ctx context.Context, variant string, ctr *dagger.Container) error {
-	return func(ctx context.Context, _ string, ctr *dagger.Container) error {
+func statsListNonEmptyDomain(source, msg string) func(ctx context.Context, variant string, ctr *core.Container) error {
+	return func(ctx context.Context, _ string, ctr *core.Container) error {
 		args := []string{"stats", "list", "--db", statsDBPath, "--format", "json", "--limit", "200"}
 		if source != "" {
 			args = append(args, "--source", source)
@@ -683,8 +688,8 @@ func statsListNonEmptyDomain(source, msg string) func(ctx context.Context, varia
 // JSON output is a non-empty array. When bucket is non-empty, also
 // asserts at least one row's "bucket" field equals it exactly. Pass
 // bucket="" to assert only that the result set is non-empty.
-func statsTopReturns(args []string, bucket, msg string) func(ctx context.Context, variant string, ctr *dagger.Container) error {
-	return func(ctx context.Context, _ string, ctr *dagger.Container) error {
+func statsTopReturns(args []string, bucket, msg string) func(ctx context.Context, variant string, ctr *core.Container) error {
+	return func(ctx context.Context, _ string, ctr *core.Container) error {
 		full := append([]string{"stats", "top", "--db", statsDBPath, "--format", "json"}, args...)
 
 		out, err := runTerrarium(ctx, ctr, full...)
@@ -730,8 +735,8 @@ type topJSONRow struct {
 // statsSummaryNonZero asserts that the no-subcommand `terrarium
 // stats --format json` summary returns at least one row with a
 // non-zero count. Exercises [runStatsSummary].
-func statsSummaryNonZero(msg string) func(ctx context.Context, variant string, ctr *dagger.Container) error {
-	return func(ctx context.Context, _ string, ctr *dagger.Container) error {
+func statsSummaryNonZero(msg string) func(ctx context.Context, variant string, ctr *core.Container) error {
+	return func(ctx context.Context, _ string, ctr *core.Container) error {
 		out, err := runTerrarium(ctx, ctr,
 			"stats", "--db", statsDBPath, "--format", "json",
 		)
@@ -763,10 +768,10 @@ func statsSummaryNonZero(msg string) func(ctx context.Context, variant string, c
 // statsListCSVHeader asserts that `terrarium stats list --format csv`
 // emits the canonical header row before any data rows. The header
 // must be the lowercase column names from [runStatsList].
-func statsListCSVHeader(msg string) func(ctx context.Context, variant string, ctr *dagger.Container) error {
+func statsListCSVHeader(msg string) func(ctx context.Context, variant string, ctr *core.Container) error {
 	want := "time,source,decision,domain,dst_ip,port,protocol,method,path,status,flags,reason,rule_index,instance"
 
-	return func(ctx context.Context, _ string, ctr *dagger.Container) error {
+	return func(ctx context.Context, _ string, ctr *core.Container) error {
 		out, err := runTerrarium(ctx, ctr,
 			"stats", "list", "--db", statsDBPath, "--format", "csv", "--limit", "5",
 		)
@@ -786,10 +791,10 @@ func statsListCSVHeader(msg string) func(ctx context.Context, variant string, ct
 // statsTopCSVHeader asserts that `terrarium stats top --format csv`
 // emits the `<groupBy>,count,instance` header. The CSV path is
 // separate from the JSON path in [runStatsTop]; this exercises it.
-func statsTopCSVHeader(msg string) func(ctx context.Context, variant string, ctr *dagger.Container) error {
+func statsTopCSVHeader(msg string) func(ctx context.Context, variant string, ctr *core.Container) error {
 	want := "domain,count,instance"
 
-	return func(ctx context.Context, _ string, ctr *dagger.Container) error {
+	return func(ctx context.Context, _ string, ctr *core.Container) error {
 		out, err := runTerrarium(ctx, ctr,
 			"stats", "top", "--db", statsDBPath, "--format", "csv", "--by", "domain",
 		)
@@ -809,8 +814,8 @@ func statsTopCSVHeader(msg string) func(ctx context.Context, variant string, ctr
 // statsListCursor exercises pagination: list with --limit 1, capture
 // next_cursor from the last row, then re-query with --cursor and
 // confirm the second page returns a different first row id.
-func statsListCursor(msg string) func(ctx context.Context, variant string, ctr *dagger.Container) error {
-	return func(ctx context.Context, _ string, ctr *dagger.Container) error {
+func statsListCursor(msg string) func(ctx context.Context, variant string, ctr *core.Container) error {
+	return func(ctx context.Context, _ string, ctr *core.Container) error {
 		out, err := runTerrarium(ctx, ctr,
 			"stats", "list", "--db", statsDBPath, "--format", "json", "--limit", "1",
 		)
@@ -892,14 +897,14 @@ func withoutKey(m map[string]any, key string) map[string]any {
 // envoyLogContains returns a [withPostExec] callback that reads the
 // Envoy process log file from the container and checks that it
 // contains the given substring.
-func envoyLogContains(substr, msg string) func(ctx context.Context, variant string, ctr *dagger.Container) error {
+func envoyLogContains(substr, msg string) func(ctx context.Context, variant string, ctr *core.Container) error {
 	return fileContains(envoyLogPath, substr, msg)
 }
 
 // fileContains returns a [withPostExec] callback that reads a file from
 // the container and checks that it contains the given substring.
-func fileContains(path, substr, msg string) func(ctx context.Context, variant string, ctr *dagger.Container) error {
-	return func(ctx context.Context, _ string, ctr *dagger.Container) error {
+func fileContains(path, substr, msg string) func(ctx context.Context, variant string, ctr *core.Container) error {
+	return func(ctx context.Context, _ string, ctr *core.Container) error {
 		contents, err := ctr.File(path).Contents(ctx)
 		if err != nil {
 			return fmt.Errorf("reading %s: %w", path, err)
@@ -963,7 +968,7 @@ func (tc *testCase) run(ctx context.Context) error {
 			}
 
 			// Mount testrunner binary and spec.
-			testrunnerBin := dag.Ci().TestRunner()
+			testrunnerBin := ci.New().TestRunner()
 			ctr = ctr.
 				WithFile("/usr/local/bin/testrunner", testrunnerBin).
 				WithNewFile("/tmp/spec.json", string(specJSON))
@@ -971,12 +976,12 @@ func (tc *testCase) run(ctx context.Context) error {
 			// Run testrunner.
 			ctr = ctr.WithExec(
 				[]string{"testrunner", "--spec", "/tmp/spec.json"},
-				dagger.ContainerWithExecOpts{InsecureRootCapabilities: true},
+				core.ContainerWithExecOpts{InsecureRootCapabilities: true},
 			)
 
 			_, err = ctr.Stdout(ctx)
 			if err != nil {
-				var execErr *dagger.ExecError
+				var execErr *core.ExecError
 				if errors.As(err, &execErr) {
 					if execErr.ExitCode == 2 {
 						return fmt.Errorf("%s/%s: infrastructure error\nstdout:\n%s\nstderr:\n%s",
@@ -1009,10 +1014,10 @@ func terrariumContainer(
 	variant string,
 	configContent string,
 	bindings []serviceBinding,
-) (*dagger.Container, error) {
-	dist := dag.Ci().Build()
+) (*core.Container, error) {
+	dist := ci.New().Build()
 
-	containers, err := dag.Ci().BuildImages(ctx, dagger.CiBuildImagesOpts{
+	containers, err := ci.New().BuildImages(ctx, ci.CiBuildImagesOpts{
 		Version: "v0.0.0-e2e",
 		Dist:    dist,
 		Variant: variant,
@@ -1026,12 +1031,12 @@ func terrariumContainer(
 	}
 
 	// Select the container matching the engine's native platform.
-	nativePlatform, err := dag.DefaultPlatform(ctx)
+	nativePlatform, err := core.DefaultPlatform(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("querying default platform: %w", err)
 	}
 
-	var ctr *dagger.Container
+	var ctr *core.Container
 	for i := range containers {
 		p, err := containers[i].Platform(ctx)
 		if err != nil {

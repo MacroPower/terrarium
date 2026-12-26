@@ -1,11 +1,10 @@
-package main
+package ci
 
 import (
 	"context"
 	"fmt"
 
-	"dagger/ci/internal/dagger"
-
+	"dagger.io/dagger/core"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -19,7 +18,7 @@ import (
 func (m *Ci) ReleaseDryRun(ctx context.Context) error {
 	// platformBinaries maps each target platform to its GoReleaser dist path.
 	type platformBinary struct {
-		platform dagger.Platform
+		platform core.Platform
 		distDir  string
 	}
 	targets := []platformBinary{

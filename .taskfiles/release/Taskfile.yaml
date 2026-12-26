@@ -15,11 +15,11 @@ tasks:
     # Dagger invocation when it does not change.
     sources:
       - .goreleaser.yaml
-    cmd: dagger call ci lint-releaser
+    cmd: dagger check dag://ci/lint-releaser
 
   # snapshot is not fingerprinted here: it cross-compiles all targets and runs
   # GoReleaser in snapshot mode, and Dagger's content-addressed cache already
   # rebuilds only when an input changes.
   snapshot:
     desc: Cross-compiles all targets without publishing (writes to ./dist)
-    cmd: dagger call ci build export --path={{.DIST}}
+    cmd: dagger api call ci build export --path={{.DIST}}

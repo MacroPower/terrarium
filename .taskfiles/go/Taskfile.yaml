@@ -40,7 +40,7 @@ vars:
   # task runs their tests. Add a module to the list when its tests read a
   # file outside its directory. The directory of the root module holds
   # every file of the repository, so the root module keeps the cache.
-  UNCACHED_TEST_MODULES: cmd/modsum cmd/vendorhash
+  UNCACHED_TEST_MODULES: cmd/vendorhash
   UNCACHED_TEST_PKGS:
     sh: |
       for m in {{.UNCACHED_TEST_MODULES}}; do printf './%s/... ' "$m"; done
@@ -165,6 +165,10 @@ tasks:
       would make and exits non-zero if any are needed, without modifying the
       files. Being read-only, it is safe to run alongside go:lint and go:test
       and needs no .git (the check runs inside the devbox container in CI).
+
+      The Dagger modules in `ci` and `ci/tests` are outside the workspace.
+      `dagger generate` tidies them, and `task dagger:generate:check` fails when
+      their go.mod or go.sum is stale.
     cmds:
       - for: { var: GO_MODULES }
         task: _tidy:check
@@ -197,40 +201,6 @@ tasks:
       .git. Run `task format` or `task go:vendor-hash` to write the hash.
     sources: *go-vendor-hash-sources
     cmd: go run ./cmd/vendorhash check
-
-  # mod-sum and mod-sum:check keep go.sum equal to the requirements of go.mod
-  # in the Dagger modules in `ci` and `ci/tests`. Those modules are outside
-  # the workspace of go.work, so tidy and tidy:check do not reach them. `go
-  # mod tidy` cannot run there, because Dagger generates part of their
-  # packages and git ignores the generated files. The two commands read
-  # go.mod and go.sum of each module and no other file of the module.
-  mod-sum:
-    desc: Writes the hashes that go.mod requires into go.sum in the Dagger modules
-    summary: |
-      Runs `go run ./cmd/modsum update`. The command runs `go mod download`
-      in `ci` and in `ci/tests`, so it needs each dependency of those
-      modules in the module cache, or internet access to download it. The
-      go command also raises a requirement in go.mod when another
-      requirement needs a later version.
-    sources: &go-mod-sum-sources
-      - cmd/modsum/*.go
-      - ci/go.mod
-      - ci/go.sum
-      - ci/tests/go.mod
-      - ci/tests/go.sum
-    cmd: go run ./cmd/modsum update
-
-  mod-sum:check:
-    desc: Verifies go.sum against go.mod in the Dagger modules
-    summary: |
-      Runs `go run ./cmd/modsum check`. The command exits non-zero when
-      go.sum in `ci` or in `ci/tests` does not hold the hashes of a module
-      version that go.mod requires, or holds the hash of another version of
-      a required module. It changes no file, and it downloads no dependency
-      of those modules. Run `task format` or `task go:mod-sum` to write the
-      hashes.
-    sources: *go-mod-sum-sources
-    cmd: go run ./cmd/modsum check
 
   # cross-build compiles the files of the root module that lint and test
   # leave out. golangci-lint and `go test` compile only the files of the
@@ -301,7 +271,7 @@ tasks:
       For a single package or extra flags, call go directly:
         go test -run TestName ./config/...
       Add -count=1 for a package of a module in UNCACHED_TEST_MODULES:
-        go test -count=1 ./cmd/modsum/...
+        go test -count=1 ./cmd/vendorhash/...
     cmds:
       - go test -timeout={{.TEST_TIMEOUT}} -skip {{.INTEGRATION_PATTERN}} -race {{.CACHED_TEST_PKGS}}
       - go test -count=1 -timeout={{.TEST_TIMEOUT}} -skip {{.INTEGRATION_PATTERN}} -race {{.UNCACHED_TEST_PKGS}}

@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Each entry is a function on the `ci` toolchain. lint, test, and
+        # Each entry is a check of the `ci` module. lint, test, and
         # test-integration run the matching Taskfile target inside the devbox
         # environment (dagger -> devbox -> task); the rest compose a toolchain
         # or Node container directly: security (Trivy via the security
@@ -45,8 +45,9 @@ jobs:
       - name: Run ci ${{ matrix.task }}
         uses: dagger/dagger-for-github@v8.4.1
         with:
-          version: "0.21.12"
-          call: ci ${{ matrix.task }}
+          version: "v1.0.0"
+          verb: check
+          args: dag://ci/${{ matrix.task }}
           cloud-token: ${{ secrets.DAGGER_CLOUD_TOKEN }}
           enable-github-summary: "true"
 
@@ -63,7 +64,7 @@ jobs:
         if: ${{ !cancelled() }}
         uses: dagger/dagger-for-github@v8.4.1
         with:
-          version: "0.21.12"
+          version: "v1.0.0"
           call: ci test-coverage --output=coverage.txt
           cloud-token: ${{ secrets.DAGGER_CLOUD_TOKEN }}
           enable-github-summary: "true"
@@ -73,6 +74,27 @@ jobs:
         uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
+
+  generated:
+    name: generated
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # Dagger loads each module from its committed bindings, so a module
+      # whose bindings are stale runs outdated code. Mirrors
+      # `task dagger:generate:check`.
+      - name: Check generated Dagger code
+        uses: dagger/dagger-for-github@v8.4.1
+        with:
+          version: "v1.0.0"
+          verb: check
+          args: WorkspaceSDK.generate.stale
+          cloud-token: ${{ secrets.DAGGER_CLOUD_TOKEN }}
+          enable-github-summary: "true"
 
   toolchains:
     name: toolchains
@@ -86,9 +108,10 @@ jobs:
       - name: Run ci integration tests
         uses: dagger/dagger-for-github@v8.4.1
         with:
-          version: "0.21.12"
-          verb: check
+          version: "v1.0.0"
+          verb: call
           module: ci/tests
+          args: all
           cloud-token: ${{ secrets.DAGGER_CLOUD_TOKEN }}
           enable-github-summary: "true"
 
@@ -96,7 +119,7 @@ jobs:
   # workflow runs on Linux, where the kernel kills Envoy when `terrarium proxy`
   # dies. On every other system, the proxy starts a guard process that kills
   # Envoy, and only this job runs the guard on the kernel of macOS. The
-  # functions of the `ci` toolchain run in Linux containers. This job
+  # functions of the `ci` module run in Linux containers. This job
   # therefore installs the Go version of go.work on the runner and runs the
   # tests there.
   #

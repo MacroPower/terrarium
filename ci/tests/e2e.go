@@ -1,4 +1,4 @@
-package main
+package tests
 
 import (
 	"context"
@@ -6,8 +6,7 @@ import (
 	"fmt"
 	"slices"
 
-	"dagger/tests/internal/dagger"
-
+	"dagger.io/dagger/core"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -131,11 +130,11 @@ var e2eTestFuncs = []struct {
 
 // TestEgressAll runs all egress E2E tests across all e2e variants.
 //
-// Not annotated with +check because E2E tests require InsecureRootCapabilities,
-// take significant time, and depend on external network conditions within the
-// Dagger engine. Run manually:
+// [Tests.All] leaves these tests out, because they require
+// InsecureRootCapabilities, take significant time, and depend on external
+// network conditions within the Dagger engine. Run manually:
 //
-//	dagger call -m ci/tests test-egress-all
+//	dagger api call -m ci/tests test-egress-all
 func (m *Tests) TestEgressAll(ctx context.Context) error {
 	g, ctx := errgroup.WithContext(ctx)
 	for _, t := range e2eTestFuncs {
@@ -148,7 +147,7 @@ func (m *Tests) TestEgressAll(ctx context.Context) error {
 // all outbound traffic from the terrarium user. The deny-all pattern has no
 // ports, so Envoy is not started; nftables rules alone enforce the lockdown.
 //
-//	dagger call -m ci/tests test-egress-deny-all
+//	dagger api call -m ci/tests test-egress-deny-all
 func (m *Tests) TestEgressDenyAll(ctx context.Context) error {
 	return newTestCase("deny-all", `egress:
   - {}
@@ -168,7 +167,7 @@ func (m *Tests) TestEgressDenyAll(ctx context.Context) error {
 // TestEgressFqdnExact verifies exact FQDN matching. Only the explicitly named
 // host on the specified ports should be reachable.
 //
-//	dagger call -m ci/tests test-egress-fqdn-exact
+//	dagger api call -m ci/tests test-egress-fqdn-exact
 func (m *Tests) TestEgressFqdnExact(ctx context.Context) error {
 	return newTestCase("fqdn-exact", `egress:
   - toFQDNs:
@@ -194,7 +193,7 @@ func (m *Tests) TestEgressFqdnExact(ctx context.Context) error {
 // TestEgressFqdnWildcard verifies wildcard FQDN matching. Single * matches
 // exactly one DNS label.
 //
-//	dagger call -m ci/tests test-egress-fqdn-wildcard
+//	dagger api call -m ci/tests test-egress-fqdn-wildcard
 func (m *Tests) TestEgressFqdnWildcard(ctx context.Context) error {
 	return newTestCase("fqdn-wildcard", `egress:
   - toFQDNs:
@@ -218,7 +217,7 @@ func (m *Tests) TestEgressFqdnWildcard(ctx context.Context) error {
 // DNS label. Multi-label subdomains (deep.sub.target-zone) must be rejected to
 // prevent policy bypass.
 //
-//	dagger call -m ci/tests test-egress-fqdn-wildcard-depth
+//	dagger api call -m ci/tests test-egress-fqdn-wildcard-depth
 func (m *Tests) TestEgressFqdnWildcardDepth(ctx context.Context) error {
 	return newTestCase("fqdn-wildcard-depth", `egress:
   - toFQDNs:
@@ -244,7 +243,7 @@ func (m *Tests) TestEgressFqdnWildcardDepth(ctx context.Context) error {
 // multi-label (two.one.target-zone) subdomains are allowed, so the test
 // covers the server name regex that Envoy matches for a "**" pattern.
 //
-//	dagger call -m ci/tests test-egress-fqdn-wildcard-multi-label
+//	dagger api call -m ci/tests test-egress-fqdn-wildcard-multi-label
 func (m *Tests) TestEgressFqdnWildcardMultiLabel(ctx context.Context) error {
 	return newTestCase("fqdn-wildcard-multi-label", `egress:
   - toFQDNs:
@@ -272,7 +271,7 @@ func (m *Tests) TestEgressFqdnWildcardMultiLabel(ctx context.Context) error {
 // filter, multi-label subdomains could bypass the wildcard restriction over
 // plain HTTP.
 //
-//	dagger call -m ci/tests test-egress-fqdn-wildcard-http-rbac
+//	dagger api call -m ci/tests test-egress-fqdn-wildcard-http-rbac
 func (m *Tests) TestEgressFqdnWildcardHttpRbac(ctx context.Context) error {
 	return newTestCase("fqdn-wildcard-http-rbac", `egress:
   - toFQDNs:
@@ -297,7 +296,7 @@ func (m *Tests) TestEgressFqdnWildcardHttpRbac(ctx context.Context) error {
 // while still enforcing port restrictions. HTTPS (port 443) to any service is
 // allowed, but HTTP (port 80) is denied because it is not in toPorts.
 //
-//	dagger call -m ci/tests test-egress-fqdn-bare-wildcard
+//	dagger api call -m ci/tests test-egress-fqdn-bare-wildcard
 func (m *Tests) TestEgressFqdnBareWildcard(ctx context.Context) error {
 	return newTestCase("fqdn-bare-wildcard", `egress:
   - toFQDNs:
@@ -321,7 +320,7 @@ func (m *Tests) TestEgressFqdnBareWildcard(ctx context.Context) error {
 // TestEgressFqdnPortRestrict verifies port-level restriction on an allowed
 // FQDN. The target is reachable on port 443 but not on port 80.
 //
-//	dagger call -m ci/tests test-egress-fqdn-port-restrict
+//	dagger api call -m ci/tests test-egress-fqdn-port-restrict
 func (m *Tests) TestEgressFqdnPortRestrict(ctx context.Context) error {
 	return newTestCase("fqdn-port-restrict", `egress:
   - toFQDNs:
@@ -346,7 +345,7 @@ func (m *Tests) TestEgressFqdnPortRestrict(ctx context.Context) error {
 // forwards it via original_dst. The DNS proxy does not resolve target-deny,
 // so each request to target-deny fails.
 //
-//	dagger call -m ci/tests test-egress-fqdn-no-ports
+//	dagger api call -m ci/tests test-egress-fqdn-no-ports
 func (m *Tests) TestEgressFqdnNoPorts(ctx context.Context) error {
 	return newTestCase("fqdn-no-ports", `egress:
   - toFQDNs:
@@ -374,7 +373,7 @@ func (m *Tests) TestEgressFqdnNoPorts(ctx context.Context) error {
 // applies the policy only to that UID. The ping assertions run as root, and
 // terrarium exec switches each ping to UID 1000.
 //
-//	dagger call -m ci/tests test-egress-fqdn-port-zero-tcp
+//	dagger api call -m ci/tests test-egress-fqdn-port-zero-tcp
 func (m *Tests) TestEgressFqdnPortZeroTcp(ctx context.Context) error {
 	return newTestCase("fqdn-port-zero-tcp", `egress:
   - toFQDNs:
@@ -417,7 +416,7 @@ func (m *Tests) TestEgressFqdnPortZeroTcp(ctx context.Context) error {
 // applies the policy only to that UID. The ping assertions run as root, and
 // terrarium exec switches each ping to UID 1000.
 //
-//	dagger call -m ci/tests test-egress-fqdn-server-names
+//	dagger api call -m ci/tests test-egress-fqdn-server-names
 func (m *Tests) TestEgressFqdnServerNames(ctx context.Context) error {
 	return newTestCase("fqdn-server-names", `egress:
   - toFQDNs:
@@ -449,7 +448,7 @@ func (m *Tests) TestEgressFqdnServerNames(ctx context.Context) error {
 // on port 80 (broad CIDR), but other ports should be blocked. CIDR TCP
 // traffic is routed through Envoy's CIDR catch-all listener (original_dst).
 //
-//	dagger call -m ci/tests test-egress-cidr-allow
+//	dagger api call -m ci/tests test-egress-cidr-allow
 func (m *Tests) TestEgressCidrAllow(ctx context.Context) error {
 	return newTestCase("cidr-allow", `egress:
   - toCIDR:
@@ -482,7 +481,7 @@ func (m *Tests) TestEgressCidrAllow(ctx context.Context) error {
 // applies the policy only to that UID. The ping assertions run as root, and
 // terrarium exec switches each ping to UID 1000.
 //
-//	dagger call -m ci/tests test-egress-cidr-port-zero-tcp
+//	dagger api call -m ci/tests test-egress-cidr-port-zero-tcp
 func (m *Tests) TestEgressCidrPortZeroTcp(ctx context.Context) error {
 	return newTestCase("cidr-port-zero-tcp", `egress:
   - toCIDR:
@@ -518,7 +517,7 @@ func (m *Tests) TestEgressCidrPortZeroTcp(ctx context.Context) error {
 // then checks the SQLite event store via `terrarium stats list` for
 // an envoy-source allow event on port 80.
 //
-//	dagger call -m ci/tests test-egress-cidr-logging
+//	dagger api call -m ci/tests test-egress-cidr-logging
 func (m *Tests) TestEgressCidrLogging(ctx context.Context) error {
 	return newTestCase("cidr-logging", `stats:
   enabled: true
@@ -549,7 +548,7 @@ egress:
 // terminates TLS, inspects the HTTP request, and only allows GET requests
 // to paths matching /allowed/.*.
 //
-//	dagger call -m ci/tests test-egress-l7-http-path
+//	dagger api call -m ci/tests test-egress-l7-http-path
 func (m *Tests) TestEgressL7HttpPath(ctx context.Context) error {
 	return newTestCase("l7-http-path", `egress:
   - toFQDNs:
@@ -576,7 +575,7 @@ func (m *Tests) TestEgressL7HttpPath(ctx context.Context) error {
 // TestEgressL7HttpMethod verifies method-only L7 restriction. GET and HEAD
 // are allowed; POST, PUT, DELETE are denied.
 //
-//	dagger call -m ci/tests test-egress-l7-http-method
+//	dagger api call -m ci/tests test-egress-l7-http-method
 func (m *Tests) TestEgressL7HttpMethod(ctx context.Context) error {
 	return newTestCase("l7-http-method", `egress:
   - toFQDNs:
@@ -605,7 +604,7 @@ func (m *Tests) TestEgressL7HttpMethod(ctx context.Context) error {
 // with the correct host are allowed; requests smuggled with a different Host
 // header value are denied with HTTP 403.
 //
-//	dagger call -m ci/tests test-egress-l7-http-host
+//	dagger api call -m ci/tests test-egress-l7-http-host
 func (m *Tests) TestEgressL7HttpHost(ctx context.Context) error {
 	return newTestCase("l7-http-host", `egress:
   - toFQDNs:
@@ -630,7 +629,7 @@ func (m *Tests) TestEgressL7HttpHost(ctx context.Context) error {
 // check for the presence of specific request headers. Requests that include the
 // required header are allowed; requests without it are denied with HTTP 403.
 //
-//	dagger call -m ci/tests test-egress-l7-http-header-presence
+//	dagger api call -m ci/tests test-egress-l7-http-header-presence
 func (m *Tests) TestEgressL7HttpHeaderPresence(ctx context.Context) error {
 	return newTestCase("l7-http-header-presence", `egress:
   - toFQDNs:
@@ -657,7 +656,7 @@ func (m *Tests) TestEgressL7HttpHeaderPresence(ctx context.Context) error {
 // allowed; requests with a wrong value or missing the header entirely are
 // denied with HTTP 403.
 //
-//	dagger call -m ci/tests test-egress-l7-http-header-value
+//	dagger api call -m ci/tests test-egress-l7-http-header-value
 func (m *Tests) TestEgressL7HttpHeaderValue(ctx context.Context) error {
 	return newTestCase("l7-http-header-value", `egress:
   - toFQDNs:
@@ -692,7 +691,7 @@ func (m *Tests) TestEgressL7HttpHeaderValue(ctx context.Context) error {
 // 80 against the plain HTTP listener and on port 443 against the MITM filter
 // chain.
 //
-//	dagger call -m ci/tests test-egress-l7-http-header-repeated
+//	dagger api call -m ci/tests test-egress-l7-http-header-repeated
 func (m *Tests) TestEgressL7HttpHeaderRepeated(ctx context.Context) error {
 	return newTestCase("l7-http-header-repeated", `egress:
   - toFQDNs:
@@ -769,7 +768,7 @@ func repeatedHeaderAssertions(base string) []assertion {
 // within a single HTTP rule. A rule with method, path, and host fields requires
 // all three to match; violating any single constraint results in HTTP 403.
 //
-//	dagger call -m ci/tests test-egress-l7-http-combined
+//	dagger api call -m ci/tests test-egress-l7-http-combined
 func (m *Tests) TestEgressL7HttpCombined(ctx context.Context) error {
 	return newTestCase("l7-http-combined", `egress:
   - toFQDNs:
@@ -799,7 +798,7 @@ func (m *Tests) TestEgressL7HttpCombined(ctx context.Context) error {
 // {POST, /write/.*} -- mean a request matching either rule is allowed.
 // Cross-combinations (GET /write, POST /read) must be denied with HTTP 403.
 //
-//	dagger call -m ci/tests test-egress-l7-http-or-semantics
+//	dagger api call -m ci/tests test-egress-l7-http-or-semantics
 func (m *Tests) TestEgressL7HttpOrSemantics(ctx context.Context) error {
 	return newTestCase("l7-http-or-semantics", `egress:
   - toFQDNs:
@@ -829,7 +828,7 @@ func (m *Tests) TestEgressL7HttpOrSemantics(ctx context.Context) error {
 // where Envoy inspects traffic via http_connection_manager without TLS
 // termination. This exercises the virtual host path without MITM.
 //
-//	dagger call -m ci/tests test-egress-l7-http-plain
+//	dagger api call -m ci/tests test-egress-l7-http-plain
 func (m *Tests) TestEgressL7HttpPlain(ctx context.Context) error {
 	return newTestCase("l7-http-plain", `egress:
   - toFQDNs:
@@ -859,7 +858,7 @@ func (m *Tests) TestEgressL7HttpPlain(ctx context.Context) error {
 // inspection. This exercises the nullification logic in config/resolve.go
 // (matchRuleForPort).
 //
-//	dagger call -m ci/tests test-egress-l7-l4-nullification
+//	dagger api call -m ci/tests test-egress-l7l4-nullification
 func (m *Tests) TestEgressL7L4Nullification(ctx context.Context) error {
 	return newTestCase("l7-l4-nullification", `egress:
   - toFQDNs:
@@ -888,7 +887,7 @@ func (m *Tests) TestEgressL7L4Nullification(ctx context.Context) error {
 // TestEgressMultipleRules verifies that multiple egress rules are OR'd.
 // Traffic matching any rule is allowed; traffic matching none is denied.
 //
-//	dagger call -m ci/tests test-egress-multiple-rules
+//	dagger api call -m ci/tests test-egress-multiple-rules
 func (m *Tests) TestEgressMultipleRules(ctx context.Context) error {
 	return newTestCase("multiple-rules", `egress:
   - toFQDNs:
@@ -926,7 +925,7 @@ func (m *Tests) TestEgressMultipleRules(ctx context.Context) error {
 // that DNS does not resolve. A request whose path holds an escaped slash
 // reaches the server, and an HTTP proxy that normalizes paths redirects it.
 //
-//	dagger call -m ci/tests test-egress-unrestricted
+//	dagger api call -m ci/tests test-egress-unrestricted
 func (m *Tests) TestEgressUnrestricted(ctx context.Context) error {
 	return newTestCase("unrestricted", `{}`,
 		targetService("target-allow", defaultNginxConf),
@@ -953,7 +952,7 @@ func (m *Tests) TestEgressUnrestricted(ctx context.Context) error {
 // target-deny's IP. The placeholder is resolved inside the terrarium container
 // where the service binding is active, so the IP always matches.
 //
-//	dagger call -m ci/tests test-egress-cidr-except
+//	dagger api call -m ci/tests test-egress-cidr-except
 func (m *Tests) TestEgressCidrExcept(ctx context.Context) error {
 	return newTestCase("cidr-except", `egress:
   - toCIDRSet:
@@ -984,7 +983,7 @@ func (m *Tests) TestEgressCidrExcept(ctx context.Context) error {
 // list are blocked. Placeholders are resolved inside the terrarium container
 // where the service bindings are active, so the IPs always match.
 //
-//	dagger call -m ci/tests test-egress-cidr-multi-except
+//	dagger api call -m ci/tests test-egress-cidr-multi-except
 func (m *Tests) TestEgressCidrMultiExcept(ctx context.Context) error {
 	return newTestCase("cidr-multi-except", `egress:
   - toCIDRSet:
@@ -1023,7 +1022,7 @@ func (m *Tests) TestEgressCidrMultiExcept(ctx context.Context) error {
 // the container. The placeholder is resolved inside the terrarium container
 // where the service binding is active, so the IP always matches.
 //
-//	dagger call -m ci/tests test-egress-cidr-http-rules
+//	dagger api call -m ci/tests test-egress-cidr-http-rules
 func (m *Tests) TestEgressCidrHttpRules(ctx context.Context) error {
 	return newTestCase("cidr-http-rules", `egress:
   - toCIDRSet:
@@ -1067,7 +1066,7 @@ func (m *Tests) TestEgressCidrHttpRules(ctx context.Context) error {
 // the terrarium container where the service binding is active, so the IP
 // always matches.
 //
-//	dagger call -m ci/tests test-egress-cidr-server-names
+//	dagger api call -m ci/tests test-egress-cidr-server-names
 func (m *Tests) TestEgressCidrServerNames(ctx context.Context) error {
 	return newTestCase("cidr-server-names", `egress:
   - toCIDRSet:
@@ -1101,7 +1100,7 @@ func (m *Tests) TestEgressCidrServerNames(ctx context.Context) error {
 // on localhost that reaches the upstream service. A socat echo server
 // listens on port 22, and terrarium proxies localhost:15022 to it.
 //
-//	dagger call -m ci/tests test-egress-tcp-forward
+//	dagger api call -m ci/tests test-egress-tcp-forward
 func (m *Tests) TestEgressTcpForward(ctx context.Context) error {
 	return newTestCase("tcp-forward", `egress:
   - toFQDNs:
@@ -1132,7 +1131,7 @@ tcpForwards:
 // are OR'd correctly. Both named FQDNs are allowed on port 443; an unlisted
 // FQDN is denied.
 //
-//	dagger call -m ci/tests test-egress-fqdn-multiple
+//	dagger api call -m ci/tests test-egress-fqdn-multiple
 func (m *Tests) TestEgressFqdnMultiple(ctx context.Context) error {
 	return newTestCase("fqdn-multiple", `egress:
   - toFQDNs:
@@ -1159,7 +1158,7 @@ func (m *Tests) TestEgressFqdnMultiple(ctx context.Context) error {
 // on ports within the range (e.g., 8080) while blocking ports outside the
 // range (e.g., 9000). Uses custom nginx services on non-standard ports.
 //
-//	dagger call -m ci/tests test-egress-port-range
+//	dagger api call -m ci/tests test-egress-port-range
 func (m *Tests) TestEgressPortRange(ctx context.Context) error {
 	return newTestCase("port-range", `egress:
   - toFQDNs:
@@ -1186,7 +1185,7 @@ func (m *Tests) TestEgressPortRange(ctx context.Context) error {
 // or a valid answer), while queries for "target-allow" must return NOERROR with
 // a resolved address.
 //
-//	dagger call -m ci/tests test-egress-dns-proxy-filtering
+//	dagger api call -m ci/tests test-egress-dns-proxy-filtering
 func (m *Tests) TestEgressDnsProxyFiltering(ctx context.Context) error {
 	return newTestCase("dns-proxy-filtering", `egress:
   - toFQDNs:
@@ -1211,7 +1210,7 @@ func (m *Tests) TestEgressDnsProxyFiltering(ctx context.Context) error {
 // script then validates. A filtered policy (FQDN rule) is used to ensure
 // privilege drop happens in the filtered code path.
 //
-//	dagger call -m ci/tests test-egress-privilege-isolation
+//	dagger api call -m ci/tests test-egress-privilege-isolation
 func (m *Tests) TestEgressPrivilegeIsolation(ctx context.Context) error {
 	return newTestCase("privilege-isolation", `egress:
   - toFQDNs:
@@ -1240,7 +1239,7 @@ func (m *Tests) TestEgressPrivilegeIsolation(ctx context.Context) error {
 // Envoy readiness, the test checks ps output to confirm the envoy process
 // owner.
 //
-//	dagger call -m ci/tests test-egress-envoy-uid
+//	dagger api call -m ci/tests test-egress-envoy-uid
 func (m *Tests) TestEgressEnvoyUID(ctx context.Context) error {
 	return newTestCase("envoy-uid", `egress:
   - toFQDNs:
@@ -1262,7 +1261,7 @@ func (m *Tests) TestEgressEnvoyUID(ctx context.Context) error {
 // inside the container before terrarium init. The terrarium command (UID 1000)
 // verifies it can reach the localhost service while external traffic is denied.
 //
-//	dagger call -m ci/tests test-egress-loopback-deny-all
+//	dagger api call -m ci/tests test-egress-loopback-deny-all
 func (m *Tests) TestEgressLoopbackDenyAll(ctx context.Context) error {
 	return newTestCase("loopback-deny-all", `egress:
   - {}
@@ -1282,7 +1281,7 @@ func (m *Tests) TestEgressLoopbackDenyAll(ctx context.Context) error {
 // terrarium should exit with the same code. When it exits with 0, terrarium
 // should exit with 0.
 //
-//	dagger call -m ci/tests test-egress-exit-code-propagation
+//	dagger api call -m ci/tests test-egress-exit-code-propagation
 func (m *Tests) TestEgressExitCodePropagation(ctx context.Context) error {
 	config := `egress:
   - {}
@@ -1300,7 +1299,7 @@ func (m *Tests) TestEgressExitCodePropagation(ctx context.Context) error {
 
 			ctr = ctr.WithExec(
 				[]string{"sh", "-c", "terrarium init --config /etc/terrarium/config.yaml -- sh -c 'exit 42'"},
-				dagger.ContainerWithExecOpts{InsecureRootCapabilities: true},
+				core.ContainerWithExecOpts{InsecureRootCapabilities: true},
 			)
 
 			_, err = ctr.Stdout(ctx)
@@ -1308,7 +1307,7 @@ func (m *Tests) TestEgressExitCodePropagation(ctx context.Context) error {
 				return fmt.Errorf("exit-code/%s: expected exit code 42 but command succeeded", variant)
 			}
 
-			var execErr *dagger.ExecError
+			var execErr *core.ExecError
 			if !errors.As(err, &execErr) {
 				return fmt.Errorf("exit-code/%s: expected ExecError, got: %w", variant, err)
 			}
@@ -1326,12 +1325,12 @@ func (m *Tests) TestEgressExitCodePropagation(ctx context.Context) error {
 
 			ctr2 = ctr2.WithExec(
 				[]string{"sh", "-c", "terrarium init --config /etc/terrarium/config.yaml -- sh -c 'exit 0'"},
-				dagger.ContainerWithExecOpts{InsecureRootCapabilities: true},
+				core.ContainerWithExecOpts{InsecureRootCapabilities: true},
 			)
 
 			_, err = ctr2.Stdout(ctx)
 			if err != nil {
-				var execErr2 *dagger.ExecError
+				var execErr2 *core.ExecError
 				if errors.As(err, &execErr2) {
 					return fmt.Errorf("exit-code/%s: expected exit code 0, got %d\nstdout:\n%s\nstderr:\n%s",
 						variant, execErr2.ExitCode, execErr2.Stdout, execErr2.Stderr)
@@ -1350,7 +1349,7 @@ func (m *Tests) TestEgressExitCodePropagation(ctx context.Context) error {
 // store entries for proxied traffic. Replaces the previous file-based
 // access log assertion.
 //
-//	dagger call -m ci/tests test-egress-logging
+//	dagger api call -m ci/tests test-egress-logging
 func (m *Tests) TestEgressLogging(ctx context.Context) error {
 	return newTestCase("logging", `stats:
   enabled: true
@@ -1382,7 +1381,7 @@ egress:
 // attribution, group-by paths, and CSV/cursor output across one
 // container boot.
 //
-//	dagger call -m ci/tests test-egress-event-attribution
+//	dagger api call -m ci/tests test-egress-event-attribution
 func (m *Tests) TestEgressEventAttribution(ctx context.Context) error {
 	return newTestCase("event-attribution", `stats:
   enabled: true
@@ -1506,7 +1505,7 @@ egress:
 // in unrestricted mode (no egress rules). Root has a blanket ACCEPT in the
 // output chain so traffic goes directly without TPROXY.
 //
-//	dagger call -m ci/tests test-egress-udp-forward
+//	dagger api call -m ci/tests test-egress-udp-forward
 func (m *Tests) TestEgressUdpForward(ctx context.Context) error {
 	return newTestCase("udp-forward", `{}`,
 		udpEchoService("target-udp", 5000),
@@ -1521,7 +1520,7 @@ func (m *Tests) TestEgressUdpForward(ctx context.Context) error {
 // No mangle chains or Envoy TPROXY listener are created. Assertions run
 // as UID 1000 so the denial is tested through the terrarium-UID path.
 //
-//	dagger call -m ci/tests test-egress-udp-deny-all
+//	dagger api call -m ci/tests test-egress-udp-deny-all
 func (m *Tests) TestEgressUdpDenyAll(ctx context.Context) error {
 	return newTestCase("udp-deny-all", `egress:
   - {}
@@ -1542,7 +1541,7 @@ func (m *Tests) TestEgressUdpDenyAll(ctx context.Context) error {
 // (upstream Envoy issue). Assertions run as UID 1000 because nftables
 // policy only applies to that UID.
 //
-//	dagger call -m ci/tests test-egress-udp-filtered
+//	dagger api call -m ci/tests test-egress-udp-filtered
 func (m *Tests) TestEgressUdpFiltered(ctx context.Context) error {
 	return newTestCase("udp-filtered", `egress:
   - toCIDRSet:
@@ -1570,7 +1569,7 @@ func (m *Tests) TestEgressUdpFiltered(ctx context.Context) error {
 // Envoy process log even though the v1 stats event store does not
 // capture UDP access events.
 //
-//	dagger call -m ci/tests test-egress-udp-logging
+//	dagger api call -m ci/tests test-egress-udp-logging
 func (m *Tests) TestEgressUdpLogging(ctx context.Context) error {
 	return newTestCase("udp-logging", `stats:
   enabled: true
@@ -1593,7 +1592,7 @@ func (m *Tests) TestEgressUdpLogging(ctx context.Context) error {
 // broad CIDR allow covers it. The filter chain's deny rules DROP the
 // non-redirected traffic.
 //
-//	dagger call -m ci/tests test-egress-deny-all-via-egress-deny
+//	dagger api call -m ci/tests test-egress-deny-all-via-egress-deny
 func (m *Tests) TestEgressDenyAllViaEgressDeny(ctx context.Context) error {
 	return newTestCase("egress-deny", `egress:
   - toCIDR:
@@ -1626,7 +1625,7 @@ egressDeny:
 // accepts TCP to port 443 before the per-port REDIRECT rules, so Envoy never
 // receives it. The deny rules of the filter chain DROP it.
 //
-//	dagger call -m ci/tests test-egress-deny-port-only
+//	dagger api call -m ci/tests test-egress-deny-port-only
 func (m *Tests) TestEgressDenyPortOnly(ctx context.Context) error {
 	return newTestCase("egress-deny-port", `egress:
   - toFQDNs:
@@ -1664,7 +1663,7 @@ egressDeny:
 // applies the policy only to that UID. The ping assertion runs as root, and
 // terrarium exec switches the ping to UID 1000.
 //
-//	dagger call -m ci/tests test-egress-deny-cidr-port-zero-tcp
+//	dagger api call -m ci/tests test-egress-deny-cidr-port-zero-tcp
 func (m *Tests) TestEgressDenyCidrPortZeroTcp(ctx context.Context) error {
 	return newTestCase("egress-deny-cidr-port-zero-tcp", `egress:
   - toCIDR:
@@ -1699,7 +1698,7 @@ egressDeny:
 // TestEgressEntityWorldIpv4 verifies that toEntities with world-ipv4 expands
 // to 0.0.0.0/0. Port 80 is allowed; port 443 is not in toPorts and is blocked.
 //
-//	dagger call -m ci/tests test-egress-entity-world-ipv4
+//	dagger api call -m ci/tests test-egress-entity-world-ipv4
 func (m *Tests) TestEgressEntityWorldIpv4(ctx context.Context) error {
 	return newTestCase("entity-world-ipv4", `egress:
   - toEntities:
@@ -1742,7 +1741,7 @@ func (m *Tests) TestEgressEntityWorldIpv4(ctx context.Context) error {
 // applies the policy only to that UID. The ping assertions run as root, and
 // terrarium exec switches each ping to UID 1000.
 //
-//	dagger call -m ci/tests test-egress-icmp-fqdn
+//	dagger api call -m ci/tests test-egress-icmp-fqdn
 func (m *Tests) TestEgressIcmpFqdn(ctx context.Context) error {
 	return newTestCase("icmp-fqdn", `egress:
   - toFQDNs:
@@ -1791,7 +1790,7 @@ func (m *Tests) TestEgressIcmpFqdn(ctx context.Context) error {
 // applies the policy only to that UID. The ping assertions run as root, and
 // terrarium exec switches each ping to UID 1000.
 //
-//	dagger call -m ci/tests test-egress-icmp-cidr
+//	dagger api call -m ci/tests test-egress-icmp-cidr
 func (m *Tests) TestEgressIcmpCidr(ctx context.Context) error {
 	return newTestCase("icmp-cidr", `egress:
   - toCIDR:
@@ -1824,7 +1823,7 @@ func (m *Tests) TestEgressIcmpCidr(ctx context.Context) error {
 // header value in the response body, allowing verification that REPLACE
 // normalizes all requests to carry the correct value.
 //
-//	dagger call -m ci/tests test-egress-header-match-mismatch
+//	dagger api call -m ci/tests test-egress-header-match-mismatch
 func (m *Tests) TestEgressHeaderMatchMismatch(ctx context.Context) error {
 	return newTestCase("header-match-mismatch", `egress:
   - toFQDNs:
@@ -1853,7 +1852,7 @@ func (m *Tests) TestEgressHeaderMatchMismatch(ctx context.Context) error {
 // to nil, meaning no effective serverNames restriction. With no L7 rules and no
 // effective serverNames, TLS passes through without MITM interception.
 //
-//	dagger call -m ci/tests test-egress-server-name-bare-wildcard
+//	dagger api call -m ci/tests test-egress-server-name-bare-wildcard
 func (m *Tests) TestEgressServerNameBareWildcard(ctx context.Context) error {
 	return newTestCase("server-name-bare-wildcard", `egress:
   - toFQDNs:

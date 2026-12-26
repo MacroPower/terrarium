@@ -39,7 +39,6 @@ rules:
       - jail
       - lima
       - mcpserver
-      - modsum
       - nflog
       - privdrop
       - status

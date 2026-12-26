@@ -1,27 +1,37 @@
-// CI functions specific to the terrarium repository. Most quality gates are
-// Taskfile targets that call local tools (go, golangci-lint, prettier) provided
-// by devbox. These functions run those same tasks inside the project's devbox
-// environment via the devbox toolchain, so CI reproduces exactly what
-// developers run locally: local skips the container for speed, CI keeps it for
+// Ci runs the CI gates and the release pipeline of the terrarium repository.
+// Most quality gates are Taskfile targets that call local tools from the
+// devbox PATH, such as go, golangci-lint, and prettier. These functions run
+// the same tasks inside the project's devbox environment through the devbox
+// toolchain, so CI runs the same commands that developers run locally. A
+// local run skips the container for speed, and CI keeps it for
 // reproducibility.
 //
-// The release pipeline (build.go, publish.go) instead composes the goreleaser
-// toolchain directly -- including its folded-in cosign signing and syft SBOM
-// helpers -- because those tools are not on the devbox PATH. LintActions runs
-// the zizmor toolchain and Security runs the security toolchain (Trivy) for the
-// same reason. Renovate-config validation stays self-contained here (a pinned
-// renovate-config-validator in a Node container) because it is the one check
-// neither devbox nor a shared toolchain provides.
-package main
+// Other functions compose a shared toolchain directly, because its tools are
+// not on the devbox PATH. The release pipeline in build.go and publish.go
+// runs the goreleaser toolchain, which also installs cosign and syft, and the
+// image toolchain, which publishes and signs the container images.
+// LintActions runs the zizmor toolchain, and Security runs the security
+// toolchain, which wraps Trivy. LintRenovate runs a pinned
+// renovate-config-validator in a Node container, because devbox and the
+// shared toolchains do not provide the validator.
+package ci
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
-	"dagger/ci/internal/dagger"
+	"dagger.io/dagger/core"
+
+	"dagger/ci/internal/dagger/clients/devbox"
+	"dagger/ci/internal/dagger/clients/goreleaser"
+	"dagger/ci/internal/dagger/clients/image"
+	"dagger/ci/internal/dagger/clients/security"
+	"dagger/ci/internal/dagger/clients/zizmor"
 )
 
 const (
-	goreleaserVersion = "v2.20.6" // renovate: datasource=github-releases depName=goreleaser/goreleaser
+	goreleaserVersion = "v2.20.7" // renovate: datasource=github-releases depName=goreleaser/goreleaser
 	envoyVersion      = "v1.40.2" // renovate: datasource=github-releases depName=envoyproxy/envoy
 
 	defaultRegistry = "ghcr.io/macropower/terrarium"
@@ -32,10 +42,12 @@ const (
 	// [Ci.LintRenovate], relative to the source root.
 	renovateConfig = ".github/renovate.json5"
 
-	// Docker Official Image, pulled from Docker's verified publisher
-	// space on ECR Public to avoid Docker Hub pull rate limits.
-	renovateImage   = "public.ecr.aws/docker/library/node:24-slim" // renovate: datasource=docker depName=public.ecr.aws/docker/library/node
-	renovateVersion = "43.288.0"                                   // renovate: datasource=npm depName=renovate
+	// renovateImage is the Docker Official Node image. The containers
+	// repository mirrors it, because the upstream registries limit the pull
+	// rate.
+	renovateImage = "ghcr.io/macropower/mirror/node:26-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e" // renovate: datasource=docker depName=ghcr.io/macropower/mirror/node
+
+	renovateVersion = "45.54.6" // renovate: datasource=npm depName=renovate
 
 	// zizmorConfig is the zizmor configuration file used by [Ci.LintActions],
 	// relative to the source root.
@@ -52,42 +64,50 @@ const (
 	devboxUser = "devbox"
 )
 
+// scanExclude lists the source paths that [Ci.Security] and
+// [Ci.SecuritySourceSarif] leave out of the Trivy scan. The Dagger modules in
+// ci only drive CI and never ship, and their Go SDK dependencies move with
+// `task dagger:update` rather than with the vulnerability database.
+var scanExclude = []string{"ci"}
+
 // Ci provides CI functions for the terrarium repository. Create instances with
 // [New].
 type Ci struct {
 	// Project source directory.
-	Source *dagger.Directory
+	Source *core.Directory
 	// Container image registry address (e.g. "ghcr.io/macropower/terrarium").
 	Registry string
 	// Directory containing only go.mod and go.sum, synced independently of
 	// [Ci.Source] so that its content hash changes only when dependency files
 	// change.
-	GoMod *dagger.Directory // +private
+	GoMod *core.Directory // +private
 	// Devbox toolchain instance the task-based checks run inside.
-	Devbox *dagger.Devbox // +private
-	// Goreleaser toolchain used to build, validate, and release the project,
-	// including its folded-in cosign signing and syft SBOM helpers (see
-	// build.go and publish.go).
-	Goreleaser *dagger.Goreleaser // +private
+	Devbox *devbox.Devbox // +private
+	// Goreleaser toolchain used to build and validate the project. It also
+	// installs cosign and syft for GoReleaser (see build.go).
+	Goreleaser *goreleaser.Goreleaser // +private
+	// Image toolchain used to describe, publish, and sign the container
+	// images (see build.go and publish.go).
+	Image *image.Image // +private
 	// Scanner is the security toolchain (Trivy) backing [Ci.Security]. Named
 	// Scanner rather than Security to avoid colliding with that method.
-	Scanner *dagger.Security // +private
+	Scanner *security.Security // +private
 	// Zizmor is the zizmor toolchain backing [Ci.LintActions].
-	Zizmor *dagger.Zizmor // +private
+	Zizmor *zizmor.Zizmor // +private
 }
 
-// New creates an [Ci] module with the given project source directory.
+// New creates a new [Ci] module with the given project source directory.
 func New(
-	// Project source directory. Ignore patterns (e.g. .git, dist) belong in the
-	// root dagger.json customizations, not here.
+	// Project source directory.
 	// +defaultPath="/"
-	source *dagger.Directory,
+	// +ignore=[".git", ".claude", ".worktrees", ".workmux", ".devbox", ".task", ".test", ".tmp", "dist"]
+	source *core.Directory,
 	// Go module files (go.mod and go.sum only). Synced separately from
 	// source so that the go mod download layer is cached independently
 	// of source code changes.
 	// +defaultPath="/"
 	// +ignore=["*", "!go.mod", "!go.sum"]
-	goMod *dagger.Directory,
+	goMod *core.Directory,
 	// Container image registry address.
 	// +optional
 	registry string,
@@ -99,20 +119,21 @@ func New(
 		Source:   source,
 		GoMod:    goMod,
 		Registry: registry,
-		Devbox: dag.Devbox(dagger.DevboxOpts{
+		Devbox: devbox.New(devbox.DevboxOpts{
 			Source:         source,
 			CacheNamespace: cacheNamespace,
 		}),
-		Goreleaser: dag.Goreleaser(dagger.GoreleaserOpts{
+		Goreleaser: goreleaser.New(goreleaser.GoreleaserOpts{
 			Source:    source,
 			Version:   goreleaserVersion,
 			RemoteURL: terrariumCloneURL,
 		}),
-		Scanner: dag.Security(dagger.SecurityOpts{
-			Source:         source,
+		Image: image.New(),
+		Scanner: security.New(security.SecurityOpts{
+			Source:         source.Filter(core.DirectoryFilterOpts{Exclude: scanExclude}),
 			CacheNamespace: cacheNamespace + ":security",
 		}),
-		Zizmor: dag.Zizmor(dagger.ZizmorOpts{
+		Zizmor: zizmor.New(zizmor.ZizmorOpts{
 			Source:     source,
 			ConfigPath: zizmorConfig,
 		}),
@@ -120,31 +141,59 @@ func New(
 }
 
 // env returns the devbox environment container with the project source
-// overlaid and the Go module, build, and golangci-lint caches mounted, ready
-// to run `devbox run -- task <target>`. The caches persist across runs so the
-// containerized tasks reuse work the way the local toolchain does.
-func (m *Ci) env() *dagger.Container {
-	owner := dagger.ContainerWithMountedCacheOpts{Owner: devboxUser}
+// overlaid and the Go module, Go checksum database, Go build, and
+// golangci-lint caches mounted. [Ci.task] queues a Taskfile target on it. The
+// caches persist across runs, so the containerized tasks reuse work the way
+// the local toolchain does.
+//
+// Go keeps its checksum database state in pkg/sumdb beside the module cache,
+// in a directory that the devbox user cannot create. The mount gives Go a
+// directory that it can write when it verifies a checksum that go.sum lacks.
+func (m *Ci) env() *core.Container {
+	owner := core.ContainerWithMountedCacheOpts{Owner: devboxUser}
 	return m.Devbox.WithSource().
-		WithMountedCache(devboxHome+"/go/pkg/mod", dag.CacheVolume(cacheNamespace+":gomod"), owner).
+		WithMountedCache(devboxHome+"/go/pkg/mod", core.NewCacheVolume(cacheNamespace+":gomod"), owner).
 		WithEnvVariable("GOMODCACHE", devboxHome+"/go/pkg/mod").
-		WithMountedCache(devboxHome+"/.cache/go-build", dag.CacheVolume(cacheNamespace+":gobuild"), owner).
+		WithMountedCache(devboxHome+"/go/pkg/sumdb", core.NewCacheVolume(cacheNamespace+":gosumdb"), owner).
+		WithMountedCache(devboxHome+"/.cache/go-build", core.NewCacheVolume(cacheNamespace+":gobuild"), owner).
 		WithEnvVariable("GOCACHE", devboxHome+"/.cache/go-build").
-		WithMountedCache(devboxHome+"/.cache/golangci-lint", dag.CacheVolume(cacheNamespace+":golangci-lint"), owner)
+		WithMountedCache(devboxHome+"/.cache/golangci-lint", core.NewCacheVolume(cacheNamespace+":golangci-lint"), owner)
+}
+
+// task returns the devbox environment with `devbox run -- task <target>`
+// queued as its next exec. Every task-based function calls it, directly or
+// through [Ci.runTask], so they all run their targets the same way.
+func (m *Ci) task(target string) *core.Container {
+	return m.env().WithExec([]string{"devbox", "run", "--", "task", target})
 }
 
 // runTask runs a Taskfile target inside the devbox environment, failing if it
 // exits non-zero.
 func (m *Ci) runTask(ctx context.Context, target string) error {
-	_, err := m.env().
-		WithExec([]string{"devbox", "run", "--", "task", target}).
-		Sync(ctx)
+	_, err := m.task(target).Sync(ctx)
 	return err
 }
 
+// checkError runs a check of another module and returns the failure of the
+// check as an error. It returns nil when the check passes.
+func checkError(ctx context.Context, check *core.Check) error {
+	failure, err := check.Error(ctx)
+	if err != nil {
+		return fmt.Errorf("run check: %w", err)
+	}
+	if failure == nil {
+		return nil
+	}
+	message, err := failure.Message(ctx)
+	if err != nil {
+		return fmt.Errorf("read check failure: %w", err)
+	}
+	return errors.New(message)
+}
+
 // Lint runs the lint gate (golangci-lint, go mod tidy check, vendorHash
-// check, go.sum check of the Dagger modules, cross-build of the root
-// module, prettier) inside the devbox environment. It mirrors `task lint`.
+// check, cross-build of the root module, prettier) inside the devbox
+// environment. It mirrors `task lint`.
 //
 // +check
 func (m *Ci) Lint(ctx context.Context) error {
@@ -170,10 +219,8 @@ func (m *Ci) TestIntegration(ctx context.Context) error {
 // TestCoverage runs all tests with coverage profiling inside the devbox
 // environment (mirroring `task go:test:cover`) and returns the coverage profile
 // file.
-func (m *Ci) TestCoverage() *dagger.File {
-	return m.env().
-		WithExec([]string{"devbox", "run", "--", "task", "go:test:cover"}).
-		File(".test/coverage.txt")
+func (m *Ci) TestCoverage() *core.File {
+	return m.task("go:test:cover").File(".test/coverage.txt")
 }
 
 // LintReleaser validates the GoReleaser configuration. Delegates to the
@@ -184,7 +231,7 @@ func (m *Ci) TestCoverage() *dagger.File {
 //
 // +check
 func (m *Ci) LintReleaser(ctx context.Context) error {
-	return m.Goreleaser.Check(ctx)
+	return checkError(ctx, m.Goreleaser.Check())
 }
 
 // LintActions lints the GitHub Actions workflows for security issues by
@@ -194,13 +241,12 @@ func (m *Ci) LintReleaser(ctx context.Context) error {
 //
 // +check
 func (m *Ci) LintActions(ctx context.Context) error {
-	return m.Zizmor.Lint(ctx)
+	return checkError(ctx, m.Zizmor.Lint())
 }
 
 // Security scans source dependencies for known vulnerabilities by composing the
-// security toolchain (Trivy) directly. The scanned source is the `ci`
-// toolchain's source, whose root dagger.json customization already excludes the
-// build and cache directories.
+// security toolchain (Trivy) directly. The scan covers the project source
+// without the Dagger modules in ci (see [scanExclude]).
 //
 // +check
 func (m *Ci) Security(ctx context.Context) error {
@@ -212,7 +258,7 @@ func (m *Ci) Security(ctx context.Context) error {
 // [Ci.Security], it does not gate on findings: SARIF capture must produce the
 // file even when vulnerabilities are present, so they can be published to the
 // Security tab. It scans the same source as the gate.
-func (m *Ci) SecuritySourceSarif() *dagger.File {
+func (m *Ci) SecuritySourceSarif() *core.File {
 	return m.Scanner.ScanSourceSarif()
 }
 
@@ -224,13 +270,13 @@ func (m *Ci) SecuritySourceSarif() *dagger.File {
 //
 // +check
 func (m *Ci) LintRenovate(ctx context.Context) error {
-	_, err := dag.Container().
+	_, err := core.NewContainer().
 		From(renovateImage).
-		WithMountedCache("/root/.npm", dag.CacheVolume(cacheNamespace+":npm")).
+		WithMountedCache("/root/.npm", core.NewCacheVolume(cacheNamespace+":npm")).
 		WithExec([]string{"npm", "install", "-g", "renovate@" + renovateVersion}).
 		WithMountedFile("/src/"+renovateConfig, m.Source.File(renovateConfig)).
 		WithWorkdir("/src").
-		WithExec([]string{"renovate-config-validator", renovateConfig}).
+		WithExec([]string{"renovate-config-validator", "--strict", "--no-global", renovateConfig}).
 		Sync(ctx)
 	return err
 }
@@ -239,8 +285,8 @@ func (m *Ci) LintRenovate(ctx context.Context) error {
 func (m *Ci) Binary(
 	// Target build platform.
 	// +optional
-	platform dagger.Platform,
-) *dagger.File {
+	platform core.Platform,
+) *core.File {
 	return m.goBinary("terrarium", platform)
 }
 
@@ -249,8 +295,8 @@ func (m *Ci) Binary(
 func (m *Ci) TestRunner(
 	// Target build platform.
 	// +optional
-	platform dagger.Platform,
-) *dagger.File {
+	platform core.Platform,
+) *core.File {
 	return m.goBinary("testrunner", platform)
 }
 
@@ -259,11 +305,11 @@ func (m *Ci) TestRunner(
 // static binary. The go module and build caches are keyed on this module's
 // cache namespace and persist across runs. GoMod is mounted before source so
 // the module download layer caches independently of source changes.
-func (m *Ci) goBinary(name string, platform dagger.Platform) *dagger.File {
+func (m *Ci) goBinary(name string, platform core.Platform) *core.File {
 	ctr := m.Goreleaser.GoreleaserBase().
-		WithMountedCache("/go/pkg/mod", dag.CacheVolume(cacheNamespace+":gomod")).
+		WithMountedCache("/go/pkg/mod", core.NewCacheVolume(cacheNamespace+":gomod")).
 		WithEnvVariable("GOMODCACHE", "/go/pkg/mod").
-		WithMountedCache("/root/.cache/go-build", dag.CacheVolume(cacheNamespace+":gobuild")).
+		WithMountedCache("/root/.cache/go-build", core.NewCacheVolume(cacheNamespace+":gobuild")).
 		WithEnvVariable("GOCACHE", "/root/.cache/go-build").
 		WithWorkdir("/src").
 		WithMountedDirectory("/src", m.GoMod).
