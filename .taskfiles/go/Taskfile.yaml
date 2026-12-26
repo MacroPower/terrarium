@@ -86,66 +86,75 @@ vars:
   DEADCODE_VERSION: v0.54.0 # renovate: datasource=go depName=golang.org/x/tools
 
 tasks:
-  # lint, format, tidy, and tidy:check fan out to one internal invocation per
-  # module so each module is fingerprinted independently: editing one module
-  # re-runs only that module's check, and a no-op `task check` skips them all.
-  # Each internal task carries the module in its `label` so Task stores a
-  # separate checksum per module (a single name would share one checksum and
-  # the modules would clobber each other). Checksums live in .task/, which
+  # lint, format, tidy, and tidy:check run one internal task per module, so
+  # each module's output carries its name in the task label. lint and
+  # tidy:check only read files, so they fan out as `deps` and Task runs the
+  # modules in parallel. .golangci.yaml sets allow-parallel-runners, which
+  # lets the golangci-lint runs share one cache at the same time. format and
+  # tidy write files that sibling modules read, so they fan out as `cmds` and
+  # run one module at a time, in go.work order.
+  #
+  # lint and format declare `sources` on the public task. Task skips every
+  # module when none of the sources changed. The internal per-module tasks do
+  # not have sources. A failing module removes the checksum of the public task,
+  # so the next run checks every module again. The cache of golangci-lint keeps
+  # the runs of passing modules short. Checksums live in .task/, which
   # `task clean` removes and .gitignore excludes.
   #
-  # Each task's `sources` list is scoped to exactly what changes its result.
-  # lint and format additionally read .golangci.yaml and depend on the
-  # golangci-lint binary, so devbox.lock is a source (a Go or golangci-lint
-  # version bump invalidates their cache). tidy reads neither, so its sources
-  # stop at the module files and the workspace files; the Go version it cares
-  # about is already pinned in go.work, and CI's `go mod tidy -diff` is the
-  # backstop against any binary-patch drift.
+  # The sources cover every workspace module, not only one. In workspace mode
+  # golangci-lint type-checks a module against the local source of every
+  # sibling that it imports, so a change to a sibling can add a finding. Every
+  # workspace go.mod also feeds one minimal version selection, so the version
+  # bump of a sibling changes the build. devbox.lock pins the Go and
+  # golangci-lint binaries. The sources exclude ci, because go.work does not
+  # list the Dagger modules there.
+  #
+  # tidy and tidy:check do not declare `sources`. `go mod tidy -diff` finishes
+  # in less time than Task takes to hash the files that it reads.
   _lint:
     internal: true
     label: "go:lint ({{.MODULE}})"
-    sources: &go-lint-sources
-      - "{{.MODULE}}/**/*.go"
-      - "{{.MODULE}}/go.mod"
-      - "{{.MODULE}}/go.sum"
-      - go.work
-      - go.work.sum
-      - .golangci.yaml
-      - devbox.lock
     cmd: cd {{.MODULE}} && golangci-lint run
+
+  _lint:all:
+    internal: true
+    deps:
+      - for: { var: GO_MODULES }
+        task: _lint
+        vars: { MODULE: "{{.ITEM}}" }
 
   _format:
     internal: true
     label: "go:format ({{.MODULE}})"
-    sources: *go-lint-sources
     cmd: cd {{.MODULE}} && golangci-lint run --fix
 
   _tidy:
     internal: true
     label: "go:tidy ({{.MODULE}})"
-    sources: &go-tidy-sources
-      - "{{.MODULE}}/**/*.go"
-      - "{{.MODULE}}/go.mod"
-      - "{{.MODULE}}/go.sum"
-      - go.work
-      - go.work.sum
     cmd: cd {{.MODULE}} && go mod tidy
 
   _tidy:check:
     internal: true
     label: "go:tidy:check ({{.MODULE}})"
-    sources: *go-tidy-sources
     cmd: cd {{.MODULE}} && go mod tidy -diff
 
   lint:
     desc: Lints Go code with golangci-lint across all workspace modules
+    sources: &go-lint-sources
+      - "**/*.go"
+      - "**/go.mod"
+      - "**/go.sum"
+      - exclude: "ci/**"
+      - go.work
+      - go.work.sum
+      - .golangci.yaml
+      - devbox.lock
     cmds:
-      - for: { var: GO_MODULES }
-        task: _lint
-        vars: { MODULE: "{{.ITEM}}" }
+      - task: _lint:all
 
   format:
     desc: Formats Go code with golangci-lint --fix across all workspace modules
+    sources: *go-lint-sources
     cmds:
       - for: { var: GO_MODULES }
         task: _format
@@ -169,7 +178,7 @@ tasks:
       The Dagger modules in `ci` and `ci/tests` are outside the workspace.
       `dagger generate` tidies them, and `task dagger:generate:check` fails when
       their go.mod or go.sum is stale.
-    cmds:
+    deps:
       - for: { var: GO_MODULES }
         task: _tidy:check
         vars: { MODULE: "{{.ITEM}}" }
@@ -249,16 +258,16 @@ tasks:
       - for: { var: CROSS_GOOS }
         cmd: CGO_ENABLED=0 GOOS={{.ITEM}} go build -o /dev/null ./...
 
-  # test, test:integration, and test:cover are deliberately not fingerprinted
-  # with `sources`. The go command caches the result of each test package.
-  # It runs the package again after a change to its code, to the code of a
-  # package that it imports, or to a file that its tests read inside their
-  # module. A file-glob fingerprint here is coarser and can skip a stale
-  # test. The cache does not cover the files that a test reads outside its
-  # module. For that reason, test and test:integration run the modules of
-  # UNCACHED_TEST_MODULES in a second command with -count=1. test:cover
-  # writes one coverage profile, so it runs every module in one command
-  # with -count=1.
+  # test, test:integration, test:all, and test:cover are deliberately not
+  # fingerprinted with `sources`. The go command caches the result of each test
+  # package. It runs the package again after a change to its code, to the code
+  # of a package that it imports, or to a file that its tests read inside their
+  # module. A file-glob fingerprint here is coarser and can skip a stale test.
+  # The cache does not cover the files that a test reads outside its module.
+  # For that reason, test, test:integration, and test:all run the modules of
+  # UNCACHED_TEST_MODULES in a command of their own with -count=1. test:cover
+  # writes one coverage profile, so it runs every module in one command with
+  # -count=1.
   test:
     desc: Runs Go unit tests (skips integration tests) with the race detector
     summary: |
@@ -289,6 +298,23 @@ tasks:
     cmds:
       - go test -timeout={{.TEST_TIMEOUT}} -run {{.INTEGRATION_PATTERN}} -race {{.CACHED_TEST_PKGS}}
       - go test -count=1 -timeout={{.TEST_TIMEOUT}} -run {{.INTEGRATION_PATTERN}} -race {{.UNCACHED_TEST_PKGS}}
+
+  # test:all runs the tests of test and test:integration in one `go test` run.
+  # Two runs each load every package and link every race-enabled test binary
+  # that changed, so one run finishes sooner. CI calls test and test:integration
+  # to report them as separate checks.
+  test:all:
+    desc: Runs all Go tests (unit and integration) with the race detector
+    summary: |
+      Runs the workspace unit and integration tests with the race detector.
+      The tests of the modules in UNCACHED_TEST_MODULES run without the test
+      cache, because they read files of the repository outside their module.
+      The tests of cmd/testrunner-lima run without TestVM, which needs the
+      Lima VM.
+    cmds:
+      - go test -timeout={{.TEST_TIMEOUT}} -race {{.CACHED_TEST_PKGS}}
+      - go test -count=1 -timeout={{.TEST_TIMEOUT}} -race {{.UNCACHED_TEST_PKGS}}
+      - go test -timeout={{.TEST_TIMEOUT}} -skip '{{.LIMA_VM_TEST_PATTERN}}' -race ./cmd/testrunner-lima/...
 
   test:cover:
     desc: Runs all Go tests with coverage profiling
