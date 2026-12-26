@@ -131,7 +131,7 @@ jobs:
   # change the job and the test together.
   test-macos:
     name: test (macos)
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 15
     steps:
       - name: Checkout
